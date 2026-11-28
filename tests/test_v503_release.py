@@ -107,7 +107,7 @@ def test_v503_version_packaging_and_distinct_icons(tmp_path, monkeypatch):
     assert main_mod.APP_VERSION == "5.0.3"
     assert create_device_request_dict(store_name="دقیق")["app_version"] == "5.0.3"
 
-    cfg_root = json.loads(Path("app_config.json").read_text(encoding="utf-8"))
+    cfg_root = db_mod.load_app_config()
     assert cfg_root["app_version"] == "5.0.3"
     assert cfg_root["config_schema_version"] == 2
     assert isinstance(cfg_root.get("recent_databases"), list)

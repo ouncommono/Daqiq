@@ -5,6 +5,7 @@ import time
 import pytest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+import database as database_module
 from database import DatabaseManager, sqlite3
 from main import MainWindow, _is_valid_sqlite_database_file
 
@@ -48,7 +49,7 @@ def test_phase4_encryption_lifecycle_and_reconnect(tmp_path):
         c_good.close()
 
     # 5. Zero plaintext password leakage: app_config.json check
-    with open(db.cfg.get("config_file", "app_config.json"), "r", encoding="utf-8") as f:
+    with open(db.cfg.get("config_file", database_module.CONFIG_FILE), "r", encoding="utf-8") as f:
         cfg_disk = json.load(f)
     assert "local_db_unlock_tokens" not in cfg_disk
     for k, v in cfg_disk.items():

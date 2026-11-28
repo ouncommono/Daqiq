@@ -168,7 +168,8 @@ def test_req5_encryption_reconnect_fast_save_zero_leakage(qapp, tmp_path, monkey
         c.close()
 
     # 4. Zero plaintext token leakage
-    with open(db.cfg.get("config_file", "app_config.json"), "r", encoding="utf-8") as f:
+    import database as database_module
+    with open(db.cfg.get("config_file", database_module.CONFIG_FILE), "r", encoding="utf-8") as f:
         cfg_disk = json.load(f)
     assert "local_db_unlock_tokens" not in cfg_disk
     for k, v in cfg_disk.items():
