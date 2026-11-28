@@ -515,8 +515,9 @@ def test_v501_req13_print_pdf_docx_rtl_dates_and_brand_model(tmp_path, qapp):
     assert "display: flex" not in html_out.lower()
     assert "display: grid" not in html_out.lower()
     assert "<table width='100%'" in html_out or '<table width="100%"' in html_out
-    assert "<span dir='ltr' style='unicode-bidi:isolate;'>\u2066" in html_out
-    assert "۱۴۰۵/۱۱/۲۳ ۱۴:۳۵" in html_out
+    assert "<bdo dir='ltr' style='unicode-bidi:bidi-override;'>" in html_out
+    assert "۱۴۰۵/۱۱/۲۳&nbsp;۱۴:۳۵" in html_out
+    assert not any(ch in html_out for ch in ("\u2066", "\u2067", "\u2068", "\u2069"))
 
     pdf_path = tmp_path / "sale_a5.pdf"
     render_html_to_pdf(html_out, str(pdf_path), paper_size="A5")
@@ -530,7 +531,8 @@ def test_v501_req13_print_pdf_docx_rtl_dates_and_brand_model(tmp_path, qapp):
     assert "<w:tblHeader/>" in doc_xml
     assert "<w:cantSplit/>" in doc_xml
     assert '<w:rtl w:val="0"/>' in doc_xml
-    assert "\u2066۱۴۰۵/۱۱/۲۳ ۱۴:۳۵\u2069" in doc_xml
+    assert "۱۴۰۵/۱۱/۲۳ ۱۴:۳۵" in doc_xml
+    assert not any(ch in doc_xml for ch in ("\u2066", "\u2067", "\u2068", "\u2069"))
     assert "w:tcW" in doc_xml
 
     pf_html = build_proforma_invoice_html([{
@@ -614,10 +616,10 @@ def test_v501_req17_troubleshooter_empty_folder_removal(tmp_path, monkeypatch):
 
 def test_v501_req18_req19_req20_version_calendar_scale_and_ci(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.0.1", "5.0.2")
-    assert db_mod.get_live_app_version() in ("5.0.1", "5.0.2")
-    assert main_mod.APP_VERSION in ("5.0.1", "5.0.2")
-    assert create_device_request_dict(store_name="دقیق")["app_version"] in ("5.0.1", "5.0.2")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.0.1", "5.0.2", "5.0.3")
+    assert db_mod.get_live_app_version() in ("5.0.1", "5.0.2", "5.0.3")
+    assert main_mod.APP_VERSION in ("5.0.1", "5.0.2", "5.0.3")
+    assert create_device_request_dict(store_name="دقیق")["app_version"] in ("5.0.1", "5.0.2", "5.0.3")
 
     ci_txt = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "actions/checkout@v7" in ci_txt

@@ -166,7 +166,7 @@ def get_live_app_version() -> str:
                     return text
         except OSError:
             pass
-    return "5.0.2"
+    return "5.0.3"
 
 SQLITE_INTEGER_MIN = -(1 << 63)
 SQLITE_INTEGER_MAX = (1 << 63) - 1
@@ -184,10 +184,10 @@ EXPECTED_SCHEMA_COLUMNS = {
     "products": ("id", "code", "serial_number", "name", "category", "sub_category", "brand", "model", "specs_json", "description", "reorder_point", "default_profit_pct", "is_active", "created_at", "updated_at", "row_version"),
     "batches": ("id", "batch_code", "product_id", "serial_numbers", "supplier_id", "buyer_employee_id", "invoice_number", "purchase_date", "initial_qty", "sold_qty", "returned_qty", "remaining_qty", "unit_purchase_price", "extra_cost_total", "upgrade_cost_unit", "unit_cost_price", "suggested_sell_price", "profit_pct", "paid_amount", "settlement_status", "colors_json", "initial_specs", "final_specs", "supplier_name_snapshot", "notes", "created_at", "updated_at", "row_version", "settlement_subtype", "check_due_date", "check_status", "purchase_invoice_code", "payment_type"),
     "upgrades": ("id", "target_batch_id", "part_batch_id", "technician_id", "target_qty", "part_qty_used", "stock_deducted_qty", "part_unit_cost", "labor_cost_unit", "added_cost_unit", "upgrade_date", "serial_number", "manual_part_description", "old_specs", "new_specs", "notes", "created_at", "updated_at", "row_version"),
-    "sales": ("id", "invoice_number", "product_id", "batch_id", "serial_number", "seller_employee_id", "customer_name", "customer_phone", "qty", "returned_qty", "suggested_unit_price", "actual_unit_price", "unit_cost_price", "unit_discount", "total_discount", "price_Markup_unit", "unit_profit", "total_profit", "total_amount", "paid_amount", "settlement_status", "sale_datetime", "warranty_company", "warranty_start", "warranty_months", "warranty_days", "warranty_end", "specifications", "colors_json", "notes", "created_at", "updated_at", "row_version", "customer_id", "payment_type", "settlement_subtype", "check_due_date", "check_status"),
+    "sales": ("id", "invoice_number", "product_id", "batch_id", "serial_number", "seller_employee_id", "customer_name", "customer_phone", "qty", "returned_qty", "suggested_unit_price", "actual_unit_price", "unit_cost_price", "unit_discount", "total_discount", "price_Markup_unit", "unit_profit", "total_profit", "total_amount", "paid_amount", "settlement_status", "sale_datetime", "warranty_company", "warranty_start", "warranty_months", "warranty_days", "warranty_end", "specifications", "colors_json", "notes", "created_at", "updated_at", "row_version", "customer_id", "payment_type", "settlement_subtype", "check_due_date", "check_status", "extra_cost_share"),
     "service_catalog": ("id", "code", "service_type", "name", "default_fee", "default_side_cost", "description", "is_active", "created_at", "updated_at", "row_version"),
     "service_price_history": ("id", "service_id", "change_date", "old_fee", "new_fee", "created_at", "updated_at"),
-    "service_records": ("id", "invoice_number", "service_id", "seller_employee_id", "technician_employee_id", "service_type", "service_name", "customer_name", "historical_tariff", "service_fee", "side_cost", "paid_amount", "net_profit", "settlement_status", "service_datetime", "description", "created_at", "updated_at", "row_version", "settlement_subtype", "check_due_date", "check_status", "customer_phone", "customer_id", "payment_type"),
+    "service_records": ("id", "invoice_number", "service_id", "seller_employee_id", "technician_employee_id", "service_type", "service_name", "customer_name", "historical_tariff", "service_fee", "side_cost", "paid_amount", "net_profit", "settlement_status", "service_datetime", "description", "created_at", "updated_at", "row_version", "settlement_subtype", "check_due_date", "check_status", "customer_phone", "customer_id", "payment_type", "extra_cost_share"),
     "payments": ("id", "ref_type", "ref_id", "amount", "payment_date", "notes", "created_at", "updated_at", "row_version"),
     "audit_logs": ("id", "action_time", "action_type", "details", "created_at", "updated_at"),
     "installment_plans": ("id", "sale_id", "customer_id", "total_bill", "down_payment", "financed_amount", "installment_count", "interval_days", "start_due_date", "status", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version", "first_installment_paid", "ref_type", "service_record_id"),
@@ -195,9 +195,9 @@ EXPECTED_SCHEMA_COLUMNS = {
     "supplier_installment_plans": ("id", "purchase_invoice_code", "batch_id", "supplier_id", "total_bill", "down_payment", "financed_amount", "installment_count", "interval_days", "start_due_date", "status", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version", "first_installment_paid"),
     "supplier_installment_payments": ("id", "plan_id", "installment_no", "due_date", "due_amount", "paid_amount", "paid_date", "status", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version"),
     "checks": ("id", "direction", "ref_type", "ref_id", "invoice_number", "customer_id", "supplier_id", "party_name", "party_phone", "check_number", "amount", "due_date", "status", "cleared_date", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version"),
-    "invoice_headers": ("id", "invoice_kind", "invoice_number", "party_id", "party_name", "party_phone", "operator_id", "total_amount", "paid_amount", "settlement_status", "settlement_subtype", "check_due_date", "check_status", "first_installment_paid", "item_count", "invoice_datetime", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version", "extra_cost_total"),
-    "proforma_invoices": ("id", "proforma_number", "customer_id", "customer_name", "customer_phone", "seller_employee_id", "proforma_datetime", "valid_until", "status", "converted_sale_invoice", "total_amount", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version", "extra_cost_total", "payment_type", "settlement_status", "settlement_subtype", "paid_amount", "check_due_date", "check_status", "first_installment_paid", "installment_count", "installment_interval_days", "installment_start_due", "converted_service_invoice"),
-    "proforma_items": ("id", "proforma_id", "line_no", "product_id", "batch_id", "qty", "suggested_unit_price", "actual_unit_price", "line_total", "serial_number", "warranty_company", "warranty_start", "warranty_months", "warranty_days", "warranty_end", "specifications", "colors_json", "notes", "created_at", "updated_at", "row_version", "item_kind", "service_id", "service_type", "service_name", "side_cost"),
+    "invoice_headers": ("id", "invoice_kind", "invoice_number", "party_id", "party_name", "party_phone", "operator_id", "total_amount", "paid_amount", "settlement_status", "settlement_subtype", "check_due_date", "check_status", "first_installment_paid", "item_count", "invoice_datetime", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version", "extra_cost_total", "extra_cost_mode"),
+    "proforma_invoices": ("id", "proforma_number", "customer_id", "customer_name", "customer_phone", "seller_employee_id", "proforma_datetime", "valid_until", "status", "converted_sale_invoice", "total_amount", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version", "extra_cost_total", "payment_type", "settlement_status", "settlement_subtype", "paid_amount", "check_due_date", "check_status", "first_installment_paid", "installment_count", "installment_interval_days", "installment_start_due", "converted_service_invoice", "extra_cost_mode"),
+    "proforma_items": ("id", "proforma_id", "line_no", "product_id", "batch_id", "qty", "suggested_unit_price", "actual_unit_price", "line_total", "serial_number", "warranty_company", "warranty_start", "warranty_months", "warranty_days", "warranty_end", "specifications", "colors_json", "notes", "created_at", "updated_at", "row_version", "item_kind", "service_id", "service_type", "service_name", "side_cost", "extra_cost_share"),
 }
 
 def validate_schema_column_order(conn):
@@ -842,10 +842,47 @@ def hash_database_password(raw_password: str, salt: bytes) -> str:
     return hashlib.pbkdf2_hmac("sha256", raw_password.encode("utf-8"), salt, 100000).hex()
 
 
+def normalize_extra_cost_mode(mode, default: str = "proportional") -> str:
+    """Normalize incidental-cost allocation mode to proportional|equal|separate."""
+    raw = str(mode or "").strip().lower()
+    if raw in ("equal", "تقسیم مساوی بین اقلام", "مساوی"):
+        return "equal"
+    if raw in ("separate", "header", "درج مجزا در کل فاکتور", "مجزا", "جداگانه"):
+        return "separate"
+    if raw in ("proportional", "تقسیم به نسبت مبلغ اقلام", "نسبی", "به نسبت مبلغ"):
+        return "proportional"
+    return default if default in ("proportional", "equal", "separate") else "proportional"
+
+
+def allocate_extra_cost(total_extra: int, weights, mode: str = "proportional") -> list[int]:
+    """Deterministically allocate integer incidental cost across lines without losing or gaining Tomans."""
+    n = len(weights or [])
+    if n <= 0:
+        return []
+    tot = max(0, int(total_extra or 0))
+    resolved = normalize_extra_cost_mode(mode)
+    if tot == 0 or resolved == "separate":
+        return [0] * n
+    if resolved == "equal":
+        eff_w = [1] * n
+    else:
+        eff_w = [max(0, int(w or 0)) for w in weights]
+        if sum(eff_w) <= 0:
+            eff_w = [1] * n
+    total_w = sum(eff_w)
+    shares = [(tot * w) // total_w for w in eff_w]
+    rem = tot - sum(shares)
+    if rem > 0:
+        order = sorted(range(n), key=lambda i: ((tot * eff_w[i]) % total_w, -i), reverse=True)
+        for idx in order[:rem]:
+            shares[idx] += 1
+    return shares
+
+
 def receivable_balance(total_amount, paid_amount, settlement_status):
-    """Only partially-settled or unsettled transactions can have a receivable."""
+    """Only partially-settled, installment, or unsettled transactions carry a receivable."""
     status = str(settlement_status or "").strip().replace(" ", "")
-    if status not in ("تسویهجزئی", "تسویه‌نشده", "تسویهنشده"):
+    if status not in ("تسویهجزئی", "تسویه‌نشده", "تسویهنشده", "فروشاقساطی", "خریداقساطی"):
         return 0
     return max(0, int(total_amount or 0) - int(paid_amount or 0))
 
@@ -1419,6 +1456,7 @@ class DatabaseManager:
                     settlement_subtype TEXT NOT NULL DEFAULT '',
                     check_due_date TEXT DEFAULT '',
                     check_status TEXT DEFAULT '',
+                    extra_cost_share INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_share >= 0),
                     FOREIGN KEY(product_id) REFERENCES products(id),
                     FOREIGN KEY(batch_id) REFERENCES batches(id),
                     FOREIGN KEY(seller_employee_id) REFERENCES employees(id),
@@ -1483,6 +1521,7 @@ class DatabaseManager:
                     customer_id INTEGER,
                     payment_type TEXT NOT NULL DEFAULT 'cash'
                         CHECK (payment_type IN ('cash', 'check', 'installment', 'partial')),
+                    extra_cost_share INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_share >= 0),
                     FOREIGN KEY(service_id) REFERENCES service_catalog(id) ON DELETE SET NULL,
                     FOREIGN KEY(seller_employee_id) REFERENCES employees(id),
                     FOREIGN KEY(technician_employee_id) REFERENCES employees(id),
@@ -1598,6 +1637,7 @@ class DatabaseManager:
                     updated_at TEXT NOT NULL DEFAULT '',
                     row_version INTEGER NOT NULL DEFAULT 1,
                     extra_cost_total INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_total >= 0),
+                    extra_cost_mode TEXT NOT NULL DEFAULT 'proportional',
                     UNIQUE(invoice_kind, invoice_number)
                 )
             """)
@@ -1701,10 +1741,11 @@ class DatabaseManager:
                     check_due_date TEXT DEFAULT '',
                     check_status TEXT DEFAULT '',
                     first_installment_paid INTEGER NOT NULL DEFAULT 0 CHECK (first_installment_paid IN (0, 1)),
-                    installment_count INTEGER NOT NULL DEFAULT 1 CHECK (installment_count > 0),
+                    installment_count INTEGER NOT NULL DEFAULT 4 CHECK (installment_count > 0),
                     installment_interval_days INTEGER NOT NULL DEFAULT 30 CHECK (installment_interval_days > 0),
                     installment_start_due TEXT DEFAULT '',
                     converted_service_invoice TEXT DEFAULT '',
+                    extra_cost_mode TEXT NOT NULL DEFAULT 'proportional',
                     FOREIGN KEY(customer_id) REFERENCES customers(id) ON DELETE SET NULL,
                     FOREIGN KEY(seller_employee_id) REFERENCES employees(id) ON DELETE SET NULL
                 )
@@ -1738,6 +1779,7 @@ class DatabaseManager:
                     service_type TEXT DEFAULT '',
                     service_name TEXT DEFAULT '',
                     side_cost INTEGER NOT NULL DEFAULT 0 CHECK (side_cost >= 0),
+                    extra_cost_share INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_share >= 0),
                     FOREIGN KEY(proforma_id) REFERENCES proforma_invoices(id) ON DELETE CASCADE,
                     FOREIGN KEY(product_id) REFERENCES products(id),
                     FOREIGN KEY(batch_id) REFERENCES batches(id),
@@ -1777,6 +1819,7 @@ class DatabaseManager:
                         ("settlement_subtype", "TEXT NOT NULL DEFAULT ''"),
                         ("check_due_date", "TEXT DEFAULT ''"),
                         ("check_status", "TEXT DEFAULT ''"),
+                        ("extra_cost_share", "INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_share >= 0)"),
                     ),
                     "service_records": (
                         ("settlement_subtype", "TEXT NOT NULL DEFAULT ''"),
@@ -1785,12 +1828,14 @@ class DatabaseManager:
                         ("customer_phone", "TEXT DEFAULT ''"),
                         ("customer_id", "INTEGER REFERENCES customers(id) ON DELETE SET NULL"),
                         ("payment_type", "TEXT NOT NULL DEFAULT 'cash'"),
+                        ("extra_cost_share", "INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_share >= 0)"),
                     ),
                     "installment_plans": (
                         ("first_installment_paid", "INTEGER NOT NULL DEFAULT 0 CHECK (first_installment_paid IN (0, 1))"),
                     ),
                     "invoice_headers": (
                         ("extra_cost_total", "INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_total >= 0)"),
+                        ("extra_cost_mode", "TEXT NOT NULL DEFAULT 'proportional'"),
                     ),
                     "proforma_invoices": (
                         ("extra_cost_total", "INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_total >= 0)"),
@@ -1801,10 +1846,14 @@ class DatabaseManager:
                         ("check_due_date", "TEXT DEFAULT ''"),
                         ("check_status", "TEXT DEFAULT ''"),
                         ("first_installment_paid", "INTEGER NOT NULL DEFAULT 0 CHECK (first_installment_paid IN (0, 1))"),
-                        ("installment_count", "INTEGER NOT NULL DEFAULT 1 CHECK (installment_count > 0)"),
+                        ("installment_count", "INTEGER NOT NULL DEFAULT 4 CHECK (installment_count > 0)"),
                         ("installment_interval_days", "INTEGER NOT NULL DEFAULT 30 CHECK (installment_interval_days > 0)"),
                         ("installment_start_due", "TEXT DEFAULT ''"),
                         ("converted_service_invoice", "TEXT DEFAULT ''"),
+                        ("extra_cost_mode", "TEXT NOT NULL DEFAULT 'proportional'"),
+                    ),
+                    "proforma_items": (
+                        ("extra_cost_share", "INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_share >= 0)"),
                     ),
                 }
                 for tbl_name, col_defs in additive_tail_columns.items():
@@ -1869,6 +1918,7 @@ class DatabaseManager:
                                     settlement_subtype TEXT NOT NULL DEFAULT '',
                                     check_due_date TEXT DEFAULT '',
                                     check_status TEXT DEFAULT '',
+                                    extra_cost_share INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_share >= 0),
                                     FOREIGN KEY(product_id) REFERENCES products(id),
                                     FOREIGN KEY(batch_id) REFERENCES batches(id),
                                     FOREIGN KEY(seller_employee_id) REFERENCES employees(id),
@@ -1969,6 +2019,7 @@ class DatabaseManager:
                                     service_type TEXT DEFAULT '',
                                     service_name TEXT DEFAULT '',
                                     side_cost INTEGER NOT NULL DEFAULT 0 CHECK (side_cost >= 0),
+                                    extra_cost_share INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_share >= 0),
                                     FOREIGN KEY(proforma_id) REFERENCES proforma_invoices(id) ON DELETE CASCADE,
                                     FOREIGN KEY(product_id) REFERENCES products(id),
                                     FOREIGN KEY(batch_id) REFERENCES batches(id),
@@ -2851,12 +2902,14 @@ class DatabaseManager:
         operator_name: str = "",
         forced_version: Optional[int] = None,
         extra_cost_total: int = 0,
+        extra_cost_mode: str = "proportional",
     ) -> int:
         if not str(invoice_number or "").strip():
             return 0
         mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
         mod_by = str(operator_name or "").strip()
         clean_extra = self._batch_integer(extra_cost_total, "هزینه جانبی کل")
+        clean_extra_mode = normalize_extra_cost_mode(extra_cost_mode)
         existing = conn.execute(
             "SELECT id, row_version FROM invoice_headers WHERE invoice_kind=? AND invoice_number=?",
             (invoice_kind, invoice_number),
@@ -2870,14 +2923,14 @@ class DatabaseManager:
                     total_amount=?, paid_amount=?, settlement_status=?, settlement_subtype=?,
                     check_due_date=?, check_status=?, first_installment_paid=?, item_count=?,
                     invoice_datetime=?, notes=?, last_modified_by=?, last_modified_at=?,
-                    row_version=?, extra_cost_total=?
+                    row_version=?, extra_cost_total=?, extra_cost_mode=?
                 WHERE id=?
                 """,
                 (
                     party_id, party_name, party_phone, operator_id,
                     int(total_amount), int(paid_amount), settlement_status, settlement_subtype,
                     check_due_date, check_status, 1 if first_installment_paid else 0, max(1, int(item_count)),
-                    invoice_datetime, notes, mod_by, mod_at, new_ver, clean_extra, int(existing["id"]),
+                    invoice_datetime, notes, mod_by, mod_at, new_ver, clean_extra, clean_extra_mode, int(existing["id"]),
                 ),
             )
             return int(existing["id"])
@@ -2887,14 +2940,14 @@ class DatabaseManager:
                 invoice_kind, invoice_number, party_id, party_name, party_phone, operator_id,
                 total_amount, paid_amount, settlement_status, settlement_subtype,
                 check_due_date, check_status, first_installment_paid, item_count,
-                invoice_datetime, notes, last_modified_by, last_modified_at, row_version, extra_cost_total
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                invoice_datetime, notes, last_modified_by, last_modified_at, row_version, extra_cost_total, extra_cost_mode
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 invoice_kind, invoice_number, party_id, party_name, party_phone, operator_id,
                 int(total_amount), int(paid_amount), settlement_status, settlement_subtype,
                 check_due_date, check_status, 1 if first_installment_paid else 0, max(1, int(item_count)),
-                invoice_datetime, notes, mod_by, mod_at, int(forced_version or 1), clean_extra,
+                invoice_datetime, notes, mod_by, mod_at, int(forced_version or 1), clean_extra, clean_extra_mode,
             ),
         )
         return int(cur.lastrowid)
@@ -3726,6 +3779,7 @@ class DatabaseManager:
         check_status="pending",
         installment_plan=None,
         extra_cost_total=None,
+        extra_cost_mode="proportional",
         notes="",
         operator_name="",
         conflict_resolution=None,
@@ -3772,7 +3826,7 @@ class DatabaseManager:
                 "پیش‌پرداخت",
             )
             inst_count = self._batch_integer(
-                installment_plan.get("count", 1),
+                installment_plan.get("count", 4),
                 "تعداد اقساط",
                 minimum=1,
             )
@@ -3789,24 +3843,31 @@ class DatabaseManager:
             first_inst_paid = bool(installment_plan.get("first_installment_paid", False))
             paid_amount = down_p
 
+        resolved_extra_mode = normalize_extra_cost_mode(extra_cost_mode)
         hdr_extra_cost = (
             self._batch_integer(extra_cost_total, "هزینه جانبی کل")
             if extra_cost_total is not None
             else 0
         )
-        prepared_items = []
-        total_invoice_bill = 0
+        raw_validated = []
+        weights = []
         for raw_item in items:
             pid = self._batch_integer(raw_item.get("product_id"), "کالا", minimum=1)
             iqty = self._batch_integer(raw_item.get("initial_qty"), "تعداد خرید", minimum=1)
             u_buy = self._batch_integer(raw_item.get("unit_purchase_price"), "قیمت خرید واحد")
-            # REQ-07: when invoice-level extra_cost_total is specified, store it once on invoice_headers (0 per line)
-            e_cost = (
-                0
-                if extra_cost_total is not None
-                else self._batch_integer(raw_item.get("extra_cost_total", 0), "هزینه جانبی کل")
-            )
             s_sell = self._batch_integer(raw_item.get("suggested_sell_price"), "قیمت فروش پیشنهادی")
+            raw_validated.append((raw_item, pid, iqty, u_buy, s_sell))
+            weights.append(iqty * u_buy)
+
+        alloc_shares = (
+            allocate_extra_cost(hdr_extra_cost, weights, resolved_extra_mode)
+            if extra_cost_total is not None
+            else [self._batch_integer(r[0].get("extra_cost_total", 0), "هزینه جانبی کل") for r in raw_validated]
+        )
+
+        prepared_items = []
+        total_invoice_bill = 0
+        for (raw_item, pid, iqty, u_buy, s_sell), e_cost in zip(raw_validated, alloc_shares):
             e_per_u = round_integer_division(e_cost, iqty)
             u_cost = self._batch_integer(u_buy + e_per_u, "بهای تمام‌شده واحد")
             pct = round(((s_sell - u_cost) / u_cost) * 100, 2) if u_cost > 0 else 0.0
@@ -3827,7 +3888,7 @@ class DatabaseManager:
                 "notes": str(raw_item.get("notes") or notes or "").strip(),
                 "color_json": json.dumps(self._normalize_color_list(raw_item.get("colors")) or [], ensure_ascii=False),
             })
-        if hdr_extra_cost > 0:
+        if extra_cost_total is not None and hdr_extra_cost > 0 and resolved_extra_mode == "separate":
             total_invoice_bill = self._sqlite_integer(total_invoice_bill + hdr_extra_cost, "جمع کل فاکتور خرید با هزینه جانبی")
 
         if resolved_payment_type == "check" and not clean_chk_due:
@@ -3842,7 +3903,7 @@ class DatabaseManager:
                 raise ValueError("پیش‌پرداخت نمی‌تواند از مبلغ کل فاکتور خرید بیشتر باشد.")
             if total_invoice_bill - total_paid_val <= 0:
                 raise ValueError("برای خرید اقساطی باید مبلغی پس از پیش‌پرداخت باقی بماند.")
-            inv_status = "تسویه جزئی" if total_paid_val > 0 else "تسویه‌نشده"
+            inv_status = "خرید اقساطی"
         else:
             total_paid_val, inv_status = self._purchase_settlement(total_invoice_bill, paid_amount)
 
@@ -3966,8 +4027,7 @@ class DatabaseManager:
                 final_status = "تسویه‌شده"
             elif installment_plan:
                 final_status = (
-                    "تسویه‌شده" if final_paid_total >= total_invoice_bill
-                    else ("تسویه جزئی" if final_paid_total > 0 else "تسویه‌نشده")
+                    "تسویه‌شده" if final_paid_total >= total_invoice_bill else "خرید اقساطی"
                 )
             else:
                 final_status = inv_status
@@ -3979,13 +4039,13 @@ class DatabaseManager:
                     line_status = "تسویه‌شده"
                 elif final_paid_total == 0:
                     line_paid = 0
-                    line_status = "تسویه‌نشده"
+                    line_status = "خرید اقساطی" if installment_plan else "تسویه‌نشده"
                 else:
                     line_paid = min(brow["line_bill"], rem_paid)
                     rem_paid = max(0, rem_paid - line_paid)
                     line_status = (
                         "تسویه‌شده" if line_paid >= brow["line_bill"]
-                        else ("تسویه‌نشده" if line_paid == 0 else "تسویه جزئی")
+                        else ("خرید اقساطی" if installment_plan else ("تسویه‌نشده" if line_paid == 0 else "تسویه جزئی"))
                     )
                 conn.execute(
                     "UPDATE batches SET paid_amount=?, settlement_status=? WHERE id=?",
@@ -4043,7 +4103,8 @@ class DatabaseManager:
                 notes=str(notes or "").strip(),
                 operator_name=operator_name,
                 forced_version=bumped_ver,
-                extra_cost_total=hdr_extra_cost,
+                extra_cost_total=(hdr_extra_cost if extra_cost_total is not None else sum(it["extra_cost_total"] for it in prepared_items)),
+                extra_cost_mode=resolved_extra_mode,
             )
 
             self.log_audit(
@@ -4135,12 +4196,18 @@ class DatabaseManager:
                 "SELECT * FROM supplier_installment_plans WHERE purchase_invoice_code=? OR batch_id=? ORDER BY id DESC LIMIT 1",
                 (pinv or hdr_key, int(first["id"])),
             ).fetchone()
+            sum_item_extra = sum(int(it.get("extra_cost_total") or 0) for it in item_dicts)
             hdr_extra = int(hdr["extra_cost_total"]) if hdr and hdr["extra_cost_total"] is not None else 0
-            if hdr_extra == 0 and len(item_dicts) == 1:
-                hdr_extra = int(first.get("extra_cost_total") or 0)
+            if hdr_extra == 0 and sum_item_extra > 0:
+                hdr_extra = sum_item_extra
             sum_lines = sum(int(it["unit_purchase_price"]) * int(it["initial_qty"]) for it in item_dicts)
-            tot_amt = int(hdr["total_amount"]) if hdr else (sum_lines + sum(int(it.get("extra_cost_total") or 0) for it in item_dicts))
+            tot_amt = int(hdr["total_amount"]) if hdr else (sum_lines + max(hdr_extra, sum_item_extra))
             paid_amt = int(hdr["paid_amount"]) if hdr else sum(int(it["paid_amount"] or 0) for it in item_dicts)
+            extra_mode = (
+                str(hdr["extra_cost_mode"] or "proportional")
+                if hdr and "extra_cost_mode" in hdr.keys()
+                else ("separate" if hdr_extra > 0 and sum_item_extra == 0 else "proportional")
+            )
             return {
                 "purchase_invoice_code": pinv or str(first["batch_code"]),
                 "invoice_number": inv_no,
@@ -4149,6 +4216,7 @@ class DatabaseManager:
                 "buyer_employee_id": first["buyer_employee_id"],
                 "purchase_date": first["purchase_date"],
                 "extra_cost_total": hdr_extra,
+                "extra_cost_mode": extra_mode,
                 "total_amount": tot_amt,
                 "paid_amount": paid_amt,
                 "settlement_status": str(hdr["settlement_status"] if hdr else first["settlement_status"]),
@@ -4181,6 +4249,7 @@ class DatabaseManager:
         check_status="pending",
         installment_plan=None,
         extra_cost_total=0,
+        extra_cost_mode="proportional",
         notes="",
         operator_name="",
         expected_existing_version=None,
@@ -4206,6 +4275,7 @@ class DatabaseManager:
             check_status=check_status,
             installment_plan=installment_plan,
             extra_cost_total=extra_cost_total,
+            extra_cost_mode=extra_cost_mode,
             notes=notes,
             operator_name=operator_name,
             conflict_resolution="replace",
@@ -4744,6 +4814,7 @@ class DatabaseManager:
         check_status="pending",
         installment_plan=None,
         extra_cost_total=0,
+        extra_cost_mode="proportional",
         notes="",
         operator_name="",
         conflict_resolution=None,
@@ -4781,7 +4852,7 @@ class DatabaseManager:
                 "پیش‌پرداخت",
             )
             inst_count = self._batch_integer(
-                installment_plan.get("count", 1),
+                installment_plan.get("count", 4),
                 "تعداد اقساط",
                 minimum=1,
             )
@@ -4800,6 +4871,7 @@ class DatabaseManager:
         else:
             paid_amount = self._batch_integer(paid_amount, "مبلغ دریافتی")
 
+        resolved_extra_mode = normalize_extra_cost_mode(extra_cost_mode)
         hdr_extra_cost = self._batch_integer(extra_cost_total, "هزینه جانبی کل")
         prepared_lines = []
         total_invoice_amount = 0
@@ -4829,6 +4901,9 @@ class DatabaseManager:
                 "expected_batch_row_version": raw.get("expected_batch_row_version"),
                 "notes": str(raw.get("notes") or notes or "").strip(),
             })
+        extra_shares = allocate_extra_cost(hdr_extra_cost, [ln["line_total"] for ln in prepared_lines], resolved_extra_mode)
+        for ln, eshare in zip(prepared_lines, extra_shares):
+            ln["extra_cost_share"] = eshare
         if hdr_extra_cost > 0:
             total_invoice_amount = self._batch_integer(
                 total_invoice_amount + hdr_extra_cost,
@@ -4858,6 +4933,7 @@ class DatabaseManager:
                 inst_start_due=inst_start_due if installment_plan else "",
                 first_inst_paid=first_inst_paid,
                 extra_cost_total=hdr_extra_cost,
+                extra_cost_mode=resolved_extra_mode,
                 notes=notes,
                 operator_name=operator_name,
                 conflict_resolution=conflict_resolution,
@@ -4891,6 +4967,7 @@ class DatabaseManager:
         inst_start_due: str = "",
         first_inst_paid: bool = False,
         extra_cost_total: int = 0,
+        extra_cost_mode: str = "proportional",
         notes: str = "",
         operator_name: str = "",
         conflict_resolution=None,
@@ -4948,7 +5025,7 @@ class DatabaseManager:
             inv_status = "تسویه‌شده"
         elif installment_plan:
             inv_paid_initial = paid_amount
-            inv_status = "تسویه جزئی" if inv_paid_initial > 0 else "تسویه‌نشده"
+            inv_status = "فروش اقساطی"
         elif settlement_status in ("تسویه‌شده", "تسویه‌نشده", "تسویه جزئی"):
             inv_status = settlement_status
             if inv_status == "تسویه‌شده":
@@ -4968,9 +5045,15 @@ class DatabaseManager:
                 inv_status = "تسویه جزئی"
                 inv_paid_initial = paid_amount
 
+        resolved_extra_mode = normalize_extra_cost_mode(extra_cost_mode)
+        line_extra_shares = allocate_extra_cost(
+            int(extra_cost_total or 0),
+            [ln["line_total"] for ln in prepared_lines],
+            resolved_extra_mode,
+        )
         cur = conn.cursor()
         inserted_sales = []
-        for line in prepared_lines:
+        for ln_idx, line in enumerate(prepared_lines):
             batch = conn.execute(
                 """SELECT id, batch_code, product_id, remaining_qty, unit_cost_price,
                           colors_json, row_version FROM batches WHERE id=?""",
@@ -5037,8 +5120,8 @@ class DatabaseManager:
                     total_amount, paid_amount, settlement_status, sale_datetime,
                     warranty_company, warranty_start, warranty_months, warranty_days, warranty_end,
                     specifications, colors_json, notes, customer_id, payment_type,
-                    settlement_subtype, check_due_date, check_status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    settlement_subtype, check_due_date, check_status, extra_cost_share
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     invoice_number, line["product_id"], line["batch_id"], line["serial_number"],
@@ -5053,6 +5136,7 @@ class DatabaseManager:
                     line["notes"],
                     int(customer_id) if customer_id is not None else None,
                     resolved_payment_type, clean_subtype, clean_chk_due, clean_chk_status,
+                    int(line.get("extra_cost_share") if line.get("extra_cost_share") is not None else line_extra_shares[ln_idx]),
                 ),
             )
             sid = int(cur.lastrowid)
@@ -5090,8 +5174,7 @@ class DatabaseManager:
             final_status = "تسویه‌شده"
         elif installment_plan:
             final_status = (
-                "تسویه‌شده" if final_paid_total >= total_invoice_amount
-                else ("تسویه جزئی" if final_paid_total > 0 else "تسویه‌نشده")
+                "تسویه‌شده" if final_paid_total >= total_invoice_amount else "فروش اقساطی"
             )
         else:
             final_status = inv_status
@@ -5103,13 +5186,13 @@ class DatabaseManager:
                 l_status = "تسویه‌شده"
             elif final_paid_total == 0:
                 l_paid = 0
-                l_status = "تسویه‌نشده"
+                l_status = "فروش اقساطی" if installment_plan else "تسویه‌نشده"
             else:
                 l_paid = min(srow["line_total"], rem_to_alloc)
                 rem_to_alloc = max(0, rem_to_alloc - l_paid)
                 l_status = (
                     "تسویه‌شده" if l_paid >= srow["line_total"]
-                    else ("تسویه‌نشده" if l_paid == 0 else "تسویه جزئی")
+                    else ("فروش اقساطی" if installment_plan else ("تسویه‌نشده" if l_paid == 0 else "تسویه جزئی"))
                 )
             conn.execute(
                 "UPDATE sales SET paid_amount=?, settlement_status=? WHERE id=?",
@@ -5177,6 +5260,7 @@ class DatabaseManager:
             operator_name=operator_name,
             forced_version=bumped_ver,
             extra_cost_total=int(extra_cost_total or 0),
+            extra_cost_mode=resolved_extra_mode,
         )
 
         self.log_audit(
@@ -5251,6 +5335,7 @@ class DatabaseManager:
                 "seller_employee_id": first["seller_employee_id"],
                 "sale_datetime": first["sale_datetime"] or "",
                 "extra_cost_total": hdr_extra,
+                "extra_cost_mode": str(hdr["extra_cost_mode"] if hdr and "extra_cost_mode" in hdr.keys() else "proportional"),
                 "total_amount": tot_amt,
                 "paid_amount": paid_amt,
                 "settlement_status": str(hdr["settlement_status"] if hdr else first["settlement_status"]),
@@ -5282,6 +5367,7 @@ class DatabaseManager:
         check_status="pending",
         installment_plan=None,
         extra_cost_total=0,
+        extra_cost_mode="proportional",
         notes="",
         operator_name="",
         expected_existing_version=None,
@@ -5306,6 +5392,7 @@ class DatabaseManager:
             check_status=check_status,
             installment_plan=installment_plan,
             extra_cost_total=extra_cost_total,
+            extra_cost_mode=extra_cost_mode,
             notes=notes,
             operator_name=operator_name,
             conflict_resolution="replace",
@@ -5715,6 +5802,7 @@ class DatabaseManager:
         check_status="pending",
         installment_plan=None,
         extra_cost_total=0,
+        extra_cost_mode="proportional",
         operator_name="",
         conflict_resolution=None,
         expected_existing_version=None,
@@ -5744,6 +5832,7 @@ class DatabaseManager:
         )
         if resolved_payment_type == "check" and not clean_chk_due:
             raise ValueError("برای تسویه چکی، تاریخ سررسید چک باید مشخص شود.")
+        resolved_extra_mode = normalize_extra_cost_mode(extra_cost_mode)
         hdr_extra_cost = self._batch_integer(extra_cost_total, "هزینه جانبی کل")
         first_inst_paid = False
         inst_count = 0
@@ -5751,7 +5840,7 @@ class DatabaseManager:
         inst_start_due = ""
         if installment_plan:
             down_p = self._batch_integer(installment_plan.get("down_payment", paid_amount), "پیش‌پرداخت")
-            inst_count = self._batch_integer(installment_plan.get("count", 1), "تعداد اقساط", minimum=1)
+            inst_count = self._batch_integer(installment_plan.get("count", 4), "تعداد اقساط", minimum=1)
             inst_interval = self._batch_integer(installment_plan.get("interval_days", 30), "فاصله اقساط (روز)", minimum=1)
             inst_start_due = str(installment_plan.get("start_due_date") or service_datetime.split(" ")[0]).strip()
             if not inst_start_due:
@@ -5785,6 +5874,7 @@ class DatabaseManager:
                 inst_start_due=inst_start_due,
                 first_inst_paid=first_inst_paid,
                 extra_cost_total=hdr_extra_cost,
+                extra_cost_mode=resolved_extra_mode,
                 operator_name=operator_name,
                 conflict_resolution=conflict_resolution,
                 expected_existing_version=expected_existing_version,
@@ -5817,6 +5907,7 @@ class DatabaseManager:
         inst_start_due: str = "",
         first_inst_paid: bool = False,
         extra_cost_total: int = 0,
+        extra_cost_mode: str = "proportional",
         operator_name: str = "",
         conflict_resolution=None,
         expected_existing_version=None,
@@ -5902,7 +5993,7 @@ class DatabaseManager:
             inv_status = "تسویه‌شده"
         elif installment_plan:
             inv_paid_initial = paid_amount
-            inv_status = "تسویه جزئی" if inv_paid_initial > 0 else "تسویه‌نشده"
+            inv_status = "فروش اقساطی"
         elif settlement_status in ("تسویه‌شده", "تسویه‌نشده", "تسویه جزئی"):
             inv_status = settlement_status
             if inv_status == "تسویه‌شده":
@@ -5922,8 +6013,14 @@ class DatabaseManager:
                 else ("تسویه‌نشده" if inv_paid_initial == 0 else "تسویه جزئی")
             )
 
+        resolved_extra_mode = normalize_extra_cost_mode(extra_cost_mode)
+        srv_extra_shares = allocate_extra_cost(
+            int(extra_cost_total or 0),
+            [ln["service_fee"] for ln in resolved_lines],
+            resolved_extra_mode,
+        )
         inserted_rows = []
-        for line in resolved_lines:
+        for s_idx, line in enumerate(resolved_lines):
             cur = conn.execute(
                 """
                 INSERT INTO service_records (
@@ -5932,8 +6029,8 @@ class DatabaseManager:
                     historical_tariff, service_fee, side_cost, net_profit,
                     paid_amount, settlement_status, service_datetime, description,
                     settlement_subtype, check_due_date, check_status, customer_phone,
-                    customer_id, payment_type
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    customer_id, payment_type, extra_cost_share
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     invoice_number, line["service_id"], line["service_type"], line["service_name"],
@@ -5942,7 +6039,7 @@ class DatabaseManager:
                     0, inv_status, service_datetime, line["description"],
                     clean_subtype, clean_chk_due, clean_chk_status, customer_phone,
                     int(customer_id) if customer_id is not None else None,
-                    resolved_payment_type,
+                    resolved_payment_type, srv_extra_shares[s_idx],
                 ),
             )
             inserted_rows.append({"id": int(cur.lastrowid), "line": line})
@@ -5975,8 +6072,7 @@ class DatabaseManager:
             final_status = "تسویه‌شده"
         elif installment_plan:
             final_status = (
-                "تسویه‌شده" if final_paid_total >= total_invoice_bill
-                else ("تسویه جزئی" if final_paid_total > 0 else "تسویه‌نشده")
+                "تسویه‌شده" if final_paid_total >= total_invoice_bill else "فروش اقساطی"
             )
         else:
             final_status = inv_status
@@ -5990,7 +6086,7 @@ class DatabaseManager:
                 l_status = "تسویه‌شده"
             elif final_paid_total == 0:
                 l_paid = 0
-                l_status = "تسویه‌نشده"
+                l_status = "فروش اقساطی" if installment_plan else "تسویه‌نشده"
             elif final_status == "تسویه‌شده":
                 l_paid = rem_paid if idx_line == len(inserted_rows) - 1 else min(line["service_fee"], rem_paid)
                 rem_paid = max(0, rem_paid - l_paid)
@@ -6000,7 +6096,7 @@ class DatabaseManager:
                 rem_paid = max(0, rem_paid - l_paid)
                 l_status = (
                     "تسویه‌شده" if l_paid >= line["service_fee"]
-                    else ("تسویه‌نشده" if l_paid == 0 else "تسویه جزئی")
+                    else ("فروش اقساطی" if installment_plan else ("تسویه‌نشده" if l_paid == 0 else "تسویه جزئی"))
                 )
             net_profit = self._sqlite_integer(l_paid - line["side_cost"], "سود خالص خدمت")
             total_net_profit = self._sqlite_integer(total_net_profit + net_profit, "جمع سود خدمات")
@@ -6064,6 +6160,7 @@ class DatabaseManager:
             operator_name=operator_name,
             forced_version=bumped_ver,
             extra_cost_total=int(extra_cost_total or 0),
+            extra_cost_mode=resolved_extra_mode,
         )
 
         self.log_audit(
@@ -6132,6 +6229,7 @@ class DatabaseManager:
                 "technician_employee_id": first.get("technician_employee_id"),
                 "service_datetime": first.get("service_datetime") or "",
                 "extra_cost_total": hdr_extra,
+                "extra_cost_mode": str(hdr["extra_cost_mode"] if hdr and "extra_cost_mode" in hdr.keys() else "proportional"),
                 "total_amount": tot_amt,
                 "paid_amount": paid_amt,
                 "settlement_status": str(hdr["settlement_status"] if hdr else first["settlement_status"]),
@@ -6164,6 +6262,7 @@ class DatabaseManager:
         check_status="pending",
         installment_plan=None,
         extra_cost_total=0,
+        extra_cost_mode="proportional",
         operator_name="",
         expected_existing_version=None,
     ) -> str:
@@ -6188,6 +6287,7 @@ class DatabaseManager:
             check_status=check_status,
             installment_plan=installment_plan,
             extra_cost_total=extra_cost_total,
+            extra_cost_mode=extra_cost_mode,
             operator_name=operator_name,
             conflict_resolution="replace",
             expected_existing_version=expected_existing_version,
@@ -7317,7 +7417,7 @@ class DatabaseManager:
                 if srv_row:
                     inv_no = str(srv_row["invoice_number"] or "").strip()
                     new_srv_paid = min(int(srv_row["service_fee"]), int(srv_row["paid_amount"]) + amt)
-                    srv_status = "تسویه‌شده" if new_srv_paid >= int(srv_row["service_fee"]) else "تسویه جزئی"
+                    srv_status = "تسویه‌شده" if new_srv_paid >= int(srv_row["service_fee"]) else "فروش اقساطی"
                     new_net_prof = self._sqlite_integer(new_srv_paid - int(srv_row["side_cost"] or 0), "سود خالص خدمت")
                     conn.execute(
                         "UPDATE service_records SET paid_amount=?, net_profit=?, settlement_status=? WHERE id=?",
@@ -7334,7 +7434,7 @@ class DatabaseManager:
                     ).fetchone()
                     if hdr:
                         h_paid = min(int(hdr["total_amount"]), int(hdr["paid_amount"]) + amt)
-                        h_st = "تسویه‌شده" if h_paid >= int(hdr["total_amount"]) else "تسویه جزئی"
+                        h_st = "تسویه‌شده" if h_paid >= int(hdr["total_amount"]) else "فروش اقساطی"
                         conn.execute(
                             "UPDATE invoice_headers SET paid_amount=?, settlement_status=?, last_modified_by=?, last_modified_at=? WHERE id=?",
                             (h_paid, h_st, mod_by, mod_at, int(hdr["id"])),
@@ -7347,7 +7447,7 @@ class DatabaseManager:
                 if sale_row:
                     inv_no = str(sale_row["invoice_number"] or "").strip()
                     new_sale_paid = min(int(sale_row["total_amount"]), int(sale_row["paid_amount"]) + amt)
-                    sale_status = "تسویه‌شده" if new_sale_paid >= int(sale_row["total_amount"]) else "تسویه جزئی"
+                    sale_status = "تسویه‌شده" if new_sale_paid >= int(sale_row["total_amount"]) else "فروش اقساطی"
                     conn.execute(
                         "UPDATE sales SET paid_amount=?, settlement_status=? WHERE id=?",
                         (new_sale_paid, sale_status, sale_id),
@@ -7363,7 +7463,7 @@ class DatabaseManager:
                     ).fetchone()
                     if hdr:
                         h_paid = min(int(hdr["total_amount"]), int(hdr["paid_amount"]) + amt)
-                        h_st = "تسویه‌شده" if h_paid >= int(hdr["total_amount"]) else "تسویه جزئی"
+                        h_st = "تسویه‌شده" if h_paid >= int(hdr["total_amount"]) else "فروش اقساطی"
                         conn.execute(
                             "UPDATE invoice_headers SET paid_amount=?, settlement_status=?, last_modified_by=?, last_modified_at=? WHERE id=?",
                             (h_paid, h_st, mod_by, mod_at, int(hdr["id"])),
@@ -8172,7 +8272,9 @@ class DatabaseManager:
                     (pinv_code,),
                 ).fetchone()
             rem_to_apply = amt
-            total_bill_all = int(hdr_extra_row["extra_cost_total"] or 0) if hdr_extra_row else 0
+            sum_item_extra = sum(int(br["extra_cost_total"] or 0) for br in batch_rows)
+            hdr_extra_val = int(hdr_extra_row["extra_cost_total"] or 0) if hdr_extra_row else 0
+            total_bill_all = max(0, hdr_extra_val - sum_item_extra)
             prev_hdr_paid = int(hdr_extra_row["paid_amount"] or 0) if hdr_extra_row else 0
             total_paid_all = 0
             for br in batch_rows:
@@ -8182,7 +8284,7 @@ class DatabaseManager:
                 add_here = min(room, rem_to_apply)
                 rem_to_apply = max(0, rem_to_apply - add_here)
                 upd_paid = cur_paid + add_here
-                b_status = "تسویه‌شده" if upd_paid >= line_bill else ("تسویه‌نشده" if upd_paid == 0 else "تسویه جزئی")
+                b_status = "تسویه‌شده" if upd_paid >= line_bill else "خرید اقساطی"
                 conn.execute(
                     "UPDATE batches SET paid_amount=?, settlement_status=? WHERE id=?",
                     (upd_paid, b_status, int(br["id"])),
@@ -8205,7 +8307,7 @@ class DatabaseManager:
                 )
             if pinv_code:
                 eff_hdr_paid = min(total_bill_all, max(total_paid_all, prev_hdr_paid + amt))
-                hdr_st = "تسویه‌شده" if eff_hdr_paid >= total_bill_all else ("تسویه‌نشده" if eff_hdr_paid == 0 else "تسویه جزئی")
+                hdr_st = "تسویه‌شده" if eff_hdr_paid >= total_bill_all else "خرید اقساطی"
                 conn.execute(
                     """
                     UPDATE invoice_headers
@@ -8261,11 +8363,11 @@ class DatabaseManager:
                 SELECT
                     b.supplier_id,
                     COALESCE(NULLIF(b.purchase_invoice_code, ''), NULLIF(b.invoice_number, ''), b.batch_code) AS inv_key,
-                    COALESCE(SUM(b.unit_purchase_price * b.initial_qty + b.extra_cost_total), 0)
-                        + COALESCE(MAX(ih.extra_cost_total), 0) AS inv_total,
+                    COALESCE(SUM(b.unit_purchase_price * b.initial_qty), 0)
+                        + MAX(COALESCE(SUM(b.extra_cost_total), 0), COALESCE(MAX(ih.extra_cost_total), 0)) AS inv_total,
                     MIN(
-                        COALESCE(SUM(b.unit_purchase_price * b.initial_qty + b.extra_cost_total), 0)
-                            + COALESCE(MAX(ih.extra_cost_total), 0),
+                        COALESCE(SUM(b.unit_purchase_price * b.initial_qty), 0)
+                            + MAX(COALESCE(SUM(b.extra_cost_total), 0), COALESCE(MAX(ih.extra_cost_total), 0)),
                         MAX(COALESCE(SUM(b.paid_amount), 0), COALESCE(MAX(ih.paid_amount), 0))
                     ) AS inv_paid
                 FROM batches b
@@ -8398,11 +8500,11 @@ class DatabaseManager:
                 FROM (
                     SELECT
                         COALESCE(NULLIF(b.purchase_invoice_code, ''), NULLIF(b.invoice_number, ''), b.batch_code) AS inv_key,
-                        COALESCE(SUM(b.unit_purchase_price * b.initial_qty + b.extra_cost_total), 0)
-                            + COALESCE(MAX(ih.extra_cost_total), 0) AS inv_tot,
+                        COALESCE(SUM(b.unit_purchase_price * b.initial_qty), 0)
+                            + MAX(COALESCE(SUM(b.extra_cost_total), 0), COALESCE(MAX(ih.extra_cost_total), 0)) AS inv_tot,
                         MIN(
-                            COALESCE(SUM(b.unit_purchase_price * b.initial_qty + b.extra_cost_total), 0)
-                                + COALESCE(MAX(ih.extra_cost_total), 0),
+                            COALESCE(SUM(b.unit_purchase_price * b.initial_qty), 0)
+                                + MAX(COALESCE(SUM(b.extra_cost_total), 0), COALESCE(MAX(ih.extra_cost_total), 0)),
                             MAX(COALESCE(SUM(b.paid_amount), 0), COALESCE(MAX(ih.paid_amount), 0))
                         ) AS inv_paid
                     FROM batches b
@@ -8523,7 +8625,7 @@ class DatabaseManager:
             if ptype == "check" else ""
         )
         first_inst_paid = False
-        inst_count = 1
+        inst_count = 4
         inst_interval = 30
         inst_start_due = ""
         if installment_plan:
@@ -8531,11 +8633,11 @@ class DatabaseManager:
                 installment_plan.get("down_payment", paid_amount if paid_amount is not None else 0),
                 "پیش‌پرداخت",
             )
-            inst_count = self._batch_integer(installment_plan.get("count", 1), "تعداد اقساط", minimum=1)
+            inst_count = self._batch_integer(installment_plan.get("count", 4), "تعداد اقساط", minimum=1)
             inst_interval = self._batch_integer(installment_plan.get("interval_days", 30), "فاصله اقساط (روز)", minimum=1)
             inst_start_due = str(installment_plan.get("start_due_date") or dt_str.split(" ")[0]).strip()
             first_inst_paid = bool(installment_plan.get("first_installment_paid", False))
-            st_val = "تسویه جزئی" if paid_val > 0 else "تسویه‌نشده"
+            st_val = "تسویه‌شده" if paid_val >= total_amount and total_amount > 0 else "فروش اقساطی"
             clean_sub = ""
         elif ptype == "check":
             paid_val = total_amount
@@ -8588,6 +8690,7 @@ class DatabaseManager:
         proforma_datetime="",
         valid_until="",
         extra_cost_total=0,
+        extra_cost_mode="proportional",
         payment_type="cash",
         settlement_status="تسویه‌شده",
         settlement_subtype="تسویه نقدی",
@@ -8609,8 +8712,12 @@ class DatabaseManager:
             dt_str = datetime_format.get_now_datetime(cal, tf)
         v_until = str(valid_until or "").strip()
         clean_notes = str(notes or "").strip()
+        resolved_extra_mode = normalize_extra_cost_mode(extra_cost_mode)
         hdr_extra = self._batch_integer(extra_cost_total, "هزینه جانبی کل")
         prepared, items_total = self._prepare_proforma_items(items, clean_notes)
+        pf_shares = allocate_extra_cost(hdr_extra, [it["line_total"] for it in prepared], resolved_extra_mode)
+        for it, eshare in zip(prepared, pf_shares):
+            it["extra_cost_share"] = eshare
         total_amount = self._sqlite_integer(items_total + hdr_extra, "جمع کل پیش‌فاکتور با هزینه جانبی")
         pmeta = self._normalize_proforma_payment_meta(
             total_amount,
@@ -8649,15 +8756,15 @@ class DatabaseManager:
                 INSERT INTO proforma_invoices (
                     proforma_number, customer_id, customer_name, customer_phone, seller_employee_id,
                     proforma_datetime, valid_until, status, converted_sale_invoice, converted_service_invoice,
-                    total_amount, extra_cost_total, payment_type, settlement_status, settlement_subtype,
+                    total_amount, extra_cost_total, extra_cost_mode, payment_type, settlement_status, settlement_subtype,
                     paid_amount, check_due_date, check_status, first_installment_paid,
                     installment_count, installment_interval_days, installment_start_due,
                     notes, last_modified_by, last_modified_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     clean_num, customer_id, c_name, c_phone, seller_employee_id,
-                    dt_str, v_until, total_amount, hdr_extra,
+                    dt_str, v_until, total_amount, hdr_extra, resolved_extra_mode,
                     pmeta["payment_type"], pmeta["settlement_status"], pmeta["settlement_subtype"],
                     pmeta["paid_amount"], pmeta["check_due_date"], pmeta["check_status"],
                     pmeta["first_installment_paid"], pmeta["installment_count"],
@@ -8674,8 +8781,8 @@ class DatabaseManager:
                         suggested_unit_price, actual_unit_price, line_total,
                         serial_number, warranty_company, warranty_start, warranty_months,
                         warranty_days, warranty_end, specifications, colors_json, notes,
-                        item_kind, service_id, service_type, service_name, side_cost
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        item_kind, service_id, service_type, service_name, side_cost, extra_cost_share
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         pf_id, line_no, item["product_id"], item["batch_id"], item["qty"],
@@ -8684,7 +8791,7 @@ class DatabaseManager:
                         item["warranty_months"], item["warranty_days"], item["warranty_end"],
                         item["specifications"], item["colors_json"], item["notes"],
                         item["item_kind"], item["service_id"], item["service_type"],
-                        item["service_name"], item["side_cost"],
+                        item["service_name"], item["side_cost"], int(item.get("extra_cost_share") or 0),
                     ),
                 )
             self.log_audit(
@@ -8710,6 +8817,7 @@ class DatabaseManager:
         valid_until="",
         status="open",
         extra_cost_total=0,
+        extra_cost_mode="proportional",
         payment_type="cash",
         settlement_status="تسویه‌شده",
         settlement_subtype="تسویه نقدی",
@@ -8733,8 +8841,12 @@ class DatabaseManager:
         if clean_st not in ("open", "cancelled"):
             clean_st = "open"
         clean_notes = str(notes or "").strip()
+        resolved_extra_mode = normalize_extra_cost_mode(extra_cost_mode)
         hdr_extra = self._batch_integer(extra_cost_total, "هزینه جانبی کل")
         prepared, items_total = self._prepare_proforma_items(items, clean_notes)
+        pf_shares = allocate_extra_cost(hdr_extra, [it["line_total"] for it in prepared], resolved_extra_mode)
+        for it, eshare in zip(prepared, pf_shares):
+            it["extra_cost_share"] = eshare
         total_amount = self._sqlite_integer(items_total + hdr_extra, "جمع کل پیش‌فاکتور با هزینه جانبی")
         pmeta = self._normalize_proforma_payment_meta(
             total_amount,
@@ -8764,7 +8876,7 @@ class DatabaseManager:
                 UPDATE proforma_invoices
                 SET proforma_number=?, customer_id=?, customer_name=?, customer_phone=?,
                     seller_employee_id=?, proforma_datetime=?, valid_until=?, status=?,
-                    total_amount=?, extra_cost_total=?, payment_type=?, settlement_status=?,
+                    total_amount=?, extra_cost_total=?, extra_cost_mode=?, payment_type=?, settlement_status=?,
                     settlement_subtype=?, paid_amount=?, check_due_date=?, check_status=?,
                     first_installment_paid=?, installment_count=?, installment_interval_days=?,
                     installment_start_due=?, notes=?, last_modified_by=?, last_modified_at=?
@@ -8773,7 +8885,7 @@ class DatabaseManager:
                 (
                     final_num, customer_id, c_name, c_phone, seller_employee_id,
                     dt_str or old["proforma_datetime"], v_until, clean_st,
-                    total_amount, hdr_extra,
+                    total_amount, hdr_extra, resolved_extra_mode,
                     pmeta["payment_type"], pmeta["settlement_status"], pmeta["settlement_subtype"],
                     pmeta["paid_amount"], pmeta["check_due_date"], pmeta["check_status"],
                     pmeta["first_installment_paid"], pmeta["installment_count"],
@@ -8790,8 +8902,8 @@ class DatabaseManager:
                         suggested_unit_price, actual_unit_price, line_total,
                         serial_number, warranty_company, warranty_start, warranty_months,
                         warranty_days, warranty_end, specifications, colors_json, notes,
-                        item_kind, service_id, service_type, service_name, side_cost
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        item_kind, service_id, service_type, service_name, side_cost, extra_cost_share
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         pf_id, line_no, item["product_id"], item["batch_id"], item["qty"],
@@ -8800,7 +8912,7 @@ class DatabaseManager:
                         item["warranty_months"], item["warranty_days"], item["warranty_end"],
                         item["specifications"], item["colors_json"], item["notes"],
                         item["item_kind"], item["service_id"], item["service_type"],
-                        item["service_name"], item["side_cost"],
+                        item["service_name"], item["side_cost"], int(item.get("extra_cost_share") or 0),
                     ),
                 )
             self.log_audit(conn, "ویرایش پیش‌فاکتور", f"شماره: {final_num} | مبلغ کل: {total_amount:,}")
@@ -8899,6 +9011,16 @@ class DatabaseManager:
                 """,
                 (new_tot, new_extra, mod_by, mod_at, pf_id),
             )
+            pf_mode = normalize_extra_cost_mode(
+                pf["extra_cost_mode"] if "extra_cost_mode" in pf.keys() else "proportional"
+            )
+            all_pi = conn.execute(
+                "SELECT id, line_total FROM proforma_items WHERE proforma_id=? ORDER BY line_no ASC, id ASC",
+                (pf_id,),
+            ).fetchall()
+            re_shares = allocate_extra_cost(new_extra, [int(r["line_total"]) for r in all_pi], pf_mode)
+            for pi_row, sh in zip(all_pi, re_shares):
+                conn.execute("UPDATE proforma_items SET extra_cost_share=? WHERE id=?", (sh, int(pi_row["id"])))
             self.log_audit(
                 conn,
                 "افزودن خدمت به پیش‌فاکتور",
@@ -9089,7 +9211,7 @@ class DatabaseManager:
             if eff_inst is None and eff_ptype == "installment":
                 eff_inst = {
                     "down_payment": int(pf["paid_amount"] or 0),
-                    "count": max(1, int(pf["installment_count"] or 1)),
+                    "count": max(1, int(pf["installment_count"] or 4)),
                     "interval_days": max(1, int(pf["installment_interval_days"] or 30)),
                     "start_due_date": str(pf["installment_start_due"] or clean_dt.split(" ")[0]).strip(),
                     "first_installment_paid": bool(int(pf["first_installment_paid"] or 0)),
@@ -9131,6 +9253,9 @@ class DatabaseManager:
                 )
 
             hdr_extra = int(pf["extra_cost_total"] or 0)
+            hdr_extra_mode = normalize_extra_cost_mode(
+                pf["extra_cost_mode"] if "extra_cost_mode" in pf.keys() else "proportional"
+            )
             product_lines = []
             service_lines = []
             product_subtotal = 0
@@ -9202,6 +9327,7 @@ class DatabaseManager:
                     inst_start_due=inst_start_due,
                     first_inst_paid=first_inst_paid,
                     extra_cost_total=hdr_extra,
+                    extra_cost_mode=hdr_extra_mode,
                     notes=str(pf["notes"] or "").strip(),
                     operator_name=operator_name,
                     conflict_resolution=conflict_resolution,
@@ -9232,6 +9358,7 @@ class DatabaseManager:
                     inst_start_due=inst_start_due,
                     first_inst_paid=first_inst_paid,
                     extra_cost_total=hdr_extra,
+                    extra_cost_mode=hdr_extra_mode,
                     operator_name=operator_name,
                     conflict_resolution=conflict_resolution,
                     expected_existing_version=expected_existing_version,
@@ -9243,7 +9370,10 @@ class DatabaseManager:
                 srv_bill = service_subtotal
                 sale_paid = min(sale_bill, eff_paid_total)
                 srv_paid = min(srv_bill, max(0, eff_paid_total - sale_paid))
-                sale_st = "تسویه‌شده" if sale_paid >= sale_bill else ("تسویه‌نشده" if sale_paid == 0 else "تسویه جزئی")
+                sale_st = (
+                    "تسویه‌شده" if sale_paid >= sale_bill
+                    else ("فروش اقساطی" if eff_inst else ("تسویه‌نشده" if sale_paid == 0 else "تسویه جزئی"))
+                )
                 srv_st = "تسویه‌شده" if srv_paid >= srv_bill else ("تسویه‌نشده" if srv_paid == 0 else "تسویه جزئی")
                 converted_sale_inv = self._insert_sale_invoice_tx(
                     conn,
@@ -9267,6 +9397,7 @@ class DatabaseManager:
                     inst_start_due=inst_start_due,
                     first_inst_paid=first_inst_paid,
                     extra_cost_total=hdr_extra,
+                    extra_cost_mode=hdr_extra_mode,
                     notes=str(pf["notes"] or "").strip(),
                     operator_name=operator_name,
                     conflict_resolution=conflict_resolution,

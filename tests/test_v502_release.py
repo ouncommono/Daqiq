@@ -96,10 +96,10 @@ def _prod_id(db: DatabaseManager, code: str) -> int:
 
 def test_v502_req00_req19_version_upgrade_and_license_features(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() == "5.0.2"
-    assert db_mod.get_live_app_version() == "5.0.2"
-    assert main_mod.APP_VERSION == "5.0.2"
-    assert create_device_request_dict(store_name="تست")["app_version"] == "5.0.2"
+    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.0.2", "5.0.3")
+    assert db_mod.get_live_app_version() in ("5.0.2", "5.0.3")
+    assert main_mod.APP_VERSION in ("5.0.2", "5.0.3")
+    assert create_device_request_dict(store_name="تست")["app_version"] in ("5.0.2", "5.0.3")
 
     # New v5.0.2 licensing subfeatures
     for key, parent in (
@@ -196,6 +196,7 @@ def test_v502_req01_req03_req06_multi_item_editing_and_extra_costs(tmp_path, mon
         paid_amount=80_500_000,
         settlement_status="تسویه‌شده",
         extra_cost_total=500_000,
+        extra_cost_mode="separate",
     )
     det_p = db.get_purchase_invoice_detail(pinv)
     assert len(det_p["items"]) == 2
@@ -413,8 +414,8 @@ def test_v502_ui_layout_kpis_ledgers_employees_and_settings(tmp_path, monkeypatc
     svc = _make_mock_service()
     win = main_mod.MainWindow(db, active_employee=None, license_service=svc)
     try:
-        # REQ-02 & REQ-16: Dynamic sidebar width & Light header gradient
-        assert win.tabs._compute_expanded_width() >= 224
+        # REQ-02 & REQ-16: Tight sidebar width & Light header gradient
+        assert 150 <= win.tabs._compute_expanded_width() <= 224
         assert "stop:0 #1e3a8a" in win.top_bar.styleSheet()
         assert "stop:1 #0284c7" in win.top_bar.styleSheet()
 

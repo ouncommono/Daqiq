@@ -49,6 +49,19 @@ def _fail_fast_static_box(kind: str):
     return _blocker
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _isolate_repo_app_config(tmp_path_factory):
+    """Prevent tests that omit monkeypatching database.CONFIG_FILE from mutating tracked repo app_config.json."""
+    import database as db_mod
+    orig_cfg = db_mod.CONFIG_FILE
+    isolated_cfg = str(tmp_path_factory.mktemp("cfg") / "app_config.json")
+    db_mod.CONFIG_FILE = isolated_cfg
+    try:
+        yield
+    finally:
+        db_mod.CONFIG_FILE = orig_cfg
+
+
 @pytest.fixture(autouse=True)
 def _prevent_blocking_modal_exec(monkeypatch, request):
     """Fail fast instead of hanging if any test triggers an unmocked modal event loop."""

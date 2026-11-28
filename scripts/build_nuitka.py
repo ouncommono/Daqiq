@@ -20,7 +20,7 @@ def get_version(repo_root: Path) -> str:
     v_path = repo_root / "VERSION"
     if v_path.is_file():
         return v_path.read_text(encoding="utf-8").strip()
-    return "5.0.2"
+    return "5.0.3"
 
 
 def compute_sha256(file_path: Path) -> str:
@@ -78,8 +78,7 @@ def build(mode: str, repo_root: Path, skip_shards: bool = False) -> int:
         "--noinclude-IPython-mode=nofollow",
         "--nofollow-import-to=pytest,unittest,doctest,pydoc,tkinter,turtle,distutils,lib2to3,setuptools,pip,wheel,tools,troubleshooter",
         "--windows-console-mode=attach",
-        f"--windows-icon-from-ico={repo_root / 'assets' / 'daqiq_troubleshooter.ico'}",
-        f"--include-data-files={repo_root / 'assets' / 'daqiq_troubleshooter.ico'}=assets/daqiq_troubleshooter.ico",
+        f"--windows-icon-from-ico={repo_root / 'assets' / 'daqiq_logo.ico'}",
         f"--company-name=ouncommono",
         f"--product-name=Daqiq",
         f"--file-version={version}.0",
