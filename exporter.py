@@ -255,12 +255,15 @@ def export_safe_inventory_excel(
                 b.suggested_sell_price,
                 b.remaining_qty,
                 b.settlement_status AS purchase_status,
+                b.payment_type,
                 b.settlement_subtype,
                 b.check_due_date,
                 b.paid_amount AS purchase_paid_amount,
                 b.unit_purchase_price,
                 b.unit_cost_price,
                 b.extra_cost_total,
+                COALESCE(ih.extra_cost_total, 0) AS hdr_extra_cost_total,
+                COALESCE(ih.extra_cost_mode, 'proportional') AS extra_cost_mode,
                 b.upgrade_cost_unit,
                 b.profit_pct,
                 b.notes AS shipment_notes,
@@ -274,6 +277,9 @@ def export_safe_inventory_excel(
             LEFT JOIN suppliers sup ON sup.id = b.supplier_id
             LEFT JOIN employees emp ON emp.id = b.buyer_employee_id
             LEFT JOIN warranty_history wh ON wh.batch_id = b.id
+            LEFT JOIN invoice_headers ih
+              ON ih.invoice_kind = 'batch'
+             AND ih.invoice_number = COALESCE(NULLIF(TRIM(b.purchase_invoice_code), ''), NULLIF(TRIM(b.invoice_number), ''), b.batch_code)
             WHERE p.is_active = 1 AND b.remaining_qty > 0
             ORDER BY b.updated_at DESC, b.id DESC
         """).fetchall()
@@ -329,8 +335,18 @@ def export_safe_inventory_excel(
             "sold_qty": int(row["sold_qty"] or 0),
             "returned_qty": int(row["returned_qty"] or 0),
             "stock": int(row["remaining_qty"] or 0),
-            "purchase_status": row["purchase_status"] or "-",
-            "settlement_subtype": row["settlement_subtype"] or "تسویه نقدی",
+            "purchase_status": (
+                "خرید اقساطی"
+                if (
+                    str(row["payment_type"] or "").strip().lower() == "installment"
+                    and str(row["purchase_status"] or "").strip() != "تسویه‌شده"
+                )
+                else (row["purchase_status"] or "-")
+            ),
+            "settlement_subtype": (
+                row["settlement_subtype"]
+                or ("پرداخت اقساطی" if str(row["payment_type"] or "").strip().lower() == "installment" else "تسویه نقدی")
+            ),
             "check_due_date": row["check_due_date"] or "-",
             "purchase_paid_amount": int(row["purchase_paid_amount"] or 0),
             "purchase_unit_price": int(row["unit_purchase_price"] or 0),

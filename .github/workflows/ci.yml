@@ -45,11 +45,12 @@ jobs:
           pip install -r requirements-build.txt
           pip install zstandard
 
-      - name: Verify default_taxonomy.json integrity
+      - name: Verify default_taxonomy.json and icon asset integrity
         shell: pwsh
         run: |
-          python -c "import json, pathlib; data = json.loads(pathlib.Path('default_taxonomy.json').read_text(encoding='utf-8')); assert isinstance(data, dict) and data.get('categories'), 'Invalid default_taxonomy.json'"
-          Write-Output "default_taxonomy.json JSON contract verified."
+          python -c "import hashlib, json, pathlib; data = json.loads(pathlib.Path('default_taxonomy.json').read_text(encoding='utf-8')); assert isinstance(data, dict) and data.get('categories'), 'Invalid default_taxonomy.json'; h_main = hashlib.sha256(pathlib.Path('assets/daqiq_logo.ico').read_bytes()).hexdigest(); h_ts = hashlib.sha256(pathlib.Path('assets/daqiq_troubleshooter.ico').read_bytes()).hexdigest(); assert h_main != h_ts, 'Main icon and Troubleshooter icon must be distinct!'; build_src = pathlib.Path('scripts/build_nuitka.py').read_text(encoding='utf-8'); assert 'daqiq_logo.ico' in build_src and '--windows-icon-from-ico={repo_root' not in build_src"
+          python -c "import pathlib; src = pathlib.Path('scripts/build_nuitka.py').read_text(encoding='utf-8'); main_sec = src.split('def build_troubleshooter')[0]; assert 'daqiq_logo.ico' in main_sec and 'daqiq_troubleshooter.ico' not in main_sec, 'Main Nuitka build must use daqiq_logo.ico only!'"
+          Write-Output "default_taxonomy.json and distinct icon contracts verified."
 
       - name: Scan repository for signing secrets and residual build artifacts
         shell: pwsh
@@ -165,7 +166,7 @@ jobs:
         shell: pwsh
         run: |
           $ver = (Get-Content VERSION).Trim()
-          if (-not $ver) { $ver = "5.0.1" }
+          if (-not $ver) { $ver = "5.0.3" }
           Write-Output "APP_VERSION=$ver" >> $env:GITHUB_ENV
           Write-Output "Building Daqiq onefile for version: $ver"
 
@@ -340,7 +341,7 @@ jobs:
         shell: pwsh
         run: |
           $ver = (Get-Content VERSION).Trim()
-          if (-not $ver) { $ver = "5.0.1" }
+          if (-not $ver) { $ver = "5.0.3" }
           Write-Output "APP_VERSION=$ver" >> $env:GITHUB_ENV
 
       - name: Download Build Artifacts
@@ -382,8 +383,8 @@ jobs:
             gh pr create `
               --base main `
               --head $currentBranch `
-              --title "Release v${{ env.APP_VERSION }} - Multi-Item Invoices, Check Ledger, LAN Invoice Resolution, User Performance & Full UI/UX Upgrade" `
-              --body "Daqiq v${{ env.APP_VERSION }} Final Commercial Release featuring multi-item atomic Purchases/Sales/Services invoices, full Check Management & Suppliers/Customers clearance, 3-option LAN duplicate invoice conflict resolution, barcode/code Enter selection, unified Installment status, 4-card Customers KPI & User Performance reporting, semantic neutral-zero coloring, and Complete-Wipe Zero-Qt Troubleshooter. Strictly unmerged."
+              --title "Release v${{ env.APP_VERSION }} - Full Invoice Editing, Service Installments, Proforma PI-, Report Alignment & High-Res Charts" `
+              --body "Daqiq v${{ env.APP_VERSION }} Commercial Release featuring multi-item invoice editing, service installment plans, PI- proforma prefix & service appending, unified ledger dropdowns, Print/PDF/Word layout parity, high-res >=2400px chart exports, and wrench-badged Zero-Qt Troubleshooter. Strictly unmerged."
           }
 
       - name: Publish Official Release on Matching Version Tag

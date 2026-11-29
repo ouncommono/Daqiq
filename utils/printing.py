@@ -17,7 +17,7 @@ from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.shared import Mm, Pt, RGBColor
 from PySide6.QtCore import QBuffer, QIODevice, QMarginsF, QPointF, QRectF, QSizeF, Qt
-from PySide6.QtGui import QColor, QFont, QImage, QPageLayout, QPageSize, QPainter, QTextDocument
+from PySide6.QtGui import QColor, QFont, QImage, QPageLayout, QPageSize, QPainter, QTextDocument, QTextOption
 from PySide6.QtPrintSupport import QPrintDialog, QPrintPreviewWidget, QPrinter
 from PySide6.QtWidgets import (
     QComboBox,
@@ -51,50 +51,41 @@ FORBIDDEN_SALES_INVOICE_TERMS = (
     "total_profit",
 )
 
-_LRI = "\u2066"
-_PDI = "\u2069"
+_BIDI_STRIP_RE = re.compile(r"[\u2066-\u2069]")
 
 _DATE_TIME_TOKEN_RE = re.compile(
-    r"(?<!\u2066)"
     r"("
     r"[0-9۰-۹٠-٩]{2,4}[/\-][0-9۰-۹٠-٩]{1,2}[/\-][0-9۰-۹٠-٩]{1,4}"
-    r"(?:\s+[0-9۰-۹٠-٩]{1,2}:[0-9۰-۹٠-٩]{2}(?::[0-9۰-۹٠-٩]{2})?(?:\s*(?:AM|PM|am|pm|ق\.ظ|ب\.ظ))?)?"
+    r"(?:\s+[0-9۰-۹٠-٩]{1,2}:[0-9۰-۹٠-٩]{2}(?::[0-9۰-۹٠-٩]{2})?(?:\s*(?:AM|PM|am|pm))?)?"
     r"|"
-    r"[0-9۰-۹٠-٩]{1,2}:[0-9۰-۹٠-٩]{2}(?::[0-9۰-۹٠-٩]{2})?(?:\s*(?:AM|PM|am|pm|ق\.ظ|ب\.ظ))?"
+    r"[0-9۰-۹٠-٩]{1,2}:[0-9۰-۹٠-٩]{2}(?::[0-9۰-۹٠-٩]{2})?(?:\s*(?:AM|PM|am|pm))?"
     r")"
-    r"(?!\u2069)"
 )
 
 
 def isolate_bidi_dates(text: Any) -> str:
-    """Wrap every date, time, or datetime token in LRI..PDI (U+2066..U+2069) so RTL never flips dates."""
+    """Strip any stray Unicode bidi isolate characters (U+2066..U+2069) without emitting invisible glyphs."""
     if text is None:
         return ""
     raw = str(text)
     if not raw:
         return raw
-
-    def _wrap(m: re.Match) -> str:
-        tok = m.group(1)
-        return f"{_LRI}{tok}{_PDI}"
-
-    return _DATE_TIME_TOKEN_RE.sub(_wrap, raw)
+    return _BIDI_STRIP_RE.sub("", raw)
 
 
 def _esc_html_dates(val: Any) -> str:
-    """HTML-escape text while isolating every date/time token inside <span dir='ltr'>U+2066...U+2069</span>."""
+    """Escape HTML and lock every numeric date/time token strictly LTR via markup + &nbsp; (zero U+2066..U+2069)."""
     raw = "" if val is None else str(val)
     if not raw:
         return ""
-    # Strip existing isolates temporarily to emit uniform spans cleanly
-    cleaned = raw.replace(_LRI, "").replace(_PDI, "")
+    cleaned = _BIDI_STRIP_RE.sub("", raw)
     parts: List[str] = []
     pos = 0
     for m in _DATE_TIME_TOKEN_RE.finditer(cleaned):
         if m.start() > pos:
             parts.append(html.escape(cleaned[pos:m.start()], quote=True))
-        tok = html.escape(m.group(1), quote=True)
-        parts.append(f"<span dir='ltr' style='unicode-bidi:isolate;'>{_LRI}{tok}{_PDI}</span>")
+        tok_html = html.escape(m.group(1), quote=True).replace(" ", "&nbsp;")
+        parts.append(f"<bdo dir='ltr' style='unicode-bidi:bidi-override;'>{tok_html}</bdo>")
         pos = m.end()
     if pos < len(cleaned):
         parts.append(html.escape(cleaned[pos:], quote=True))
@@ -121,6 +112,25 @@ def to_ascii_digits(text: Any) -> str:
     if text is None:
         return ""
     return str(text).translate(_PERSIAN_TO_ASCII)
+
+
+def default_print_filename(prefix: str = "Daqiq", ext: str = "pdf", calendar_mode: str = "jalali") -> str:
+    """Generate a descriptive timestamped export filename (Daqiq_<Date>_<Time>.<ext>)."""
+    import datetime as _dt
+    try:
+        import jdatetime as _jdt
+    except Exception:
+        _jdt = None
+    now_g = _dt.datetime.now()
+    if str(calendar_mode or "jalali").lower() == "jalali" and _jdt is not None:
+        now_j = _jdt.datetime.fromgregorian(datetime=now_g)
+        date_part = now_j.strftime("%Y-%m-%d")
+    else:
+        date_part = now_g.strftime("%Y-%m-%d")
+    time_part = now_g.strftime("%H-%M-%S")
+    safe_prefix = re.sub(r"[^A-Za-z0-9_\-]+", "_", str(prefix or "Daqiq")).strip("_") or "Daqiq"
+    clean_ext = str(ext or "pdf").lstrip(".")
+    return f"{safe_prefix}_{date_part}_{time_part}.{clean_ext}"
 
 
 def _fmt_int_fa(val: Any) -> str:
@@ -186,24 +196,27 @@ def build_sales_invoice_spec(
     inv_display = "، ".join(inv_nos) if inv_nos else "-"
     customer = str(first.get("customer_name") or "").strip()
     cust_phone = str(first.get("customer_phone") or "").strip()
+    seller_name = str(first.get("seller_name") or first.get("employee_name") or "").strip()
     sale_dt = to_persian_digits(str(first.get("sale_datetime") or print_time or "-").strip())
 
     meta: List[Tuple[str, str]] = [
         ("شماره فاکتور", inv_display),
         ("تاریخ و ساعت", sale_dt),
+        ("خریدار", customer if customer and customer != "-" else "-"),
+        ("تلفن خریدار", to_persian_digits(cust_phone) if cust_phone and cust_phone != "-" else "-"),
+        ("فروشنده", seller_name if seller_name and seller_name != "-" else "-"),
     ]
-    if customer and customer != "-":
-        meta.append(("خریدار", customer))
-    if cust_phone and cust_phone != "-":
-        meta.append(("تلفن خریدار", to_persian_digits(cust_phone)))
 
     rows: List[List[str]] = []
     grand_total = 0
     grand_discount = 0
-    grand_paid = 0
+    grand_paid_row = 0
     any_installment = False
     has_warranty = False
     clean_notes: List[str] = []
+    inv_extra_seen: Dict[str, int] = {}
+    inv_paid_seen: Dict[str, int] = {}
+    inv_total_seen: Dict[str, int] = {}
 
     for r in records:
         w = str(r.get("warranty_text") or "").strip()
@@ -225,10 +238,22 @@ def build_sales_invoice_spec(
         disc = int(item.get("total_discount") or 0)
         line_total = int(item.get("total_amount") or 0)
         paid = int(item.get("paid_amount") or 0)
+        inv_key = str(item.get("invoice_number") or f"__row_{idx}")
+        if item.get("hdr_extra_cost_total") is not None and inv_key not in inv_extra_seen:
+            inv_extra_seen[inv_key] = int(item.get("hdr_extra_cost_total") or 0)
+        if item.get("hdr_paid_amount") is not None and inv_key not in inv_paid_seen:
+            inv_paid_seen[inv_key] = int(item.get("hdr_paid_amount") or 0)
+        if item.get("hdr_total_amount") is not None and inv_key not in inv_total_seen:
+            inv_total_seen[inv_key] = int(item.get("hdr_total_amount") or 0)
         grand_total += line_total
         grand_discount += disc
-        grand_paid += paid
-        if str(item.get("payment_type") or "").lower() in ("installment", "credit") or (line_total > paid and paid >= 0):
+        grand_paid_row += paid
+        st_str = str(item.get("settlement_status") or "")
+        if (
+            str(item.get("payment_type") or "").lower() in ("installment", "credit")
+            or "اقساط" in st_str
+            or (line_total > paid and paid >= 0)
+        ):
             any_installment = True
 
         # Concise customer-facing item label (brand + model only, never category/batch/internal codes)
@@ -251,11 +276,18 @@ def build_sales_invoice_spec(
         if n and not any(bad in n.lower() for bad in FORBIDDEN_SALES_INVOICE_TERMS):
             clean_notes.append(n)
 
+    total_extra_hdr = sum(inv_extra_seen.values()) if inv_extra_seen else sum(int(r.get("extra_cost_share") or 0) for r in records)
+    grand_paid = sum(inv_paid_seen.values()) if inv_paid_seen else grand_paid_row
+    grand_payable = max(sum(inv_total_seen.values()), grand_total + total_extra_hdr) if inv_total_seen else (grand_total + total_extra_hdr)
+
     summary: List[Tuple[str, str]] = []
     if grand_discount > 0:
         summary.append(("تخفیف کل", f"{_fmt_int_fa(grand_discount)} تومان"))
-    summary.append(("جمع کل قابل پرداخت", f"{_fmt_int_fa(grand_total)} تومان"))
-    remaining = max(0, grand_total - grand_paid)
+    if total_extra_hdr > 0:
+        summary.append(("جمع کل اقلام", f"{_fmt_int_fa(grand_total)} تومان"))
+        summary.append(("هزینه جانبی فاکتور", f"{_fmt_int_fa(total_extra_hdr)} تومان"))
+    summary.append(("جمع کل قابل پرداخت", f"{_fmt_int_fa(grand_payable)} تومان"))
+    remaining = max(0, grand_payable - grand_paid)
     first_item = records[0] if records else {}
     is_chk = (
         str(first_item.get("settlement_subtype") or "").strip() == "تسویه چکی"
@@ -304,30 +336,33 @@ def build_proforma_invoice_spec(
     pf_display = "، ".join(pf_nos) if pf_nos else "-"
     customer = str(first.get("customer_name") or "").strip()
     cust_phone = str(first.get("customer_phone") or "").strip()
+    seller_name = str(first.get("seller_name") or first.get("employee_name") or "").strip()
     pf_dt = to_persian_digits(str(first.get("proforma_datetime") or print_time or "-").strip())
     valid_until = to_persian_digits(str(first.get("valid_until") or "").strip())
 
     meta: List[Tuple[str, str]] = [
         ("شماره پیش‌فاکتور", pf_display),
         ("تاریخ صدور", pf_dt),
+        ("تاریخ اعتبار", valid_until if valid_until and valid_until != "-" else "-"),
+        ("خریدار", customer if customer and customer != "-" else "-"),
+        ("تلفن خریدار", to_persian_digits(cust_phone) if cust_phone and cust_phone != "-" else "-"),
+        ("فروشنده", seller_name if seller_name and seller_name != "-" else "-"),
     ]
-    if valid_until and valid_until != "-":
-        meta.append(("تاریخ اعتبار", valid_until))
-    if customer and customer != "-":
-        meta.append(("خریدار", customer))
-    if cust_phone and cust_phone != "-":
-        meta.append(("تلفن خریدار", to_persian_digits(cust_phone)))
 
     headers = ["ردیف", "شرح کالا", "تعداد", "فی (تومان)", "مبلغ کل (تومان)"]
     widths = [8, 48, 10, 16, 18]
     rows: List[List[str]] = []
     grand_total = 0
     clean_notes: List[str] = []
+    pf_extra_seen: Dict[str, int] = {}
     for idx, item in enumerate(records, 1):
         qty = int(item.get("qty") or 0)
         unit_price = int(item.get("actual_unit_price") or 0)
         line_total = int(item.get("line_total") or (qty * unit_price))
         grand_total += line_total
+        pf_key = str(item.get("proforma_number") or f"__pf_{idx}")
+        if item.get("hdr_extra_cost_total") is not None and pf_key not in pf_extra_seen:
+            pf_extra_seen[pf_key] = int(item.get("hdr_extra_cost_total") or 0)
         bm = " ".join(
             v for v in (str(item.get("brand") or "").strip(), str(item.get("model") or "").strip())
             if v
@@ -347,10 +382,15 @@ def build_proforma_invoice_spec(
         if n and not any(bad in n.lower() for bad in FORBIDDEN_SALES_INVOICE_TERMS):
             clean_notes.append(n)
 
+    pf_extra = sum(pf_extra_seen.values())
+    pf_grand_total = grand_total + pf_extra
     summary = [
         ("تعداد ردیف", to_persian_digits(len(rows))),
-        ("جمع کل پیش‌فاکتور", f"{_fmt_int_fa(grand_total)} تومان"),
     ]
+    if pf_extra > 0:
+        summary.append(("جمع کل اقلام", f"{_fmt_int_fa(grand_total)} تومان"))
+        summary.append(("هزینه جانبی پیش‌فاکتور", f"{_fmt_int_fa(pf_extra)} تومان"))
+    summary.append(("جمع کل پیش‌فاکتور", f"{_fmt_int_fa(pf_grand_total)} تومان"))
     return PrintDocumentSpec(
         section_key="proformas",
         title="پیش‌فاکتور فروش",
@@ -381,15 +421,22 @@ def build_purchase_voucher_spec(
     headers = ["ردیف", "شناسه فاکتور خرید", "شناسه فاکتور تأمین‌کننده", "تاریخ و ساعت", "تأمین‌کننده", "کالا", "تعداد", "قیمت خرید واحد", "جمع کل (تومان)"]
     rows: List[List[str]] = []
     grand_total = 0
-    grand_paid = 0
-    grand_rem = 0
+    grand_paid_row = 0
+    inv_sep_extra: Dict[str, int] = {}
+    inv_paid_seen: Dict[str, int] = {}
+    inv_total_seen: Dict[str, int] = {}
     for idx, rec in enumerate(records, 1):
         tot = int(rec.get("total_bill") or 0)
         paid = int(rec.get("paid_amount") or 0)
-        rem = int(rec.get("remaining_bill") if rec.get("remaining_bill") is not None else max(0, tot - paid))
+        inv_key = str(rec.get("purchase_invoice_code") or rec.get("batch_code") or rec.get("invoice_number") or f"__b_{idx}")
+        if str(rec.get("hdr_extra_cost_mode") or "") == "separate" and rec.get("hdr_extra_cost_total") is not None:
+            inv_sep_extra.setdefault(inv_key, int(rec.get("hdr_extra_cost_total") or 0))
+        if rec.get("hdr_paid_amount") is not None:
+            inv_paid_seen.setdefault(inv_key, int(rec.get("hdr_paid_amount") or 0))
+        if rec.get("hdr_total_amount") is not None:
+            inv_total_seen.setdefault(inv_key, int(rec.get("hdr_total_amount") or 0))
         grand_total += tot
-        grand_paid += paid
-        grand_rem += rem
+        grand_paid_row += paid
         rows.append([
             to_persian_digits(idx),
             str(rec.get("purchase_invoice_code") or rec.get("batch_code") or "-"),
@@ -402,11 +449,19 @@ def build_purchase_voucher_spec(
             _fmt_int_fa(tot),
         ])
 
-    summary_pairs = [
-        ("جمع کل فاکتورهای خرید", f"{_fmt_int_fa(grand_total)} تومان"),
+    sep_extra = sum(inv_sep_extra.values())
+    grand_payable = max(sum(inv_total_seen.values()), grand_total + sep_extra) if inv_total_seen else (grand_total + sep_extra)
+    grand_paid = sum(inv_paid_seen.values()) if inv_paid_seen else grand_paid_row
+    grand_rem = max(0, grand_payable - grand_paid)
+    summary_pairs = []
+    if sep_extra > 0:
+        summary_pairs.append(("جمع اقلام محموله", f"{_fmt_int_fa(grand_total)} تومان"))
+        summary_pairs.append(("هزینه جانبی فاکتور خرید", f"{_fmt_int_fa(sep_extra)} تومان"))
+    summary_pairs.extend([
+        ("جمع کل فاکتورهای خرید", f"{_fmt_int_fa(grand_payable)} تومان"),
         ("جمع پرداخت‌شده", f"{_fmt_int_fa(grand_paid)} تومان"),
         ("مانده بدهی به تأمین‌کننده", f"{_fmt_int_fa(grand_rem)} تومان"),
-    ]
+    ])
     chk_notes = [
         f"{str(rec.get('settlement_subtype'))} (سررسید: {to_persian_digits(rec.get('check_due_date') or '-')})"
         for rec in records
@@ -476,17 +531,33 @@ def build_service_or_upgrade_spec(
     headers = ["ردیف", "شماره فاکتور", "تاریخ", "خدمت انجام‌شده", "وضعیت", "مبلغ (تومان)"]
     rows = []
     tot_fee = 0
-    tot_paid = 0
+    tot_paid_row = 0
+    inv_sep_extra: Dict[str, int] = {}
+    inv_paid_seen: Dict[str, int] = {}
+    inv_total_seen: Dict[str, int] = {}
     first = records[0] if records else {}
     cust = str(first.get("customer_name") or "").strip()
-    meta = [("تعداد ردیف", to_persian_digits(len(records))), ("تاریخ چاپ", print_time)]
-    if cust and cust not in ("-", "مشتری حضوری"):
-        meta.insert(0, ("نام مشتری", cust))
+    cust_phone = str(first.get("customer_phone") or "").strip()
+    tech_name = str(first.get("technician_name") or first.get("seller_name") or "").strip()
+    meta = [
+        ("تعداد ردیف", to_persian_digits(len(records))),
+        ("نام مشتری", cust if cust and cust != "-" else "-"),
+        ("تلفن مشتری", to_persian_digits(cust_phone) if cust_phone and cust_phone != "-" else "-"),
+        ("مسئول", tech_name if tech_name and tech_name != "-" else "-"),
+        ("تاریخ چاپ", print_time),
+    ]
     for idx, rec in enumerate(records, 1):
         fee = int(rec.get("service_fee") or 0)
         paid = int(rec.get("paid_amount") or 0)
+        inv_key = str(rec.get("invoice_number") or f"__sr_{idx}")
+        if str(rec.get("hdr_extra_cost_mode") or "") == "separate" and rec.get("hdr_extra_cost_total") is not None:
+            inv_sep_extra.setdefault(inv_key, int(rec.get("hdr_extra_cost_total") or 0))
+        if rec.get("hdr_paid_amount") is not None:
+            inv_paid_seen.setdefault(inv_key, int(rec.get("hdr_paid_amount") or 0))
+        if rec.get("hdr_total_amount") is not None:
+            inv_total_seen.setdefault(inv_key, int(rec.get("hdr_total_amount") or 0))
         tot_fee += fee
-        tot_paid += paid
+        tot_paid_row += paid
         sname = str(rec.get("service_name") or "-")
         desc = str(rec.get("description") or "").strip()
         service_txt = f"{sname} — {desc}" if desc and desc != "-" else sname
@@ -498,8 +569,15 @@ def build_service_or_upgrade_spec(
             str(rec.get("settlement_status") or "تسویه‌شده"),
             _fmt_int_fa(fee),
         ])
-    rem = max(0, tot_fee - tot_paid)
-    summary = [("جمع کل هزینه خدمات", f"{_fmt_int_fa(tot_fee)} تومان")]
+    sep_extra = sum(inv_sep_extra.values())
+    tot_payable = max(sum(inv_total_seen.values()), tot_fee + sep_extra) if inv_total_seen else (tot_fee + sep_extra)
+    tot_paid = sum(inv_paid_seen.values()) if inv_paid_seen else tot_paid_row
+    rem = max(0, tot_payable - tot_paid)
+    summary = []
+    if sep_extra > 0:
+        summary.append(("جمع خدمات", f"{_fmt_int_fa(tot_fee)} تومان"))
+        summary.append(("هزینه جانبی فاکتور", f"{_fmt_int_fa(sep_extra)} تومان"))
+    summary.append(("جمع کل هزینه خدمات", f"{_fmt_int_fa(tot_payable)} تومان"))
     if rem > 0:
         summary.append(("مبلغ پرداخت‌شده", f"{_fmt_int_fa(tot_paid)} تومان"))
         summary.append(("مانده حساب", f"{_fmt_int_fa(rem)} تومان"))
@@ -847,12 +925,14 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
         border: none;
         padding: 5px 8px;
         vertical-align: middle;
+        text-align: center;
       }}
       .shop-name {{
         font-family: 'B Titr', 'BTitr', 'Titr', 'B Nazanin', 'Tahoma', sans-serif;
         font-size: {title_pt};
         font-weight: 700;
         color: #000000;
+        text-align: center;
       }}
       .doc-title {{
         font-family: 'B Titr', 'BTitr', 'Titr', 'B Nazanin', 'Tahoma', sans-serif;
@@ -874,6 +954,8 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
         border: 1px solid #222222;
         padding: 3.5px 6px;
         background-color: #fafafa;
+        text-align: center;
+        vertical-align: middle;
       }}
       table.items {{
         width: 100%;
@@ -892,6 +974,7 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
         border: 1px solid #000000;
         padding: {cell_pad};
         text-align: center;
+        vertical-align: middle;
       }}
       table.items td {{
         border: 1px solid #111111;
@@ -899,12 +982,13 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
         color: #000000;
         font-weight: 700;
         text-align: center;
+        vertical-align: middle;
         word-wrap: break-word;
       }}
       table.items tr:nth-child(even) td {{
         background-color: #fafafa;
       }}
-      td.right, th.right {{ text-align: right; }}
+      td.right, th.right {{ text-align: center; }}
       .totals-wrap {{
         page-break-inside: avoid;
         break-inside: avoid;
@@ -920,13 +1004,15 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
         border: 1px solid #000000;
         padding: 4px 8px;
         font-weight: 700;
+        text-align: center;
+        vertical-align: middle;
       }}
       .summary-table td.lbl {{
         background-color: #efefef;
-        text-align: right;
+        text-align: center;
       }}
       .summary-table td.val {{
-        text-align: left;
+        text-align: center;
       }}
       .footer-sign {{
         width: 100%;
@@ -958,8 +1044,12 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
     </style>
     """
 
+    # Qt6 QTextDocumentLayout always renders HTML table col 0 on the left; reverse row cells visually for authentic RTL.
     phone_html = f"<div>تلفن: {_esc_html_dates(spec.shop_phone)}</div>" if spec.shop_phone else ""
-    meta_tds = "".join(f"<td align='center' valign='middle'><b>{_esc(k)}:</b> {_esc_html_dates(v)}</td>" for k, v in spec.meta_pairs)
+    meta_tds = "".join(
+        f"<td align='center' valign='middle' style='text-align:center;vertical-align:middle;'><b>{_esc(k)}:</b> {_esc_html_dates(v)}</td>"
+        for k, v in reversed(spec.meta_pairs)
+    )
     meta_html = f"<table width='100%' border='1' cellspacing='0' cellpadding='4' class='meta-grid'><tr>{meta_tds}</tr></table>" if meta_tds else ""
 
     chart_html = ""
@@ -970,19 +1060,24 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
         chart_html = f"<div class='chart-box'><img src='data:image/png;base64,{b64}' width='{max_w}'/></div>"
 
     ths: List[str] = []
-    for idx, h in enumerate(spec.headers):
+    hdr_count = len(spec.headers)
+    for idx, h in reversed(list(enumerate(spec.headers))):
         w_pct = f"{spec.col_widths_pct[idx]}%" if (spec.col_widths_pct and idx < len(spec.col_widths_pct)) else ""
         w_attr = f" width='{w_pct}'" if w_pct else ""
         w_style = f" style='width:{w_pct};text-align:center;vertical-align:middle;'" if w_pct else " style='text-align:center;vertical-align:middle;'"
         ths.append(f"<th align='center' valign='middle'{w_attr}{w_style}>{_esc_html_dates(h)}</th>")
 
     trs: List[str] = []
-    for row in spec.rows:
+    for r_idx, row in enumerate(spec.rows):
+        row_bg = " background-color:#f3f4f6;" if (r_idx % 2 == 1) else " background-color:#ffffff;"
+        padded_row = list(row[:hdr_count]) if hdr_count else list(row)
+        if hdr_count and len(padded_row) < hdr_count:
+            padded_row.extend([""] * (hdr_count - len(padded_row)))
         tds = []
-        for idx, cell in enumerate(row):
+        for idx, cell in reversed(list(enumerate(padded_row))):
             w_pct = f"{spec.col_widths_pct[idx]}%" if (spec.col_widths_pct and idx < len(spec.col_widths_pct)) else ""
             w_attr = f" width='{w_pct}'" if w_pct else ""
-            tds.append(f"<td align='center' valign='middle'{w_attr} style='text-align:center;vertical-align:middle;'>{_esc_html_dates(cell)}</td>")
+            tds.append(f"<td align='center' valign='middle'{w_attr} style='text-align:center;vertical-align:middle;{row_bg}'>{_esc_html_dates(cell)}</td>")
         trs.append(f"<tr>{''.join(tds)}</tr>")
 
     table_html = (
@@ -992,13 +1087,13 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
     )
 
     summary_rows = "".join(
-        f"<tr><td width='48%' align='right' valign='middle' class='lbl'>{_esc(k)}</td><td width='52%' align='left' valign='middle' class='val'>{_esc_html_dates(v)}</td></tr>"
+        f"<tr><td width='52%' align='center' valign='middle' class='val' style='text-align:center;vertical-align:middle;'>{_esc_html_dates(v)}</td><td width='48%' align='center' valign='middle' class='lbl' style='text-align:center;vertical-align:middle;'>{_esc(k)}</td></tr>"
         for k, v in spec.summary_pairs
     )
     summary_html = f"<table width='62%' align='left' border='1' cellspacing='0' cellpadding='4' class='summary-table'>{summary_rows}</table>" if summary_rows else ""
     notes_html = f"<div class='muted-note'><b>توضیحات:</b> {_esc_html_dates(spec.notes)}</div>" if spec.notes else ""
     sign_html = (
-        f"<table width='100%' cellspacing='0' cellpadding='6' class='footer-sign'><tr><td width='50%' align='center' valign='middle'>{_esc(spec.signatures[0])}</td><td width='50%' align='center' valign='middle'>{_esc(spec.signatures[1])}</td></tr></table>"
+        f"<table width='100%' cellspacing='0' cellpadding='6' class='footer-sign'><tr><td width='50%' align='center' valign='middle' style='text-align:center;vertical-align:middle;'>{_esc(spec.signatures[1])}</td><td width='50%' align='center' valign='middle' style='text-align:center;vertical-align:middle;'>{_esc(spec.signatures[0])}</td></tr></table>"
         if spec.signatures
         else ""
     )
@@ -1006,9 +1101,9 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
     body = f"""
     <table width="100%" cellspacing="0" cellpadding="5" class="header-box">
       <tr>
-        <td width="36%" align="right" valign="middle"><div class="shop-name">{_esc_html_dates(spec.shop_name)}</div>{phone_html}</td>
-        <td width="32%" align="center" valign="middle"><div class="doc-title">{_esc_html_dates(spec.title)}</div></td>
-        <td width="32%" align="left" valign="middle" style="text-align:left;"><div><b>تاریخ چاپ:</b> {_esc_html_dates(spec.print_time or '-')}</div></td>
+        <td width="28%" align="center" valign="middle" style="text-align:center;vertical-align:middle;"><div><b>تاریخ چاپ:</b> {_esc_html_dates(spec.print_time or '-')}</div></td>
+        <td width="44%" align="center" valign="middle" style="text-align:center;vertical-align:middle;"><div class="doc-title">{_esc_html_dates(spec.title)}</div></td>
+        <td width="28%" align="center" valign="middle" style="text-align:center;vertical-align:middle;"><div class="shop-name">{_esc_html_dates(spec.shop_name)}</div>{phone_html}</td>
       </tr>
     </table>
     {meta_html}
@@ -1118,9 +1213,54 @@ def configure_printer(
 
 
 def render_html_to_printer(html_content: str, printer: QPrinter) -> None:
-    """Render HTML cleanly across dynamic pages with running Persian page footers ('صفحه ۱ از ۳')."""
+    """Render HTML cleanly at native printer DPI across dynamic pages with running Persian page footers ('صفحه ۱ از ۳')."""
     doc = QTextDocument()
+    is_offscreen = str(os.environ.get("QT_QPA_PLATFORM") or "").strip().lower() == "offscreen"
+    paint_rect = printer.pageLayout().paintRectPixels(printer.resolution())
+    use_device_dpi = (not is_offscreen) and paint_rect.width() > 50 and paint_rect.height() > 50
+
+    if use_device_dpi:
+        doc.documentLayout().setPaintDevice(printer)
+        dpi = max(72.0, float(printer.resolution() or 300))
+        footer_h = round(18.0 * (dpi / 72.0))
+        body_w = float(paint_rect.width())
+        body_h = max(120.0, float(paint_rect.height()) - footer_h)
+        doc.setDefaultFont(QFont("B Nazanin", 10, QFont.Weight.Bold))
+        _opt = QTextOption()
+        _opt.setTextDirection(Qt.RightToLeft)
+        doc.setDefaultTextOption(_opt)
+        doc.setPageSize(QSizeF(body_w, body_h))
+        doc.setHtml(html_content)
+        total_pages = max(1, int(doc.pageCount()))
+        painter = QPainter()
+        if not painter.begin(printer):
+            doc.print_(printer)
+            return
+        try:
+            footer_font = QFont("B Nazanin", 8, QFont.Weight.Bold)
+            for page_idx in range(total_pages):
+                if page_idx > 0:
+                    printer.newPage()
+                painter.save()
+                y_offset = page_idx * body_h
+                painter.translate(0.0, -y_offset)
+                doc.drawContents(painter, QRectF(0.0, y_offset, body_w, body_h))
+                painter.restore()
+                painter.save()
+                painter.setFont(footer_font)
+                painter.setPen(QColor("#000000"))
+                footer_rect = QRectF(0.0, body_h + round(2.0 * (dpi / 72.0)), body_w, footer_h)
+                footer_text = f"صفحه {to_persian_digits(page_idx + 1)} از {to_persian_digits(total_pages)}"
+                painter.drawText(footer_rect, Qt.AlignCenter, footer_text)
+                painter.restore()
+        finally:
+            painter.end()
+        return
+
     doc.setDefaultFont(QFont("B Nazanin", 10, QFont.Weight.Bold))
+    _opt = QTextOption()
+    _opt.setTextDirection(Qt.RightToLeft)
+    doc.setDefaultTextOption(_opt)
     page_rect = printer.pageRect(QPrinter.Unit.Point)
     body_w = max(120.0, float(page_rect.width()))
     body_h = max(120.0, float(page_rect.height()) - 18.0)
@@ -1133,8 +1273,6 @@ def render_html_to_printer(html_content: str, printer: QPrinter) -> None:
         doc.print_(printer)
         return
     try:
-        # Scale QTextDocument logical points cleanly onto physical printer DPI coordinates
-        paint_rect = printer.pageLayout().paintRectPixels(printer.resolution())
         scale_x = paint_rect.width() / body_w if body_w > 0 else 1.0
         footer_h_pts = 16.0
         footer_font = QFont("B Nazanin", 8, QFont.Weight.Bold)
@@ -1150,7 +1288,6 @@ def render_html_to_printer(html_content: str, printer: QPrinter) -> None:
             doc.drawContents(painter, clip)
             painter.restore()
 
-            # Running footer in Persian numerals
             painter.save()
             painter.scale(scale_x, scale_x)
             painter.setFont(footer_font)
@@ -1245,13 +1382,13 @@ def _write_docx_runs_with_date_isolation(
     size_pt: float = 9.0,
     bold: bool = True,
 ) -> None:
-    """Emit OOXML runs with U+2066..U+2069 and explicit w:rtl='0' on date/time tokens so dates never flip."""
-    isolated = isolate_bidi_dates("" if text is None else str(text))
-    parts = re.split(r"(\u2066[^\u2069]+\u2069)", isolated)
+    """Emit OOXML runs with explicit w:rtl='0' on date/time tokens (zero U+2066..U+2069 invisible chars)."""
+    clean_text = isolate_bidi_dates("" if text is None else str(text))
+    parts = _DATE_TIME_TOKEN_RE.split(clean_text)
     for part in parts:
         if not part:
             continue
-        is_date_seg = part.startswith(_LRI) and part.endswith(_PDI)
+        is_date_seg = bool(_DATE_TIME_TOKEN_RE.fullmatch(part))
         run = paragraph.add_run(part)
         _format_persian_run(run, font_name=font_name, size_pt=size_pt, bold=bold)
         if is_date_seg:
@@ -1260,18 +1397,38 @@ def _write_docx_runs_with_date_isolation(
                 old_rtl.set(qn("w:val"), "0")
 
 
-def _set_table_rtl_and_borders(table) -> None:
+def _set_table_rtl_and_borders(table, width_pct: int = 5000) -> None:
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
     table.autofit = False
     tblPr = table._tbl.tblPr
     for old_w in tblPr.findall(qn("w:tblW")):
         tblPr.remove(old_w)
     tblW = OxmlElement("w:tblW")
-    tblW.set(qn("w:w"), "5000")
+    tblW.set(qn("w:w"), str(int(width_pct)))
     tblW.set(qn("w:type"), "pct")
     tblPr.append(tblW)
+    for old_lay in tblPr.findall(qn("w:tblLayout")):
+        tblPr.remove(old_lay)
+    tblLayout = OxmlElement("w:tblLayout")
+    tblLayout.set(qn("w:type"), "fixed")
+    tblPr.append(tblLayout)
+    for old_bidi in tblPr.findall(qn("w:bidiVisual")):
+        tblPr.remove(old_bidi)
     bidi_vis = OxmlElement("w:bidiVisual")
     tblPr.append(bidi_vis)
+    for old_mar in tblPr.findall(qn("w:tblCellMar")):
+        tblPr.remove(old_mar)
+    cell_mar = parse_xml(
+        f'<w:tblCellMar {nsdecls("w")}>'
+        '<w:top w:w="60" w:type="dxa"/>'
+        '<w:bottom w:w="60" w:type="dxa"/>'
+        '<w:left w:w="100" w:type="dxa"/>'
+        '<w:right w:w="100" w:type="dxa"/>'
+        "</w:tblCellMar>"
+    )
+    tblPr.append(cell_mar)
+    for old_brd in tblPr.findall(qn("w:tblBorders")):
+        tblPr.remove(old_brd)
     borders = parse_xml(
         f'<w:tblBorders {nsdecls("w")}>'
         '<w:top w:val="single" w:sz="6" w:space="0" w:color="000000"/>'
@@ -1285,9 +1442,27 @@ def _set_table_rtl_and_borders(table) -> None:
     tblPr.append(borders)
 
 
+def _apply_table_col_grid(table, usable_w_mm: float, col_pcts: Sequence[float]) -> None:
+    """Write explicit <w:tblGrid><w:gridCol/></w:tblGrid> in twips so Word honors exact column proportions."""
+    tbl = table._tbl
+    old_grid = tbl.find(qn("w:tblGrid"))
+    if old_grid is not None:
+        tbl.remove(old_grid)
+    grid = OxmlElement("w:tblGrid")
+    total_dxa = max(1200, int(round(usable_w_mm * 56.6929)))
+    for pct in col_pcts:
+        col_el = OxmlElement("w:gridCol")
+        col_el.set(qn("w:w"), str(max(240, int(round(total_dxa * (pct / 100.0))))))
+        grid.append(col_el)
+    tblPr = tbl.tblPr
+    tblPr.addnext(grid)
+
+
 def _shade_cell(cell, hex_fill: str) -> None:
     tcPr = cell._tc.get_or_add_tcPr()
-    shd = parse_xml(f'<w:shd {nsdecls("w")} w:fill="{hex_fill}"/>')
+    for old_shd in tcPr.findall(qn("w:shd")):
+        tcPr.remove(old_shd)
+    shd = parse_xml(f'<w:shd {nsdecls("w")} w:val="clear" w:color="auto" w:fill="{hex_fill}"/>')
     tcPr.append(shd)
 
 
@@ -1352,24 +1527,30 @@ def export_spec_to_docx(
     sec.right_margin = Mm(9)
     sec.left_margin = Mm(9)
 
-    # Header band (logical RTL column order with <w:bidiVisual/>: 0=right shop, 1=center title, 2=left date)
+    usable_w_mm = max(80.0, float(w_mm) - 18.0)
+
+    # Header band (logical RTL column order with <w:bidiVisual/>: 28% shop, 44% title, 28% date)
     hdr_tbl = doc.add_table(rows=1, cols=3)
     _set_table_rtl_and_borders(hdr_tbl)
+    _apply_table_col_grid(hdr_tbl, usable_w_mm, [28.0, 44.0, 28.0])
     c0, c1, c2 = hdr_tbl.rows[0].cells
-    _set_cell_pct_width(c0, 36.0)
-    _set_cell_pct_width(c1, 32.0)
-    _set_cell_pct_width(c2, 32.0)
+    _set_cell_pct_width(c0, 28.0)
+    _set_cell_pct_width(c1, 44.0)
+    _set_cell_pct_width(c2, 28.0)
+    c0.width = Mm(usable_w_mm * 0.28)
+    c1.width = Mm(usable_w_mm * 0.44)
+    c2.width = Mm(usable_w_mm * 0.28)
     c0.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
     c1.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
     c2.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
     p0 = c0.paragraphs[0]
     _set_paragraph_rtl(p0)
-    p0.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    p0.alignment = WD_ALIGN_PARAGRAPH.CENTER
     _write_docx_runs_with_date_isolation(p0, spec.shop_name, font_name="B Titr", size_pt=head_pt, bold=True)
     if spec.shop_phone:
         p0_sub = c0.add_paragraph()
         _set_paragraph_rtl(p0_sub)
-        p0_sub.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        p0_sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
         _write_docx_runs_with_date_isolation(p0_sub, f"تلفن: {spec.shop_phone}", font_name="B Nazanin", size_pt=body_pt - 0.5, bold=True)
 
     _shade_cell(c1, "EFEFEF")
@@ -1380,7 +1561,7 @@ def export_spec_to_docx(
 
     p2 = c2.paragraphs[0]
     _set_paragraph_rtl(p2)
-    p2.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    p2.alignment = WD_ALIGN_PARAGRAPH.CENTER
     _write_docx_runs_with_date_isolation(p2, f"تاریخ چاپ: {spec.print_time or '-'}", font_name="B Nazanin", size_pt=body_pt - 0.5, bold=True)
 
     # Metadata strip
@@ -1388,10 +1569,12 @@ def export_spec_to_docx(
         m_tbl = doc.add_table(rows=1, cols=len(spec.meta_pairs))
         _set_table_rtl_and_borders(m_tbl)
         meta_pct = 100.0 / max(1, len(spec.meta_pairs))
+        _apply_table_col_grid(m_tbl, usable_w_mm, [meta_pct] * len(spec.meta_pairs))
         for idx, (mk, mv) in enumerate(spec.meta_pairs):
             cell = m_tbl.rows[0].cells[idx]
             cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
             _set_cell_pct_width(cell, meta_pct)
+            cell.width = Mm(usable_w_mm * meta_pct / 100.0)
             _shade_cell(cell, "FAFAFA")
             p = cell.paragraphs[0]
             _set_paragraph_rtl(p)
@@ -1409,8 +1592,12 @@ def export_spec_to_docx(
     if spec.headers:
         tbl = doc.add_table(rows=1 + len(spec.rows), cols=len(spec.headers))
         _set_table_rtl_and_borders(tbl)
-        usable_w_mm = max(80.0, float(w_mm) - 18.0)
         equal_pct = 100.0 / max(1, len(spec.headers))
+        grid_pcts = [
+            float(spec.col_widths_pct[i]) if (spec.col_widths_pct and i < len(spec.col_widths_pct)) else equal_pct
+            for i in range(len(spec.headers))
+        ]
+        _apply_table_col_grid(tbl, usable_w_mm, grid_pcts)
         hdr_row = tbl.rows[0]
         hdr_trPr = hdr_row._tr.get_or_add_trPr()
         hdr_trPr.append(OxmlElement("w:tblHeader"))
@@ -1441,7 +1628,7 @@ def export_spec_to_docx(
                 _set_cell_pct_width(cell, pct)
                 cell.width = Mm(usable_w_mm * pct / 100.0)
                 if r_idx % 2 == 0:
-                    _shade_cell(cell, "FAFAFA")
+                    _shade_cell(cell, "F3F4F6")
                 p = cell.paragraphs[0]
                 _set_paragraph_rtl(p)
                 p.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -1453,23 +1640,28 @@ def export_spec_to_docx(
         sp_p.paragraph_format.space_before = Pt(4)
         sp_p.paragraph_format.space_after = Pt(2)
         s_tbl = doc.add_table(rows=len(spec.summary_pairs), cols=2)
-        _set_table_rtl_and_borders(s_tbl)
+        _set_table_rtl_and_borders(s_tbl, width_pct=3100)
+        s_tbl.alignment = WD_TABLE_ALIGNMENT.LEFT
+        s_w_mm = usable_w_mm * 0.62
+        _apply_table_col_grid(s_tbl, s_w_mm, [48.0, 52.0])
         for idx, (sk, sv) in enumerate(spec.summary_pairs):
             row_trPr = s_tbl.rows[idx]._tr.get_or_add_trPr()
             row_trPr.append(OxmlElement("w:cantSplit"))
             lc, vc = s_tbl.rows[idx].cells[0], s_tbl.rows[idx].cells[1]
             lc.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
             vc.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-            _set_cell_pct_width(lc, 45.0)
-            _set_cell_pct_width(vc, 55.0)
+            _set_cell_pct_width(lc, 48.0)
+            _set_cell_pct_width(vc, 52.0)
+            lc.width = Mm(s_w_mm * 0.48)
+            vc.width = Mm(s_w_mm * 0.52)
             _shade_cell(lc, "EFEFEF")
             lp = lc.paragraphs[0]
             _set_paragraph_rtl(lp)
-            lp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            lp.alignment = WD_ALIGN_PARAGRAPH.CENTER
             _write_docx_runs_with_date_isolation(lp, sk, font_name="B Nazanin", size_pt=body_pt, bold=True)
             vp = vc.paragraphs[0]
             _set_paragraph_rtl(vp)
-            vp.alignment = WD_ALIGN_PARAGRAPH.LEFT
+            vp.alignment = WD_ALIGN_PARAGRAPH.CENTER
             _write_docx_runs_with_date_isolation(vp, sv, font_name="B Nazanin", size_pt=body_pt, bold=True)
 
     if spec.notes:
@@ -1483,9 +1675,14 @@ def export_spec_to_docx(
         sig_p.paragraph_format.space_before = Pt(8)
         sig_tbl = doc.add_table(rows=1, cols=2)
         _set_table_rtl_and_borders(sig_tbl)
+        _apply_table_col_grid(sig_tbl, usable_w_mm, [50.0, 50.0])
         sig_tbl.rows[0]._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
         for idx, s_lbl in enumerate(spec.signatures):
-            p = sig_tbl.rows[0].cells[idx].paragraphs[0]
+            cell = sig_tbl.rows[0].cells[idx]
+            cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+            _set_cell_pct_width(cell, 50.0)
+            cell.width = Mm(usable_w_mm * 0.50)
+            p = cell.paragraphs[0]
             _set_paragraph_rtl(p)
             p.alignment = WD_ALIGN_PARAGRAPH.CENTER
             _format_persian_run(p.add_run(f"{s_lbl}\n\n"), font_name="B Nazanin", size_pt=body_pt, bold=True)
@@ -1635,8 +1832,9 @@ class PrintPreviewDialog(QDialog):
         if spec is None:
             QMessageBox.warning(self, "خروجی Word", "قالب داده‌های این سند برای تبدیل به Word آماده نیست.")
             return
+        suggested_name = default_print_filename(f"Daqiq_{spec.section_key or 'Doc'}", "docx")
         path, _ = QFileDialog.getSaveFileName(
-            self, "ذخیره فایل قابل ویرایش Word", "Daqiq_Document.docx", "Word Document (*.docx)"
+            self, "ذخیره فایل قابل ویرایش Word", suggested_name, "Word Document (*.docx)"
         )
         if not path:
             return
@@ -1649,8 +1847,11 @@ class PrintPreviewDialog(QDialog):
             QMessageBox.critical(self, "خطا در ذخیره Word", str(exc))
 
     def _save_pdf(self) -> None:
+        spec = self.current_spec()
+        sec_key = spec.section_key if spec is not None else "Print"
+        suggested_name = default_print_filename(f"Daqiq_{sec_key or 'Print'}", "pdf")
         path, _ = QFileDialog.getSaveFileName(
-            self, "ذخیره فایل PDF", "Daqiq_Print.pdf", "PDF Files (*.pdf)"
+            self, "ذخیره فایل PDF", suggested_name, "PDF Files (*.pdf)"
         )
         if not path:
             return

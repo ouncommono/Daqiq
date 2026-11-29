@@ -1042,7 +1042,7 @@ def test_fresh_schema_has_v3_physical_column_order_and_metadata(manager):
             "warranty_start", "warranty_months", "warranty_days", "warranty_end",
             "specifications", "colors_json", "notes",
             "created_at", "updated_at", "row_version", "customer_id", "payment_type",
-            "settlement_subtype", "check_due_date", "check_status",
+            "settlement_subtype", "check_due_date", "check_status", "extra_cost_share",
         ],
         "service_records": [
             "id", "invoice_number", "service_id", "seller_employee_id",
@@ -1051,6 +1051,7 @@ def test_fresh_schema_has_v3_physical_column_order_and_metadata(manager):
             "settlement_status", "service_datetime", "description", "created_at",
             "updated_at", "row_version",
             "settlement_subtype", "check_due_date", "check_status", "customer_phone",
+            "customer_id", "payment_type", "extra_cost_share",
         ],
     }
     with manager.get_connection() as conn:
@@ -1305,7 +1306,7 @@ def test_v330_greenfield_schema_contracts_and_stock_balance_constraints(manager)
             "warranty_start", "warranty_months", "warranty_days", "warranty_end",
             "specifications", "colors_json", "notes",
             "created_at", "updated_at", "row_version", "customer_id", "payment_type",
-            "settlement_subtype", "check_due_date", "check_status",
+            "settlement_subtype", "check_due_date", "check_status", "extra_cost_share",
         ],
         "service_catalog": [
             "id", "code", "service_type", "name", "default_fee", "default_side_cost",
@@ -1322,6 +1323,7 @@ def test_v330_greenfield_schema_contracts_and_stock_balance_constraints(manager)
             "settlement_status", "service_datetime", "description", "created_at",
             "updated_at", "row_version",
             "settlement_subtype", "check_due_date", "check_status", "customer_phone",
+            "customer_id", "payment_type", "extra_cost_share",
         ],
         "payments": [
             "id", "ref_type", "ref_id", "amount", "payment_date",
