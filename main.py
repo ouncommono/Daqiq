@@ -146,7 +146,7 @@ def _load_app_version() -> str:
                         return ver
             except Exception:
                 pass
-    return "5.1.0"
+    return "5.1.1"
 
 APP_VERSION = _load_app_version()
 
@@ -249,7 +249,7 @@ REPORT_AVAILABLE_COLUMNS = {
     "۱۲. گزارش کامل خدمات انجام‌شده": [
         "شناسه", "شناسه فاکتور خدمت", "تاریخ و ساعت", "کد خدمت", "نوع خدمت",
         "عنوان خدمت", "ثبت‌کننده / پذیرش", "کارشناس / تکنسین", "مشتری",
-        "تعرفه مرجع", "اجرت دریافتی", "هزینه جانبی", "دریافتی", "مانده طلب",
+        "تعرفه مرجع", "اجرت دریافتی", "هزینه جانبی", "دریافتی", "تخفیف (-) / تشدید (+)", "مانده طلب",
         "وضعیت تسویه", "نحوه تسویه", "سررسید چک", "وضعیت چک", "سود خالص خدمت", "شرح خدمت",
     ],
     "۲. گزارش کامل تمام خریدها (محموله‌ها)": [
@@ -598,12 +598,12 @@ def _center_message_buttons(dialog):
     total_btn_w = 0
     for btn in dialog.findChildren(QPushButton):
         btn.setLayoutDirection(Qt.RightToLeft)
-        hint_w = max(96, btn.sizeHint().width() + 28)
+        hint_w = max(104, btn.sizeHint().width() + 30)
         btn.setMinimumWidth(hint_w)
         btn.setMinimumHeight(34)
-        total_btn_w += hint_w + 10
+        total_btn_w += hint_w + 12
     if total_btn_w > 0:
-        dialog.setMinimumWidth(max(dialog.minimumWidth(), min(720, total_btn_w + 72)))
+        dialog.setMinimumWidth(max(dialog.minimumWidth(), min(880, total_btn_w + 88)))
     dialog.adjustSize()
 
 
@@ -647,13 +647,26 @@ class _MessageBoxPolisher(QObject):
                     is_dark = resolve_active_dark_theme(parent=watched.parentWidget() or watched)
                     if isinstance(watched, QMessageBox):
                         watched.setPalette(build_theme_palette(is_dark))
+                        for btn in watched.findChildren(QPushButton):
+                            b_txt = (btn.text() or "").strip()
+                            role = watched.buttonRole(btn)
+                            if role == QMessageBox.DestructiveRole or "حذف" in b_txt:
+                                btn.setStyleSheet(
+                                    "background-color: #dc2626; color: #ffffff; border: 1px solid #b91c1c; "
+                                    "border-radius: 6px; padding: 6px 18px; min-width: 104px; font-weight: bold;"
+                                )
+                            elif role in (QMessageBox.RejectRole, QMessageBox.NoRole) or b_txt in ("انصراف", "خیر", "بستن"):
+                                btn.setStyleSheet(
+                                    f"background-color: {'#334155' if is_dark else '#64748b'}; color: #ffffff; "
+                                    "border: 1px solid #475569; border-radius: 6px; padding: 6px 18px; min-width: 104px; font-weight: bold;"
+                                )
                         if is_dark:
                             qss = (
                                 "QMessageBox { background-color: #0f172a; color: #f8fafc; }"
                                 "QMessageBox QLabel { color: #f8fafc; background: transparent; }"
                                 "QMessageBox QPushButton { background-color: #0284c7; color: #ffffff; "
                                 "border: 1px solid #38bdf8; border-radius: 6px; padding: 6px 18px; "
-                                "min-width: 96px; font-weight: bold; }"
+                                "min-width: 104px; font-weight: bold; }"
                                 "QMessageBox QPushButton:hover { background-color: #0369a1; }"
                             )
                         else:
@@ -662,7 +675,7 @@ class _MessageBoxPolisher(QObject):
                                 "QMessageBox QLabel { color: #0f172a; background: transparent; }"
                                 "QMessageBox QPushButton { background-color: #0284c7; color: #ffffff; "
                                 "border: 1px solid #0369a1; border-radius: 6px; padding: 6px 18px; "
-                                "min-width: 96px; font-weight: bold; }"
+                                "min-width: 104px; font-weight: bold; }"
                                 "QMessageBox QPushButton:hover { background-color: #0369a1; }"
                             )
                         watched.setStyleSheet(qss)
@@ -679,12 +692,12 @@ class _MessageBoxPolisher(QObject):
                                 lbl.setText(f"\u200f{txt}")
                     for btn in watched.findChildren(QPushButton):
                         btn.setLayoutDirection(Qt.RightToLeft)
-                        bw = max(96, btn.sizeHint().width() + 28)
+                        bw = max(104, btn.sizeHint().width() + 30)
                         btn.setMinimumWidth(bw)
                         btn.setMinimumHeight(34)
-                        total_bw += bw + 10
+                        total_bw += bw + 12
                     if total_bw > 0:
-                        watched.setMinimumWidth(max(watched.minimumWidth(), min(720, total_bw + 72)))
+                        watched.setMinimumWidth(max(watched.minimumWidth(), min(880, total_bw + 88)))
                     watched.adjustSize()
         except RuntimeError:
             pass
@@ -971,7 +984,10 @@ def _ask_yes_no(parent, title: str, message: str) -> bool:
     icon_lbl.setStyleSheet("font-size: 24px; background: transparent; padding: 2px;")
     icon_lbl.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
     icon_lbl.setFixedWidth(36)
-    msg_lbl = QLabel(str(message or ""))
+    msg_txt = str(message or "")
+    if msg_txt and not msg_txt.startswith("\u200f"):
+        msg_txt = "\u200f" + msg_txt
+    msg_lbl = QLabel(msg_txt)
     msg_lbl.setWordWrap(True)
     msg_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
     msg_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -3036,14 +3052,14 @@ class MainWindow(QMainWindow):
                 border-radius: 8px;
                 padding: 7px 10px;
                 font-weight: 600;
-                text-align: right;
+                text-align: left;
             }}
             QPushButton#hoverSidebarItem[navExpanded="false"] {{
                 text-align: center;
                 padding: 7px 4px;
             }}
             QPushButton#hoverSidebarItem[navExpanded="true"] {{
-                text-align: right;
+                text-align: left;
                 padding: 7px 12px;
             }}
             QPushButton#hoverSidebarItem:hover {{
@@ -3154,7 +3170,7 @@ class MainWindow(QMainWindow):
 
         btn_safe_export = QPushButton("📤 خروجی موجودی همکار")
         self.btn_safe_export = btn_safe_export
-        btn_safe_export.setObjectName("btnSuccess")
+        btn_safe_export.setObjectName("btnTopExport")
         btn_safe_export.setToolTip(
             "تهیه فایل اکسل از کالاهای موجود در انبار بدون اطلاعات قیمت خرید و سود (مناسب ارسال به همکاران)"
         )
@@ -3174,17 +3190,18 @@ class MainWindow(QMainWindow):
         btn_switch_user = QPushButton("🔑 تغییر کاربر")
         self.btn_switch_user = btn_switch_user
         self.btn_switch_user.setToolTip("تغییر کاربر فعال؛ برای همه سطوح دسترسی")
-        btn_switch_user.setObjectName("btnSecondary")
+        btn_switch_user.setObjectName("btnTopUser")
         btn_switch_user.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         btn_switch_user.clicked.connect(self._switch_active_employee)
 
         is_dark_ui = self.db.cfg.get("theme") == "dark"
         self.btn_theme = QPushButton("☀️ حالت روشن" if is_dark_ui else "🌙 حالت تاریک")
+        self.btn_theme.setObjectName("btnTopTheme")
         self.btn_theme.setToolTip("تغییر به پوسته روشن برنامه" if is_dark_ui else "تغییر به پوسته تاریک برنامه")
         self.btn_theme.clicked.connect(self._toggle_theme)
         self.btn_theme.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self.btn_table_width = QPushButton("↔️ تنظیم عرض ستون‌ها")
-        self.btn_table_width.setObjectName("btnSecondary")
+        self.btn_table_width.setObjectName("btnTopWidth")
         self.btn_table_width.setToolTip("تنظیم خودکار عرض ستون‌ها متناسب با محتوای تمام جدول‌ها")
         self.btn_table_width.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self.btn_table_width.clicked.connect(self._toggle_table_autosize)
@@ -3680,16 +3697,25 @@ class MainWindow(QMainWindow):
         glass_btn_qss = (
             "QWidget#topBar QPushButton, QWidget#topBar QPushButton#btnSecondary { "
             "background: rgba(255, 255, 255, 0.13); color: #f8fafc; "
-            "border: 1px solid rgba(255, 255, 255, 0.26); border-radius: 7px; "
+            "border: 1px solid rgba(255, 255, 255, 0.24); border-radius: 7px; "
             "padding: 4px 11px; min-height: 22px; font-weight: 600; font-size: 12px; } "
-            "QWidget#topBar QPushButton:hover, QWidget#topBar QPushButton#btnSecondary:hover { "
-            "background: rgba(255, 255, 255, 0.24); border-color: rgba(255, 255, 255, 0.48); } "
-            "QWidget#topBar QPushButton#btnSuccess { "
-            "background: rgba(16, 185, 129, 0.28); color: #ffffff; "
-            "border: 1px solid rgba(110, 231, 183, 0.45); border-radius: 7px; "
-            "padding: 4px 11px; min-height: 22px; font-weight: 600; font-size: 12px; } "
-            "QWidget#topBar QPushButton#btnSuccess:hover { "
-            "background: rgba(16, 185, 129, 0.44); border-color: rgba(167, 243, 208, 0.72); } "
+            "QWidget#topBar QPushButton:hover { background: rgba(255, 255, 255, 0.24); border-color: rgba(255, 255, 255, 0.44); } "
+            "QWidget#topBar QPushButton#btnTopExport, QWidget#topBar QPushButton#btnSuccess { "
+            "background: rgba(16, 185, 129, 0.20); color: #ecfdf5; "
+            "border: 1px solid rgba(110, 231, 183, 0.40); } "
+            "QWidget#topBar QPushButton#btnTopExport:hover { background: rgba(16, 185, 129, 0.34); border-color: rgba(167, 243, 208, 0.65); } "
+            "QWidget#topBar QPushButton#btnTopTheme { "
+            "background: rgba(245, 158, 11, 0.18); color: #fffbeb; "
+            "border: 1px solid rgba(252, 211, 77, 0.38); } "
+            "QWidget#topBar QPushButton#btnTopTheme:hover { background: rgba(245, 158, 11, 0.32); border-color: rgba(253, 224, 71, 0.65); } "
+            "QWidget#topBar QPushButton#btnTopWidth { "
+            "background: rgba(56, 189, 248, 0.18); color: #f0f9ff; "
+            "border: 1px solid rgba(125, 211, 252, 0.38); } "
+            "QWidget#topBar QPushButton#btnTopWidth:hover { background: rgba(56, 189, 248, 0.32); border-color: rgba(186, 230, 253, 0.65); } "
+            "QWidget#topBar QPushButton#btnTopUser { "
+            "background: rgba(167, 139, 250, 0.18); color: #f5f3ff; "
+            "border: 1px solid rgba(196, 181, 253, 0.38); } "
+            "QWidget#topBar QPushButton#btnTopUser:hover { background: rgba(167, 139, 250, 0.32); border-color: rgba(221, 214, 254, 0.65); } "
         )
         if dark:
             self.top_bar.setStyleSheet(
@@ -3743,6 +3769,10 @@ class MainWindow(QMainWindow):
             "licenseBannerButton",
             "btnSettingsLicense",
             "collapsibleSectionHeader",
+            "btnTopExport",
+            "btnTopTheme",
+            "btnTopWidth",
+            "btnTopUser",
         }
         for btn in self.findChildren(QPushButton):
             btn.setCursor(Qt.PointingHandCursor)
@@ -4052,20 +4082,23 @@ class MainWindow(QMainWindow):
                         return 0
                 for row_vals in matrix:
                     records.append({
-                        "invoice_number": _pick(row_vals, ("شماره فاکتور", "شماره فاکتور فروش")),
+                        "invoice_number": _pick(row_vals, ("شماره فاکتور", "شماره فاکتور فروش", "شناسه فاکتور فروش")),
                         "product_code": _pick(row_vals, ("کد کالا",)),
                         "product_title": _pick(row_vals, ("مشخصات کالا", "نام و مشخصات کالا", "کالا / مدل")),
-                        "specifications": _pick(row_vals, ("مشخصات فنی فروخته‌شده",)),
-                        "colors_display": _pick(row_vals, ("رنگ‌های فروخته‌شده",)),
+                        "specifications": _pick(row_vals, ("مشخصات فنی", "مشخصات فنی فروخته‌شده")),
+                        "colors_display": _pick(row_vals, ("رنگ‌ها", "رنگ‌های فروخته‌شده")),
                         "serial_number": _pick(row_vals, ("شماره سریال", "شماره سریال فروخته‌شده")),
                         "qty": _to_int(_pick(row_vals, ("تعداد", "تعداد فروش"), "1")),
                         "actual_unit_price": _to_int(_pick(row_vals, ("قیمت فروش واحد",))),
                         "total_discount": 0,
                         "total_amount": _to_int(_pick(row_vals, ("مبلغ کل فاکتور",))),
-                        "paid_amount": _to_int(_pick(row_vals, ("مبلغ دریافتی", "دریافتی فروش"))),
+                        "paid_amount": _to_int(_pick(row_vals, ("دریافتی", "مبلغ دریافتی", "دریافتی فروش"))),
                         "settlement_status": _pick(row_vals, ("وضعیت تسویه", "وضعیت تسویه فروش")),
+                        "settlement_subtype": _pick(row_vals, ("نحوه تسویه", "نحوه تسویه فروش")),
+                        "check_due_date": _pick(row_vals, ("سررسید چک", "سررسید چک فروش")),
+                        "check_status": _pick(row_vals, ("وضعیت چک", "وضعیت چک فروش")),
                         "sale_datetime": _pick(row_vals, ("تاریخ و ساعت", "تاریخ و ساعت فروش")),
-                        "warranty_text": _pick(row_vals, ("گارانتی و انقضا",), "ندارد"),
+                        "warranty_text": _pick(row_vals, ("گارانتی", "گارانتی و انقضا"), "ندارد"),
                         "customer_name": _pick(row_vals, ("خریدار", "نام مشتری")),
                         "customer_phone": _pick(row_vals, ("شماره تماس مشتری",)),
                         "seller_name": _pick(row_vals, ("فروشنده",)),
@@ -4180,21 +4213,23 @@ class MainWindow(QMainWindow):
                         return 0
                 for row_vals in matrix:
                     records.append({
-                        "batch_code": _pick_b(row_vals, ("کد محموله",)),
-                        "invoice_number": _pick_b(row_vals, ("شماره فاکتور", "شماره فاکتور خرید")),
+                        "batch_code": _pick_b(row_vals, ("شناسه فاکتور خرید", "کد محموله")),
+                        "invoice_number": _pick_b(row_vals, ("شناسه فاکتور تأمین‌کننده", "شماره فاکتور", "شماره فاکتور خرید")),
                         "purchase_date": _pick_b(row_vals, ("تاریخ خرید",)),
                         "supplier_name": _pick_b(row_vals, ("تأمین‌کننده",)),
                         "product_title": _pick_b(row_vals, ("مشخصات کالا", "کالا و مدل", "کالا / مدل")),
                         "specs": _pick_b(row_vals, ("مشخصات فنی / توضیحات", "مشخصات فنی محموله")),
                         "colors": _pick_b(row_vals, ("رنگ‌های محموله",)),
-                        "serials": _pick_b(row_vals, ("شماره سریال‌ها",)),
+                        "serials": _pick_b(row_vals, ("شماره سریال", "شماره سریال‌ها")),
                         "initial_qty": _to_int_b(_pick_b(row_vals, ("تعداد خرید", "تعداد اولیه"), "0")),
                         "unit_purchase_price": _to_int_b(_pick_b(row_vals, ("قیمت خرید واحد",))),
-                        "extra_cost_total": _to_int_b(_pick_b(row_vals, ("هزینه جانبی محموله",))),
+                        "extra_cost_total": _to_int_b(_pick_b(row_vals, ("هزینه جانبی کل", "هزینه جانبی محموله"))),
                         "total_bill": _to_int_b(_pick_b(row_vals, ("بهای کل محموله (تومان)",))),
                         "paid_amount": _to_int_b(_pick_b(row_vals, ("پرداخت‌شده", "پرداخت‌شده خرید"))),
                         "remaining_bill": _to_int_b(_pick_b(row_vals, ("مانده بدهی", "مانده بدهی خرید"))),
                         "settlement_status": _pick_b(row_vals, ("وضعیت تسویه", "وضعیت تسویه خرید")),
+                        "settlement_subtype": _pick_b(row_vals, ("نحوه تسویه", "نحوه تسویه خرید")),
+                        "check_due_date": _pick_b(row_vals, ("سررسید چک", "سررسید چک خرید")),
                     })
             spec = build_purchase_voucher_spec(records, shop_info)
             def _render_batch(is_a5=True, _spec=spec):
@@ -4303,16 +4338,18 @@ class MainWindow(QMainWindow):
             if not records:
                 for row_vals in matrix:
                     records.append({
-                        "invoice_number": _pick_s(row_vals, ("شماره فاکتور",)),
+                        "invoice_number": _pick_s(row_vals, ("شناسه فاکتور خدمت", "شماره فاکتور")),
                         "service_datetime": _pick_s(row_vals, ("تاریخ و ساعت",)),
                         "service_type": _pick_s(row_vals, ("نوع خدمت",)),
-                        "service_name": _pick_s(row_vals, ("نام خدمت",)),
+                        "service_name": _pick_s(row_vals, ("عنوان خدمت", "نام خدمت")),
                         "customer_name": _pick_s(row_vals, ("مشتری", "نام مشتری")),
-                        "technician_name": _pick_s(row_vals, ("مسئول خدمت",)),
-                        "service_fee": _to_int_s(_pick_s(row_vals, ("هزینه خدمت (تومان)",))),
-                        "paid_amount": _to_int_s(_pick_s(row_vals, ("مبلغ دریافتی",))),
+                        "technician_name": _pick_s(row_vals, ("کارشناس / تکنسین", "مسئول خدمت")),
+                        "service_fee": _to_int_s(_pick_s(row_vals, ("اجرت دریافتی", "هزینه خدمت (تومان)"))),
+                        "paid_amount": _to_int_s(_pick_s(row_vals, ("دریافتی", "مبلغ دریافتی"))),
                         "settlement_status": _pick_s(row_vals, ("وضعیت تسویه",)),
-                        "description": _pick_s(row_vals, ("شرح خدمات", "توضیحات")),
+                        "settlement_subtype": _pick_s(row_vals, ("نحوه تسویه",)),
+                        "check_due_date": _pick_s(row_vals, ("سررسید چک",)),
+                        "description": _pick_s(row_vals, ("شرح خدمت", "شرح خدمات", "توضیحات")),
                     })
             spec = build_service_or_upgrade_spec("services", records, shop_info)
             def _render_srv(is_a5=True, _spec=spec):
@@ -4866,11 +4903,15 @@ class MainWindow(QMainWindow):
         btn_clear.clicked.connect(self._clear_product_form)
         btn_add = QPushButton("➕ افزودن کالای جدید")
         btn_add.clicked.connect(self._save_new_product)
-        btn_edit = QPushButton("✏️ ویرایش کالای انتخابی")
+        btn_edit = QPushButton("✏️ ویرایش کالا")
+        self.btn_prod_edit = btn_edit
         btn_edit.setObjectName("btnSuccess")
+        btn_edit.setVisible(False)
         btn_edit.clicked.connect(self._update_selected_product)
-        btn_del = QPushButton("🗑️ حذف کالای انتخابی")
+        btn_del = QPushButton("🗑️ حذف کالا")
+        self.btn_prod_del = btn_del
         btn_del.setObjectName("btnDanger")
+        btn_del.setVisible(False)
         btn_del.clicked.connect(self._delete_selected_product)
         self.ed_prod_search = SmartLineEdit("🔍 جست‌وجوی کد کالا، دسته‌بندی، زیرگروه (مثلاً کیبورد)، برند یا مدل...")
         self.ed_prod_search.setMinimumHeight(34)
@@ -4919,6 +4960,12 @@ class MainWindow(QMainWindow):
         layout.addLayout(btn_row)
 
         self.tbl_products.setMinimumHeight(290)
+        self.tbl_products.itemSelectionChanged.connect(
+            lambda: (
+                self.btn_prod_edit.setVisible(bool(self.tbl_products.selectedItems())),
+                self.btn_prod_del.setVisible(bool(self.tbl_products.selectedItems())),
+            )
+        )
         self.tbl_products.itemSelectionChanged.connect(self._on_product_row_selected)
         layout.addWidget(self.tbl_products, 1)
 
@@ -5181,7 +5228,9 @@ class MainWindow(QMainWindow):
         hl.addWidget(cb_mode, 1)
         return wrap, cb_mode
 
-    def _populate_table_preserving_cart_selection(self, tbl, rows: list, editing_idx, update_btn=None):
+    def _populate_table_preserving_cart_selection(
+        self, tbl, rows: list, editing_idx, update_btn=None, cancel_btn=None, dirty: bool = False
+    ):
         """Rebuild a multi-item cart table without dropping the active selected/edited row."""
         keep_idx = editing_idx if (editing_idx is not None and 0 <= editing_idx < len(rows)) else None
         tbl.blockSignals(True)
@@ -5197,15 +5246,134 @@ class MainWindow(QMainWindow):
                     )
         finally:
             tbl.blockSignals(False)
+        show_actions = (keep_idx is not None) and bool(dirty)
         if update_btn is not None:
-            update_btn.setVisible(keep_idx is not None)
+            update_btn.setVisible(show_actions)
+        if cancel_btn is not None:
+            cancel_btn.setVisible(show_actions)
         return keep_idx
 
-    def _open_multi_item_cart_popup(self, title: str, cart_box: QGroupBox, on_before_open=None):
-        """Show a standalone Light/Dark-themed pop-up window for editing multi-item invoice carts."""
+    def _set_cart_dirty_state(self, kind: str, dirty: bool):
+        if not hasattr(self, "_cart_dirty"):
+            self._cart_dirty = {}
+        self._cart_dirty[kind] = bool(dirty)
+        btn_map = {
+            "batch": (getattr(self, "btn_b_cart_update", None), getattr(self, "btn_b_cart_cancel", None)),
+            "sale": (getattr(self, "btn_s_cart_update", None), getattr(self, "btn_s_cart_cancel", None)),
+            "pf": (getattr(self, "btn_pf_cart_update", None), getattr(self, "btn_pf_cart_cancel", None)),
+            "srv": (getattr(self, "btn_sv_cart_update", None), getattr(self, "btn_sv_cart_cancel", None)),
+        }
+        upd_btn, can_btn = btn_map.get(kind, (None, None))
+        if upd_btn is not None:
+            upd_btn.setVisible(bool(dirty))
+        if can_btn is not None:
+            can_btn.setVisible(bool(dirty))
+
+    def _mark_cart_dirty(self, kind: str):
+        if getattr(self, "_cart_loading", {}).get(kind, False):
+            return
+        idx_attr = {
+            "batch": "_editing_batch_cart_idx",
+            "sale": "_editing_sale_cart_idx",
+            "pf": "_editing_pf_cart_idx",
+            "srv": "_editing_srv_cart_idx",
+        }.get(kind, "")
+        if idx_attr and getattr(self, idx_attr, None) is not None:
+            self._set_cart_dirty_state(kind, True)
+
+    def _guard_cart_selection_switch(self, kind: str, tbl, editing_idx) -> bool:
+        """Block switching to another cart row when the current row has unsaved edits."""
+        if not getattr(self, "_cart_dirty", {}).get(kind, False) or editing_idx is None:
+            return False
+        sel_rows = self._get_selected_row_indices(tbl)
+        if sel_rows and sel_rows[0] == editing_idx:
+            return False
+        tbl.blockSignals(True)
+        try:
+            tbl.setCurrentCell(editing_idx, 0)
+            sel_m = tbl.selectionModel()
+            if sel_m is not None and tbl.model() is not None:
+                sel_m.select(
+                    tbl.model().index(editing_idx, 0),
+                    QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows,
+                )
+        finally:
+            tbl.blockSignals(False)
+        QMessageBox.warning(
+            self,
+            "تغییرات ذخیره‌نشده",
+            "تغییرات ردیف فعلی هنوز اعمال یا لغو نشده است.\nلطفاً ابتدا «اعمال تغییرات» یا «لغو تغییرات» را بزنید.",
+        )
+        return True
+
+    def _guard_unsaved_cart_report_pick(self, tbl, cart_items, editing_invoice_attr: str) -> bool:
+        """Block selecting a bottom report row while composing an unsaved multi-item invoice."""
+        if not cart_items or getattr(self, editing_invoice_attr, None) is not None:
+            return False
+        if not tbl.selectedItems():
+            return False
+        tbl.blockSignals(True)
+        try:
+            tbl.clearSelection()
+        finally:
+            tbl.blockSignals(False)
+        QMessageBox.warning(
+            self,
+            "فاکتور چندقلمی باز",
+            "در حال تنظیم یک فاکتور چندقلمی جدید هستید.\nابتدا فاکتور فعلی را ثبت یا پاک کنید تا امکان انتخاب ردیف گزارش فعال شود.",
+        )
+        return True
+
+    def _cancel_cart_item_edit(self, kind: str):
+        """Discard unsaved edits on the currently selected cart row and restore its prior values."""
+        self._set_cart_dirty_state(kind, False)
+        loaders = {
+            "batch": self._on_batch_cart_row_selected,
+            "sale": self._on_sale_cart_row_selected,
+            "pf": self._on_pf_cart_row_selected,
+            "srv": self._on_srv_cart_row_selected,
+        }
+        fn = loaders.get(kind)
+        if callable(fn):
+            fn()
+
+    def _recalc_batch_live_summary(self, *_):
+        if not hasattr(self, "lbl_batch_diff_summary"):
+            return
+        tot = self._batch_cart_grand_total()
+        paid = self.pr_batch_paid.get_value() if hasattr(self, "pr_batch_paid") else tot
+        st = self.cb_batch_status.currentText().strip() if hasattr(self, "cb_batch_status") else "تسویه‌شده"
+        adj = (paid - tot) if (st.startswith("تسویه‌شده") and paid > 0) else 0
+        diff_str = f"{adj:+,}" if adj else "0"
+        diff_disp = "\u200e" + diff_str if diff_str.startswith(("+", "-")) else diff_str
+        self.lbl_batch_diff_summary.setText(
+            f"مبلغ کل فاکتور خرید: {tot:,} تومان   |   تخفیف (-) / تشدید (+): {diff_disp} تومان"
+        )
+
+    def _open_multi_item_cart_popup(self, title: str, cart_box: QGroupBox, on_before_open=None, key: str = ""):
+        """Show a standalone modeless Light/Dark-themed pop-up window for editing multi-item invoice carts."""
+        if not self._require_license_feature("multi_item_invoices"):
+            return None
         if callable(on_before_open):
             on_before_open()
+        popups = getattr(self, "_cart_popups", None)
+        if popups is None:
+            popups = {}
+            self._cart_popups = popups
+        popup_key = key or str(id(cart_box))
+        existing = popups.get(popup_key)
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    apply_dialog_theme(existing, parent=self)
+                    existing.raise_()
+                    existing.activateWindow()
+                    return existing
+            except RuntimeError:
+                popups.pop(popup_key, None)
+
         dlg = QDialog(self)
+        dlg.setModal(False)
         dlg.setWindowTitle(title)
         dlg.setLayoutDirection(Qt.RightToLeft)
         dlg.setMinimumSize(860, 420)
@@ -5219,15 +5387,22 @@ class MainWindow(QMainWindow):
         btn_row.addStretch()
         btn_close = QPushButton("بستن")
         btn_close.setObjectName("btnSecondary")
-        btn_close.clicked.connect(dlg.accept)
+        btn_close.clicked.connect(dlg.close)
         btn_row.addWidget(btn_close)
         lay.addLayout(btn_row)
         apply_dialog_theme(dlg, parent=self)
-        try:
-            dlg.exec()
-        finally:
+
+        def _cleanup_popup(*_):
             cart_box.setParent(prev_parent)
             cart_box.setVisible(False)
+            popups.pop(popup_key, None)
+
+        dlg.finished.connect(_cleanup_popup)
+        popups[popup_key] = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        return dlg
 
     def _init_tab_batches(self):
         tab = QWidget()
@@ -5343,15 +5518,20 @@ class MainWindow(QMainWindow):
         b_cart_l.addWidget(self.tbl_batch_cart)
         b_cart_foot = QHBoxLayout()
         self.lbl_batch_cart_total = QLabel("جمع کل اقلام فاکتور: 0 تومان")
-        self.btn_b_cart_update = QPushButton("✏️ اعمال تغییرات روی ردیف انتخابی")
+        self.btn_b_cart_update = QPushButton("✏️ اعمال تغییرات")
         self.btn_b_cart_update.setObjectName("btnSuccess")
         self.btn_b_cart_update.setVisible(False)
         self.btn_b_cart_update.clicked.connect(self._update_selected_batch_cart_item)
-        btn_b_cart_del = QPushButton("🗑️ حذف ردیف انتخابی از فاکتور")
+        self.btn_b_cart_cancel = QPushButton("↩️ لغو تغییرات")
+        self.btn_b_cart_cancel.setObjectName("btnSecondary")
+        self.btn_b_cart_cancel.setVisible(False)
+        self.btn_b_cart_cancel.clicked.connect(lambda: self._cancel_cart_item_edit("batch"))
+        btn_b_cart_del = QPushButton("🗑️ حذف ردیف")
         btn_b_cart_del.setObjectName("btnSecondary")
         btn_b_cart_del.clicked.connect(self._remove_selected_batch_cart_item)
         b_cart_foot.addWidget(self.lbl_batch_cart_total, 1)
         b_cart_foot.addWidget(self.btn_b_cart_update)
+        b_cart_foot.addWidget(self.btn_b_cart_cancel)
         b_cart_foot.addWidget(btn_b_cart_del)
         b_cart_l.addLayout(b_cart_foot)
         self.batch_cart_box.setVisible(False)
@@ -5368,6 +5548,14 @@ class MainWindow(QMainWindow):
         self.pr_batch_buy.valueChanged.connect(self._recalc_batch_suggested)
         self.pr_batch_extra.valueChanged.connect(self._recalc_batch_suggested)
         self.cb_batch_qty.qtyChanged.connect(self._recalc_batch_suggested)
+        for _sig in (
+            self.pr_batch_buy.valueChanged,
+            self.pr_batch_suggest.valueChanged,
+            self.cb_batch_qty.qtyChanged,
+            self.ed_batch_serial_number.textChanged,
+            self.ed_batch_serial.textChanged,
+        ):
+            _sig.connect(lambda *_: self._mark_cart_dirty("batch"))
 
         status_wrap = QWidget()
         st_h = QHBoxLayout(status_wrap)
@@ -5413,6 +5601,10 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.ed_batch_serial, 5, 1, 1, 5)
         grid.addWidget(self.batch_check_panel, 6, 0, 1, 6)
         grid.addWidget(self.batch_inst_plan_box, 7, 0, 1, 6)
+        self.lbl_batch_diff_summary = QLabel("مبلغ کل فاکتور خرید: 0 تومان   |   تخفیف (-) / تشدید (+): 0 تومان")
+        self.lbl_batch_diff_summary.setObjectName("saleSummary")
+        grid.addWidget(self.lbl_batch_diff_summary, 8, 0, 1, 6)
+        self.pr_batch_paid.valueChanged.connect(self._recalc_batch_live_summary)
 
         layout.addWidget(gb)
 
@@ -5435,11 +5627,15 @@ class MainWindow(QMainWindow):
         )
         btn_add = QPushButton("✅ ثبت خرید")
         btn_add.clicked.connect(self._save_new_batch)
-        btn_edit = QPushButton("✏️ ویرایش محموله انتخابی")
+        btn_edit = QPushButton("✏️ ویرایش محموله")
+        self.btn_batch_edit = btn_edit
         btn_edit.setObjectName("btnSuccess")
+        btn_edit.setVisible(False)
         btn_edit.clicked.connect(self._update_selected_batch)
-        btn_del = QPushButton("🗑️ حذف محموله انتخابی")
+        btn_del = QPushButton("🗑️ حذف محموله")
+        self.btn_batch_del = btn_del
         btn_del.setObjectName("btnDanger")
+        btn_del.setVisible(False)
         btn_del.clicked.connect(self._delete_selected_batch)
         btn_row.addWidget(btn_clear)
         btn_row.addWidget(btn_stage)
@@ -5479,6 +5675,12 @@ class MainWindow(QMainWindow):
             ]
         )
         self.tbl_batches.setMinimumHeight(290)
+        self.tbl_batches.itemSelectionChanged.connect(
+            lambda: (
+                self.btn_batch_edit.setVisible(bool(self.tbl_batches.selectedItems())),
+                self.btn_batch_del.setVisible(bool(self.tbl_batches.selectedItems())),
+            )
+        )
         self.tbl_batches.itemSelectionChanged.connect(self._on_batch_row_selected)
         self._add_table_search(btn_row, self.tbl_batches, "batches", "🔍 جست‌وجو در خریدها و محموله‌ها...")
         layout.addWidget(self.tbl_batches)
@@ -5685,6 +5887,8 @@ class MainWindow(QMainWindow):
             rows,
             getattr(self, "_editing_batch_cart_idx", None),
             getattr(self, "btn_b_cart_update", None),
+            getattr(self, "btn_b_cart_cancel", None),
+            dirty=getattr(self, "_cart_dirty", {}).get("batch", False),
         )
         self.lbl_batch_cart_total.setText(
             f"تعداد اقلام: {len(rows)} | هزینه جانبی فاکتور: {hdr_extra:,} ت | جمع کل فاکتور خرید: {total_sum:,} تومان"
@@ -5697,39 +5901,45 @@ class MainWindow(QMainWindow):
         self._on_batch_status_changed(self.cb_batch_status.currentText())
 
     def _on_batch_cart_row_selected(self):
+        if self._guard_cart_selection_switch("batch", self.tbl_batch_cart, getattr(self, "_editing_batch_cart_idx", None)):
+            return
         rows = self._get_selected_row_indices(self.tbl_batch_cart)
         if not rows or not (0 <= rows[0] < len(self._batch_cart_items)):
             self._editing_batch_cart_idx = None
-            if hasattr(self, "btn_b_cart_update"):
-                self.btn_b_cart_update.setVisible(False)
+            self._set_cart_dirty_state("batch", False)
             return
         idx = rows[0]
         self._editing_batch_cart_idx = idx
         it = self._batch_cart_items[idx]
-        p_idx = next(
-            (i for i in range(self.cb_batch_prod.count())
-             if isinstance(self.cb_batch_prod.itemData(i), dict)
-             and int(self.cb_batch_prod.itemData(i).get("id", -1)) == int(it["product_id"])),
-            -1,
-        )
-        if p_idx >= 0:
-            self.cb_batch_prod.blockSignals(True)
-            self.cb_batch_prod.setCurrentIndex(p_idx)
-            self.cb_batch_prod.blockSignals(False)
-        self.cb_batch_qty.setCurrentText(str(int(it.get("initial_qty") or 1)))
-        self.pr_batch_buy.blockSignals(True)
-        self.pr_batch_buy.set_value(int(it.get("unit_purchase_price") or 0))
-        self.pr_batch_buy.blockSignals(False)
-        self.pr_batch_suggest.set_value(int(it.get("suggested_sell_price") or 0))
-        self.ed_batch_serial_number.setText(str(it.get("serial_numbers") or ""))
-        self.ed_batch_serial.setText(str(it.get("initial_specs") or it.get("notes") or ""))
-        self._populate_color_checklist(
-            self.btn_batch_colors,
-            self.catalog_config.get("colors") or [],
-            selected=list(it.get("colors") or []),
-        )
-        if hasattr(self, "btn_b_cart_update"):
-            self.btn_b_cart_update.setVisible(True)
+        if not hasattr(self, "_cart_loading"):
+            self._cart_loading = {}
+        self._cart_loading["batch"] = True
+        try:
+            p_idx = next(
+                (i for i in range(self.cb_batch_prod.count())
+                 if isinstance(self.cb_batch_prod.itemData(i), dict)
+                 and int(self.cb_batch_prod.itemData(i).get("id", -1)) == int(it["product_id"])),
+                -1,
+            )
+            if p_idx >= 0:
+                self.cb_batch_prod.blockSignals(True)
+                self.cb_batch_prod.setCurrentIndex(p_idx)
+                self.cb_batch_prod.blockSignals(False)
+            self.cb_batch_qty.setCurrentText(str(int(it.get("initial_qty") or 1)))
+            self.pr_batch_buy.blockSignals(True)
+            self.pr_batch_buy.set_value(int(it.get("unit_purchase_price") or 0))
+            self.pr_batch_buy.blockSignals(False)
+            self.pr_batch_suggest.set_value(int(it.get("suggested_sell_price") or 0))
+            self.ed_batch_serial_number.setText(str(it.get("serial_numbers") or ""))
+            self.ed_batch_serial.setText(str(it.get("initial_specs") or it.get("notes") or ""))
+            self._populate_color_checklist(
+                self.btn_batch_colors,
+                self.catalog_config.get("colors") or [],
+                selected=list(it.get("colors") or []),
+            )
+        finally:
+            self._cart_loading["batch"] = False
+        self._set_cart_dirty_state("batch", False)
 
     def _update_selected_batch_cart_item(self):
         idx = getattr(self, "_editing_batch_cart_idx", None)
@@ -5756,8 +5966,7 @@ class MainWindow(QMainWindow):
             "line_bill": buy_u * qty,
         }
         self._editing_batch_cart_idx = None
-        if hasattr(self, "btn_b_cart_update"):
-            self.btn_b_cart_update.setVisible(False)
+        self._set_cart_dirty_state("batch", False)
         self._refresh_batch_cart_ui()
 
     def _stage_batch_item(self):
@@ -5864,6 +6073,7 @@ class MainWindow(QMainWindow):
             self.pr_batch_paid.set_value(tot)
         elif st_clean.startswith("تسویه‌نشده"):
             self.pr_batch_paid.set_value(0)
+        self._recalc_batch_live_summary()
 
     def _recalc_batch_suggested(self):
         buy_u = self.pr_batch_buy.get_value()
@@ -6135,6 +6345,10 @@ class MainWindow(QMainWindow):
         )
 
     def _on_batch_row_selected(self):
+        if self._guard_unsaved_cart_report_pick(
+            self.tbl_batches, getattr(self, "_batch_cart_items", []), "_editing_purchase_invoice_code"
+        ):
+            return
         items = self.tbl_batches.selectedItems()
         if not items:
             self.selected_batch_id = None
@@ -6378,6 +6592,60 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "خطا", str(exc))
 
+    def _ask_single_or_full_invoice_delete(self, kind: str, row_id: int) -> tuple[str, str]:
+        """For a single selected row of a multi-item invoice, ask whether to delete 1 item or the whole invoice."""
+        table_map = {
+            "batch": ("batches", "purchase_invoice_code"),
+            "sale": ("sales", "invoice_number"),
+            "service": ("service_records", "invoice_number"),
+        }
+        tbl_name, inv_col = table_map[kind]
+        with self.db.get_connection() as conn:
+            row = conn.execute(f"SELECT {inv_col} AS inv FROM {tbl_name} WHERE id=?", (row_id,)).fetchone()
+            inv_no = str(row["inv"] or "").strip() if row else ""
+            if not inv_no:
+                return "single", ""
+            cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl_name} WHERE {inv_col}=?", (inv_no,)).fetchone()[0]
+        if int(cnt or 0) <= 1:
+            return "single", inv_no
+        dlg = QDialog(self)
+        dlg.setWindowTitle("حذف ردیف یا کل فاکتور")
+        dlg.setLayoutDirection(Qt.RightToLeft)
+        dlg.setMinimumWidth(460)
+        v = QVBoxLayout(dlg)
+        v.setContentsMargins(16, 16, 16, 14)
+        v.setSpacing(12)
+        lbl = QLabel(
+            f"\u200fردیف انتخاب‌شده متعلق به فاکتور چندقلمی «{inv_no}» ({int(cnt)} قلم) است.\n"
+            "آیا فقط همین ردیف حذف شود یا کل فاکتور به‌صورت کامل حذف گردد؟"
+        )
+        lbl.setWordWrap(True)
+        lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        v.addWidget(lbl)
+        h = QHBoxLayout()
+        h.setSpacing(8)
+        choice = {"val": "cancel"}
+        btn_one = QPushButton("حذف همین ردیف")
+        btn_one.setObjectName("btnAccent")
+        btn_one.clicked.connect(lambda: (choice.__setitem__("val", "single"), dlg.accept()))
+        btn_all = QPushButton("حذف کل فاکتور")
+        btn_all.setObjectName("btnDanger")
+        btn_all.clicked.connect(lambda: (choice.__setitem__("val", "full"), dlg.accept()))
+        btn_no = QPushButton("انصراف")
+        btn_no.setObjectName("btnSecondary")
+        btn_no.clicked.connect(dlg.reject)
+        h.addStretch()
+        h.addWidget(btn_one)
+        h.addWidget(btn_all)
+        h.addWidget(btn_no)
+        h.addStretch()
+        v.addLayout(h)
+        apply_dialog_theme(dlg, parent=self)
+        _center_message_buttons(dlg)
+        if dlg.exec() != QDialog.Accepted:
+            return "cancel", inv_no
+        return choice["val"], inv_no
+
     def _delete_selected_batch(self):
         if not self._require_license_feature("batch_delete"):
             return
@@ -6388,10 +6656,22 @@ class MainWindow(QMainWindow):
             ids = [int(self.selected_batch_id)]
         if not ids:
             return
+        if len(ids) == 1:
+            mode, inv_no = self._ask_single_or_full_invoice_delete("batch", ids[0])
+            if mode == "cancel":
+                return
+            if mode == "full" and inv_no:
+                try:
+                    self.db.delete_full_invoice("batch", inv_no)
+                    self._clear_batch_form()
+                    self.refresh_all_data()
+                except Exception as exc:
+                    QMessageBox.critical(self, "خطا در حذف فاکتور خرید", str(exc))
+                return
         prompt = (
             "آیا از حذف این محموله خرید اطمینان دارید؟"
             if len(ids) == 1
-            else f"آیا از حذف {len(ids)} محموله/ردیف خرید انتخاب‌شده و سوابق وابسته اطمینان دارید؟"
+            else f"آیا از حذف {len(ids)} محموله/ردیف خرید و سوابق وابسته اطمینان دارید؟"
         )
         if _ask_yes_no(self, "تأیید حذف", prompt) is True:
             try:
@@ -6477,6 +6757,14 @@ class MainWindow(QMainWindow):
             self.pr_sale_extra, self._refresh_sale_cart_ui
         )
         self.pr_sale_paid = PriceInput(self.db)
+        self.pr_sale_paid.valueChanged.connect(self._on_sale_paid_edited)
+        for _sig in (
+            self.cb_sale_qty.qtyChanged,
+            self.pr_sale_actual.valueChanged,
+            self.pr_sale_paid.valueChanged,
+            self.ed_sale_specs.textChanged,
+        ):
+            _sig.connect(lambda *_: self._mark_cart_dirty("sale"))
 
         # REQ-05: وضعیت تسویه یکپارچه (تسویه‌شده [نقدی/چکی] | تسویه جزئی | تسویه‌نشده | فروش اقساطی)
         self.cb_sale_status = QComboBox()
@@ -6573,11 +6861,11 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.pr_sale_actual, 2, 1)
         grid.addWidget(QLabel("قیمت پیشنهادی واحد:"), 2, 2)
         grid.addWidget(self.pr_sale_suggest, 2, 3)
-        grid.addWidget(QLabel("مبلغ دریافتی:"), 2, 4)
-        grid.addWidget(self.pr_sale_paid, 2, 5)
+        grid.addWidget(QLabel("وضعیت تسویه:"), 2, 4)
+        grid.addWidget(sale_status_wrap, 2, 5)
 
-        grid.addWidget(QLabel("وضعیت تسویه:"), 3, 0)
-        grid.addWidget(sale_status_wrap, 3, 1)
+        grid.addWidget(QLabel("مبلغ دریافتی:"), 3, 0)
+        grid.addWidget(self.pr_sale_paid, 3, 1)
         grid.addWidget(QLabel("نام مشتری:"), 3, 2)
         grid.addWidget(self.cb_sale_customer, 3, 3)
         grid.addWidget(QLabel("شماره تماس مشتری:"), 3, 4)
@@ -6648,15 +6936,20 @@ class MainWindow(QMainWindow):
         s_cart_l.addWidget(self.tbl_sale_cart)
         s_cart_foot = QHBoxLayout()
         self.lbl_sale_cart_total = QLabel("جمع کل اقلام فاکتور: 0 تومان")
-        self.btn_s_cart_update = QPushButton("✏️ اعمال تغییرات روی ردیف انتخابی")
+        self.btn_s_cart_update = QPushButton("✏️ اعمال تغییرات")
         self.btn_s_cart_update.setObjectName("btnSuccess")
         self.btn_s_cart_update.setVisible(False)
         self.btn_s_cart_update.clicked.connect(self._update_selected_sale_cart_item)
-        btn_s_cart_del = QPushButton("🗑️ حذف ردیف انتخابی از فاکتور")
+        self.btn_s_cart_cancel = QPushButton("↩️ لغو تغییرات")
+        self.btn_s_cart_cancel.setObjectName("btnSecondary")
+        self.btn_s_cart_cancel.setVisible(False)
+        self.btn_s_cart_cancel.clicked.connect(lambda: self._cancel_cart_item_edit("sale"))
+        btn_s_cart_del = QPushButton("🗑️ حذف ردیف")
         btn_s_cart_del.setObjectName("btnSecondary")
         btn_s_cart_del.clicked.connect(self._remove_selected_sale_cart_item)
         s_cart_foot.addWidget(self.lbl_sale_cart_total, 1)
         s_cart_foot.addWidget(self.btn_s_cart_update)
+        s_cart_foot.addWidget(self.btn_s_cart_cancel)
         s_cart_foot.addWidget(btn_s_cart_del)
         s_cart_l.addLayout(s_cart_foot)
         self.sale_cart_box.setVisible(False)
@@ -6686,11 +6979,15 @@ class MainWindow(QMainWindow):
         )
         btn_add = QPushButton("✅ ثبت فروش")
         btn_add.clicked.connect(self._save_new_sale)
-        btn_edit = QPushButton("✏️ ویرایش فروش انتخابی")
+        btn_edit = QPushButton("✏️ ویرایش فروش")
+        self.btn_sale_edit = btn_edit
         btn_edit.setObjectName("btnSuccess")
+        btn_edit.setVisible(False)
         btn_edit.clicked.connect(self._update_selected_sale)
         btn_del = QPushButton("🗑️ حذف فروش (برگشت کالا به انبار)")
+        self.btn_sale_del = btn_del
         btn_del.setObjectName("btnDanger")
+        btn_del.setVisible(False)
         btn_del.clicked.connect(self._delete_selected_sale)
         btn_row.addWidget(btn_clear)
         btn_row.addWidget(btn_stage_sale)
@@ -6730,6 +7027,12 @@ class MainWindow(QMainWindow):
             ]
         )
         self.tbl_sales.setMinimumHeight(290)
+        self.tbl_sales.itemSelectionChanged.connect(
+            lambda: (
+                self.btn_sale_edit.setVisible(bool(self.tbl_sales.selectedItems())),
+                self.btn_sale_del.setVisible(bool(self.tbl_sales.selectedItems())),
+            )
+        )
         self.tbl_sales.itemSelectionChanged.connect(self._on_sale_row_selected)
         self._add_table_search(btn_row, self.tbl_sales, "sales", "🔍 جست‌وجو در فاکتورها و فروش‌ها...")
         layout.addWidget(self.tbl_sales)
@@ -6802,16 +7105,17 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _format_product_picker_label(product, *, include_specs=False):
-        category = str(product.get("category") or "سایر موارد").strip()
-        subcategory = str(product.get("sub_category") or "").strip()
+        category = str(product.get("category") or product.get("product_category") or "سایر موارد").strip()
+        subcategory = str(product.get("sub_category") or product.get("product_sub_category") or "").strip()
         brand_model = " ".join(
             part for part in (
-                str(product.get("brand") or "").strip(),
-                str(product.get("model") or "").strip(),
+                str(product.get("brand") or product.get("product_brand") or "").strip(),
+                str(product.get("model") or product.get("product_model") or "").strip(),
             ) if part
         )
         main_title = subcategory if subcategory and subcategory not in ("عمومی", "سایر موارد") else category
-        parts = [str(product.get("code") or "").strip(), main_title]
+        code_val = str(product.get("code") or product.get("product_code") or product.get("p_code") or "").strip()
+        parts = [code_val, main_title]
         if brand_model:
             parts.append(brand_model)
         if include_specs:
@@ -7158,6 +7462,8 @@ class MainWindow(QMainWindow):
             rows,
             getattr(self, "_editing_sale_cart_idx", None),
             getattr(self, "btn_s_cart_update", None),
+            getattr(self, "btn_s_cart_cancel", None),
+            dirty=getattr(self, "_cart_dirty", {}).get("sale", False),
         )
         self.lbl_sale_cart_total.setText(
             f"تعداد اقلام: {len(rows)} | هزینه جانبی فاکتور: {hdr_extra:,} ت | جمع کل فاکتور فروش: {tot_sum:,} تومان"
@@ -7170,57 +7476,63 @@ class MainWindow(QMainWindow):
         self._recalc_sale_live()
 
     def _on_sale_cart_row_selected(self):
+        if self._guard_cart_selection_switch("sale", self.tbl_sale_cart, getattr(self, "_editing_sale_cart_idx", None)):
+            return
         rows = self._get_selected_row_indices(self.tbl_sale_cart)
         if not rows or not (0 <= rows[0] < len(self._sale_cart_items)):
             self._editing_sale_cart_idx = None
-            if hasattr(self, "btn_s_cart_update"):
-                self.btn_s_cart_update.setVisible(False)
+            self._set_cart_dirty_state("sale", False)
             return
         idx = rows[0]
         self._editing_sale_cart_idx = idx
         it = self._sale_cart_items[idx]
-        p_idx = next(
-            (i for i in range(self.cb_sale_prod.count())
-             if isinstance(self.cb_sale_prod.itemData(i), dict)
-             and int(self.cb_sale_prod.itemData(i).get("id", -1)) == int(it["product_id"])),
-            -1,
-        )
-        if p_idx >= 0:
-            self.cb_sale_prod.blockSignals(True)
-            self.cb_sale_prod.setCurrentIndex(p_idx)
-            self.cb_sale_prod.blockSignals(False)
-        self._on_sale_prod_changed(include_batch_id=int(it["batch_id"]), select_first=False)
-        b_idx = next(
-            (i for i in range(self.cb_sale_batch.count())
-             if isinstance(self.cb_sale_batch.itemData(i), dict)
-             and int(self.cb_sale_batch.itemData(i).get("id", -1)) == int(it["batch_id"])),
-            -1,
-        )
-        if b_idx >= 0:
-            self.cb_sale_batch.blockSignals(True)
-            self.cb_sale_batch.setCurrentIndex(b_idx)
-            self.cb_sale_batch.blockSignals(False)
-            self._on_sale_batch_changed()
-        self.cb_sale_qty.setCurrentText(str(int(it.get("qty") or 1)))
-        self.pr_sale_suggest.set_value(int(it.get("suggested_unit_price") or 0))
-        self.pr_sale_actual.set_value(int(it.get("actual_unit_price") or 0))
-        self.ed_sale_serial.setText(str(it.get("serial_number") or ""))
-        self.ed_sale_specs.setText(str(it.get("specifications") or ""))
-        avail_c = self._decode_colors((self.cb_sale_batch.currentData() or {}).get("colors_json"))
-        sel_c = list(it.get("colors") or [])
-        self._populate_color_checklist(self.btn_sale_colors, list(dict.fromkeys(avail_c + sel_c)), selected=sel_c)
-        self.ed_war_company.setText(str(it.get("warranty_company") or ""))
-        self.dt_war_start.set_date(str(it.get("warranty_start") or ""))
-        w_days = int(it.get("warranty_days") or (int(it.get("warranty_months") or 0) * 30))
-        if w_days:
-            w_idx = self.cb_war_months.findData(w_days)
-            if w_idx >= 0:
-                self.cb_war_months.setCurrentIndex(w_idx)
-        else:
-            self.cb_war_months.setCurrentIndex(0)
-        self.dt_war_end.set_date(str(it.get("warranty_end") or ""))
-        if hasattr(self, "btn_s_cart_update"):
-            self.btn_s_cart_update.setVisible(True)
+        if not hasattr(self, "_cart_loading"):
+            self._cart_loading = {}
+        self._cart_loading["sale"] = True
+        try:
+            p_idx = next(
+                (i for i in range(self.cb_sale_prod.count())
+                 if isinstance(self.cb_sale_prod.itemData(i), dict)
+                 and int(self.cb_sale_prod.itemData(i).get("id", -1)) == int(it["product_id"])),
+                -1,
+            )
+            if p_idx >= 0:
+                self.cb_sale_prod.blockSignals(True)
+                self.cb_sale_prod.setCurrentIndex(p_idx)
+                self.cb_sale_prod.blockSignals(False)
+            self._on_sale_prod_changed(include_batch_id=int(it["batch_id"]), select_first=False)
+            b_idx = next(
+                (i for i in range(self.cb_sale_batch.count())
+                 if isinstance(self.cb_sale_batch.itemData(i), dict)
+                 and int(self.cb_sale_batch.itemData(i).get("id", -1)) == int(it["batch_id"])),
+                -1,
+            )
+            if b_idx >= 0:
+                self.cb_sale_batch.blockSignals(True)
+                self.cb_sale_batch.setCurrentIndex(b_idx)
+                self.cb_sale_batch.blockSignals(False)
+                self._on_sale_batch_changed()
+            self.cb_sale_qty.setCurrentText(str(int(it.get("qty") or 1)))
+            self.pr_sale_suggest.set_value(int(it.get("suggested_unit_price") or 0))
+            self.pr_sale_actual.set_value(int(it.get("actual_unit_price") or 0))
+            self.ed_sale_serial.setText(str(it.get("serial_number") or ""))
+            self.ed_sale_specs.setText(str(it.get("specifications") or ""))
+            avail_c = self._decode_colors((self.cb_sale_batch.currentData() or {}).get("colors_json"))
+            sel_c = list(it.get("colors") or [])
+            self._populate_color_checklist(self.btn_sale_colors, list(dict.fromkeys(avail_c + sel_c)), selected=sel_c)
+            self.ed_war_company.setText(str(it.get("warranty_company") or ""))
+            self.dt_war_start.set_date(str(it.get("warranty_start") or ""))
+            w_days = int(it.get("warranty_days") or (int(it.get("warranty_months") or 0) * 30))
+            if w_days:
+                w_idx = self.cb_war_months.findData(w_days)
+                if w_idx >= 0:
+                    self.cb_war_months.setCurrentIndex(w_idx)
+            else:
+                self.cb_war_months.setCurrentIndex(0)
+            self.dt_war_end.set_date(str(it.get("warranty_end") or ""))
+        finally:
+            self._cart_loading["sale"] = False
+        self._set_cart_dirty_state("sale", False)
 
     def _update_selected_sale_cart_item(self):
         idx = getattr(self, "_editing_sale_cart_idx", None)
@@ -7268,8 +7580,7 @@ class MainWindow(QMainWindow):
             "expected_batch_row_version": batch.get("row_version"),
         }
         self._editing_sale_cart_idx = None
-        if hasattr(self, "btn_s_cart_update"):
-            self.btn_s_cart_update.setVisible(False)
+        self._set_cart_dirty_state("sale", False)
         self._refresh_sale_cart_ui()
 
     def _stage_sale_item(self):
@@ -7359,7 +7670,13 @@ class MainWindow(QMainWindow):
                 f"مبلغ تقسیط: {financed:,} ت | {cnt - 1} قسط {base_amt:,} ت + قسط آخر {last_amt:,} ت{first_note}"
             )
 
+    def _on_sale_paid_edited(self, *_):
+        if self.cb_sale_status.currentText().strip().startswith("تسویه‌شده"):
+            self._sale_paid_manual = True
+        self._recalc_sale_live()
+
     def _on_sale_status_changed(self, st):
+        self._sale_paid_manual = False
         st_clean = str(st or "").strip()
         is_inst = (st_clean == "فروش اقساطی")
         is_settled = st_clean.startswith("تسویه‌شده")
@@ -7403,9 +7720,14 @@ class MainWindow(QMainWindow):
         if cur_status == "فروش اقساطی":
             self._update_installment_preview()
         elif cur_status.startswith("تسویه‌شده"):
-            self.pr_sale_paid.set_value(total_bill)
+            if not getattr(self, "_sale_paid_manual", False):
+                self.pr_sale_paid.blockSignals(True)
+                self.pr_sale_paid.set_value(total_bill)
+                self.pr_sale_paid.blockSignals(False)
         elif cur_status.startswith("تسویه‌نشده"):
+            self.pr_sale_paid.blockSignals(True)
             self.pr_sale_paid.set_value(0)
+            self.pr_sale_paid.blockSignals(False)
 
         if getattr(self, "_sale_cart_items", None):
             profit_total = sum(
@@ -7785,6 +8107,10 @@ class MainWindow(QMainWindow):
         return (row["final_specs"] or row["initial_specs"] or "") if row else ""
 
     def _on_sale_row_selected(self):
+        if self._guard_unsaved_cart_report_pick(
+            self.tbl_sales, getattr(self, "_sale_cart_items", []), "_editing_sale_invoice_number"
+        ):
+            return
         selected = self.tbl_sales.selectedItems()
         if not selected:
             self.selected_sale_id = None
@@ -8092,6 +8418,8 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "خطا", str(e))
 
     def _delete_selected_sale(self):
+        if not self._require_license_feature("sales"):
+            return
         if not self._require_license_write_allowed():
             return
         ids = self._selected_row_ids(self.tbl_sales)
@@ -8099,10 +8427,22 @@ class MainWindow(QMainWindow):
             ids = [int(self.selected_sale_id)]
         if not ids:
             return
+        if len(ids) == 1:
+            mode, inv_no = self._ask_single_or_full_invoice_delete("sale", ids[0])
+            if mode == "cancel":
+                return
+            if mode == "full" and inv_no:
+                try:
+                    self.db.delete_full_invoice("sale", inv_no)
+                    self._clear_sale_form()
+                    self.refresh_all_data()
+                except Exception as e:
+                    QMessageBox.critical(self, "خطا در حذف فاکتور فروش", str(e))
+                return
         prompt = (
             "آیا از حذف این فروش و بازگرداندن کالا به موجودی انبار اطمینان دارید؟"
             if len(ids) == 1
-            else f"آیا از حذف {len(ids)} ردیف فروش انتخاب‌شده و بازگشت کالاها به موجودی انبار اطمینان دارید؟"
+            else f"آیا از حذف {len(ids)} ردیف فروش و بازگشت کالاها به موجودی انبار اطمینان دارید؟"
         )
         if _ask_yes_no(self, "حذف فروش", prompt) is True:
             try:
@@ -8169,6 +8509,11 @@ class MainWindow(QMainWindow):
         self.cb_pf_qty.qtyChanged.connect(self._recalc_pf_live)
         self.pr_pf_actual = PriceInput(self.db)
         self.pr_pf_actual.valueChanged.connect(self._recalc_pf_live)
+        for _sig in (
+            self.pr_pf_actual.valueChanged,
+            self.cb_pf_qty.qtyChanged,
+        ):
+            _sig.connect(lambda *_: self._mark_cart_dirty("pf"))
         self.pr_pf_suggest = PriceInput(self.db)
         self.pr_pf_suggest.setReadOnly(True)
         self.pr_pf_extra = PriceInput(self.db)
@@ -8321,23 +8666,27 @@ class MainWindow(QMainWindow):
         pf_cl.addWidget(self.tbl_pf_cart)
         pf_cfoot = QHBoxLayout()
         self.lbl_pf_cart_total = QLabel("جمع کل پیش‌فاکتور: 0 تومان")
-        self.btn_pf_cart_update = QPushButton("✏️ اعمال تغییرات روی ردیف انتخابی")
+        self.btn_pf_cart_update = QPushButton("✏️ اعمال تغییرات")
         self.btn_pf_cart_update.setObjectName("btnSuccess")
         self.btn_pf_cart_update.setVisible(False)
         self.btn_pf_cart_update.clicked.connect(self._update_selected_pf_cart_item)
-        btn_pf_cart_del = QPushButton("🗑️ حذف ردیف انتخابی از پیش‌فاکتور")
+        self.btn_pf_cart_cancel = QPushButton("↩️ لغو تغییرات")
+        self.btn_pf_cart_cancel.setObjectName("btnSecondary")
+        self.btn_pf_cart_cancel.setVisible(False)
+        self.btn_pf_cart_cancel.clicked.connect(lambda: self._cancel_cart_item_edit("pf"))
+        btn_pf_cart_del = QPushButton("🗑️ حذف ردیف")
         btn_pf_cart_del.setObjectName("btnSecondary")
         btn_pf_cart_del.clicked.connect(self._remove_selected_pf_cart_item)
         pf_cfoot.addWidget(self.lbl_pf_cart_total, 1)
         pf_cfoot.addWidget(self.btn_pf_cart_update)
+        pf_cfoot.addWidget(self.btn_pf_cart_cancel)
         pf_cfoot.addWidget(btn_pf_cart_del)
         pf_cl.addLayout(pf_cfoot)
         self.pf_cart_box.setVisible(False)
-        grid.addWidget(self.pf_cart_box, 10, 0, 1, 6)
 
-        self.lbl_pf_summary = QLabel("مبلغ کل پیش‌فاکتور: 0 تومان")
+        self.lbl_pf_summary = QLabel("مبلغ کل پیش‌فاکتور: 0 تومان   |   تخفیف (-) / تشدید (+): 0 تومان")
         self.lbl_pf_summary.setObjectName("saleSummary")
-        grid.addWidget(self.lbl_pf_summary, 9, 0, 1, 6)
+        grid.addWidget(self.lbl_pf_summary, 10, 0, 1, 6)
 
         layout.addWidget(gb)
 
@@ -8348,18 +8697,30 @@ class MainWindow(QMainWindow):
         btn_stage = QPushButton("➕ افزودن قلم به پیش‌فاکتور")
         btn_stage.setObjectName("btnSecondary")
         btn_stage.clicked.connect(self._stage_proforma_item)
+        self.btn_pf_cart_popup = QPushButton("📋 اقلام فاکتور (0)")
+        self.btn_pf_cart_popup.setObjectName("btnAccent")
+        self.btn_pf_cart_popup.setVisible(False)
+        self.btn_pf_cart_popup.clicked.connect(
+            lambda: self._open_multi_item_cart_popup(
+                "اقلام افزوده‌شده به پیش‌فاکتور فعلی",
+                self.pf_cart_box,
+                self._refresh_pf_cart_ui,
+                key="proforma",
+            )
+        )
         btn_save = QPushButton("✅ ثبت پیش‌فاکتور")
         btn_save.clicked.connect(self._save_new_proforma)
-        btn_edit = QPushButton("✏️ ویرایش پیش‌فاکتور انتخابی")
+        btn_edit = QPushButton("✏️ ویرایش پیش‌فاکتور")
         btn_edit.setObjectName("btnSuccess")
         btn_edit.clicked.connect(self._update_selected_proforma)
         btn_convert = QPushButton("🔄 تبدیل به فاکتور فروش")
         btn_convert.clicked.connect(self._convert_selected_proforma_to_sale)
-        btn_del = QPushButton("🗑️ حذف پیش‌فاکتور انتخابی")
+        btn_del = QPushButton("🗑️ حذف پیش‌فاکتور")
         btn_del.setObjectName("btnDanger")
         btn_del.clicked.connect(self._delete_selected_proforma)
         btn_row.addWidget(btn_clr)
         btn_row.addWidget(btn_stage)
+        btn_row.addWidget(self.btn_pf_cart_popup)
         btn_row.addWidget(btn_save)
         btn_row.addWidget(btn_edit)
         btn_row.addWidget(btn_convert)
@@ -8618,17 +8979,18 @@ class MainWindow(QMainWindow):
             cur_st = self.cb_pf_status.currentText().strip()
             if cur_st == "فروش اقساطی":
                 self._update_pf_installment_preview()
-            elif cur_st.startswith("تسویه‌شده"):
-                self.pr_pf_paid.blockSignals(True)
-                self.pr_pf_paid.set_value(total_bill)
-                self.pr_pf_paid.blockSignals(False)
             elif cur_st.startswith("تسویه‌نشده"):
                 self.pr_pf_paid.blockSignals(True)
                 self.pr_pf_paid.set_value(0)
                 self.pr_pf_paid.blockSignals(False)
         hdr_extra = self.pr_pf_extra.get_value() if hasattr(self, "pr_pf_extra") else 0
+        paid_val = self.pr_pf_paid.get_value() if hasattr(self, "pr_pf_paid") else total_bill
+        cur_st = self.cb_pf_status.currentText().strip() if hasattr(self, "cb_pf_status") else "تسویه‌شده"
+        adj = (paid_val - total_bill) if (cur_st.startswith("تسویه‌شده") and paid_val > 0) else 0
+        diff_str = f"{adj:+,}" if adj else "0"
+        diff_disp = "\u200e" + diff_str if diff_str.startswith(("+", "-")) else diff_str
         self.lbl_pf_summary.setText(
-            f"هزینه جانبی فاکتور: {hdr_extra:,} تومان   |   مبلغ کل پیش‌فاکتور: {total_bill:,} تومان"
+            f"هزینه جانبی فاکتور: {hdr_extra:,} تومان   |   مبلغ کل پیش‌فاکتور: {total_bill:,} تومان   |   تخفیف (-) / تشدید (+): {diff_disp} تومان"
         )
 
     def _refresh_pf_cart_ui(self):
@@ -8661,83 +9023,95 @@ class MainWindow(QMainWindow):
             rows,
             getattr(self, "_editing_pf_cart_idx", None),
             getattr(self, "btn_pf_cart_update", None),
+            getattr(self, "btn_pf_cart_cancel", None),
+            dirty=getattr(self, "_cart_dirty", {}).get("pf", False),
         )
         self.lbl_pf_cart_total.setText(
             f"تعداد اقلام: {len(rows)} | هزینه جانبی فاکتور: {hdr_extra:,} ت | جمع کل پیش‌فاکتور: {tot:,} تومان"
         )
-        self.pf_cart_box.setVisible(bool(rows))
+        in_popup = isinstance(self.pf_cart_box.parentWidget(), QDialog)
+        self.pf_cart_box.setVisible(bool(rows) and in_popup)
+        if hasattr(self, "btn_pf_cart_popup"):
+            self.btn_pf_cart_popup.setText(f"📋 اقلام فاکتور ({len(rows)} قلم — {tot:,} ت)")
+            self.btn_pf_cart_popup.setVisible(bool(rows))
         self._recalc_pf_live()
 
     def _on_pf_cart_row_selected(self):
+        if self._guard_cart_selection_switch("pf", self.tbl_pf_cart, getattr(self, "_editing_pf_cart_idx", None)):
+            return
         rows = self._get_selected_row_indices(self.tbl_pf_cart)
         if not rows or not (0 <= rows[0] < len(self._pf_cart_items)):
             self._editing_pf_cart_idx = None
-            if hasattr(self, "btn_pf_cart_update"):
-                self.btn_pf_cart_update.setVisible(False)
+            self._set_cart_dirty_state("pf", False)
             return
         idx = rows[0]
         self._editing_pf_cart_idx = idx
         it = self._pf_cart_items[idx]
-        if str(it.get("item_kind") or "product") == "product":
-            p_idx = next(
-                (i for i in range(self.cb_pf_prod.count())
-                 if isinstance(self.cb_pf_prod.itemData(i), dict)
-                 and int(self.cb_pf_prod.itemData(i).get("id", -1)) == int(it.get("product_id") or -1)),
-                -1,
-            )
-            if p_idx >= 0:
-                self.cb_pf_prod.blockSignals(True)
-                self.cb_pf_prod.setCurrentIndex(p_idx)
-                self.cb_pf_prod.blockSignals(False)
-                self._on_pf_prod_changed(select_first=False)
-            b_idx = next(
-                (i for i in range(self.cb_pf_batch.count())
-                 if isinstance(self.cb_pf_batch.itemData(i), dict)
-                 and int(self.cb_pf_batch.itemData(i).get("id", -1)) == int(it.get("batch_id") or -1)),
-                -1,
-            )
-            if b_idx >= 0:
-                self.cb_pf_batch.blockSignals(True)
-                self.cb_pf_batch.setCurrentIndex(b_idx)
-                self.cb_pf_batch.blockSignals(False)
-                self._on_pf_batch_changed()
-            self.ed_pf_serial.setText(str(it.get("serial_number") or ""))
-            self.ed_pf_specs.setText(str(it.get("specifications") or ""))
-            avail_c = self._decode_colors((self.cb_pf_batch.currentData() or {}).get("colors_json"))
-            sel_c = list(it.get("colors") or [])
-            self._populate_color_checklist(self.btn_pf_colors, list(dict.fromkeys(avail_c + sel_c)), selected=sel_c)
-            self.ed_pf_war_company.setText(str(it.get("warranty_company") or ""))
-            self.dt_pf_war_start.set_date(str(it.get("warranty_start") or ""))
-            w_days = int(it.get("warranty_days") or (int(it.get("warranty_months") or 0) * 30))
-            w_idx = self.cb_pf_war_months.findData(w_days) if w_days else 0
-            if w_idx >= 0:
-                self.cb_pf_war_months.setCurrentIndex(w_idx)
-            self.dt_pf_war_end.set_date(str(it.get("warranty_end") or ""))
-        self.cb_pf_qty.setCurrentText(str(int(it.get("qty") or 1)))
-        self.pr_pf_suggest.set_value(int(it.get("suggested_unit_price") or 0))
-        self.pr_pf_actual.set_value(int(it.get("actual_unit_price") or 0))
-        self.ed_pf_notes.setText(str(it.get("notes") or ""))
-        if hasattr(self, "cb_pf_status"):
-            st_val = str(it.get("settlement_status") or "تسویه‌شده").strip()
-            self.cb_pf_status.blockSignals(True)
-            idx_st = self.cb_pf_status.findText(st_val)
-            self.cb_pf_status.setCurrentIndex(idx_st if idx_st >= 0 else 0)
-            self.cb_pf_status.blockSignals(False)
-            if hasattr(self, "cb_pf_subtype"):
-                is_set = st_val.startswith("تسویه‌شده")
-                self.cb_pf_subtype.setVisible(is_set)
-                sub_val = str(it.get("settlement_subtype") or "تسویه نقدی").strip()
-                self.cb_pf_subtype.blockSignals(True)
-                idx_sub = self.cb_pf_subtype.findText(sub_val)
-                self.cb_pf_subtype.setCurrentIndex(idx_sub if idx_sub >= 0 else 0)
-                self.cb_pf_subtype.blockSignals(False)
-            self.pr_pf_paid.blockSignals(True)
-            self.pr_pf_paid.set_value(int(it.get("paid_amount") if it.get("paid_amount") is not None else int(it.get("qty") or 1) * int(it.get("actual_unit_price") or 0)))
-            self.pr_pf_paid.blockSignals(False)
-            if hasattr(self, "dt_pf_chk_due") and it.get("check_due_date"):
-                self.dt_pf_chk_due.set_date(str(it.get("check_due_date")))
-        if hasattr(self, "btn_pf_cart_update"):
-            self.btn_pf_cart_update.setVisible(True)
+        if not hasattr(self, "_cart_loading"):
+            self._cart_loading = {}
+        self._cart_loading["pf"] = True
+        try:
+            if str(it.get("item_kind") or "product") == "product":
+                p_idx = next(
+                    (i for i in range(self.cb_pf_prod.count())
+                     if isinstance(self.cb_pf_prod.itemData(i), dict)
+                     and int(self.cb_pf_prod.itemData(i).get("id", -1)) == int(it.get("product_id") or -1)),
+                    -1,
+                )
+                if p_idx >= 0:
+                    self.cb_pf_prod.blockSignals(True)
+                    self.cb_pf_prod.setCurrentIndex(p_idx)
+                    self.cb_pf_prod.blockSignals(False)
+                    self._on_pf_prod_changed(select_first=False)
+                b_idx = next(
+                    (i for i in range(self.cb_pf_batch.count())
+                     if isinstance(self.cb_pf_batch.itemData(i), dict)
+                     and int(self.cb_pf_batch.itemData(i).get("id", -1)) == int(it.get("batch_id") or -1)),
+                    -1,
+                )
+                if b_idx >= 0:
+                    self.cb_pf_batch.blockSignals(True)
+                    self.cb_pf_batch.setCurrentIndex(b_idx)
+                    self.cb_pf_batch.blockSignals(False)
+                    self._on_pf_batch_changed()
+                self.ed_pf_serial.setText(str(it.get("serial_number") or ""))
+                self.ed_pf_specs.setText(str(it.get("specifications") or ""))
+                avail_c = self._decode_colors((self.cb_pf_batch.currentData() or {}).get("colors_json"))
+                sel_c = list(it.get("colors") or [])
+                self._populate_color_checklist(self.btn_pf_colors, list(dict.fromkeys(avail_c + sel_c)), selected=sel_c)
+                self.ed_pf_war_company.setText(str(it.get("warranty_company") or ""))
+                self.dt_pf_war_start.set_date(str(it.get("warranty_start") or ""))
+                w_days = int(it.get("warranty_days") or (int(it.get("warranty_months") or 0) * 30))
+                w_idx = self.cb_pf_war_months.findData(w_days) if w_days else 0
+                if w_idx >= 0:
+                    self.cb_pf_war_months.setCurrentIndex(w_idx)
+                self.dt_pf_war_end.set_date(str(it.get("warranty_end") or ""))
+            self.cb_pf_qty.setCurrentText(str(int(it.get("qty") or 1)))
+            self.pr_pf_suggest.set_value(int(it.get("suggested_unit_price") or 0))
+            self.pr_pf_actual.set_value(int(it.get("actual_unit_price") or 0))
+            self.ed_pf_notes.setText(str(it.get("notes") or ""))
+            if hasattr(self, "cb_pf_status"):
+                st_val = str(it.get("settlement_status") or "تسویه‌شده").strip()
+                self.cb_pf_status.blockSignals(True)
+                idx_st = self.cb_pf_status.findText(st_val)
+                self.cb_pf_status.setCurrentIndex(idx_st if idx_st >= 0 else 0)
+                self.cb_pf_status.blockSignals(False)
+                if hasattr(self, "cb_pf_subtype"):
+                    is_set = st_val.startswith("تسویه‌شده")
+                    self.cb_pf_subtype.setVisible(is_set)
+                    sub_val = str(it.get("settlement_subtype") or "تسویه نقدی").strip()
+                    self.cb_pf_subtype.blockSignals(True)
+                    idx_sub = self.cb_pf_subtype.findText(sub_val)
+                    self.cb_pf_subtype.setCurrentIndex(idx_sub if idx_sub >= 0 else 0)
+                    self.cb_pf_subtype.blockSignals(False)
+                self.pr_pf_paid.blockSignals(True)
+                self.pr_pf_paid.set_value(int(it.get("paid_amount") if it.get("paid_amount") is not None else int(it.get("qty") or 1) * int(it.get("actual_unit_price") or 0)))
+                self.pr_pf_paid.blockSignals(False)
+                if hasattr(self, "dt_pf_chk_due") and it.get("check_due_date"):
+                    self.dt_pf_chk_due.set_date(str(it.get("check_due_date")))
+        finally:
+            self._cart_loading["pf"] = False
+        self._set_cart_dirty_state("pf", False)
 
     def _current_pf_item_settlement_meta(self, line_tot: int) -> dict:
         if not hasattr(self, "cb_pf_status"):
@@ -8776,6 +9150,10 @@ class MainWindow(QMainWindow):
         }
 
     def _update_selected_pf_cart_item(self):
+        if not self._require_license_feature("proforma_invoices"):
+            return
+        if not self._require_license_write_allowed():
+            return
         idx = getattr(self, "_editing_pf_cart_idx", None)
         if idx is None or not (0 <= idx < len(self._pf_cart_items)):
             return
@@ -8824,11 +9202,14 @@ class MainWindow(QMainWindow):
                 **self._current_pf_item_settlement_meta(qty * self.pr_pf_actual.get_value()),
             }
         self._editing_pf_cart_idx = None
-        if hasattr(self, "btn_pf_cart_update"):
-            self.btn_pf_cart_update.setVisible(False)
+        self._set_cart_dirty_state("pf", False)
         self._refresh_pf_cart_ui()
 
     def _stage_proforma_item(self):
+        if not self._require_license_feature("proforma_invoices"):
+            return
+        if not self._require_license_write_allowed():
+            return
         if not self._require_license_feature("multi_item_invoices"):
             return
         b = self.cb_pf_batch.currentData()
@@ -9021,6 +9402,22 @@ class MainWindow(QMainWindow):
         hdr_extra = self.pr_pf_extra.get_value() if hasattr(self, "pr_pf_extra") else 0
         if hdr_extra > 0 and not self._require_license_feature("incidental_costs"):
             return
+        pkwargs = self._collect_proforma_payment_kwargs(self.dt_pf_date.get_date() or self.get_today_date_str())
+        if (
+            pkwargs.get("payment_type") == "check"
+            or any(str(it.get("payment_type") or "") == "check" for it in items)
+        ) and not self._require_license_feature("checks_manage"):
+            return
+        if (
+            pkwargs.get("payment_type") == "installment"
+            or any(str(it.get("payment_type") or "") == "installment" for it in items)
+        ):
+            has_srv = any(str(it.get("item_kind") or "product") == "service" for it in items)
+            has_prod = any(str(it.get("item_kind") or "product") != "service" for it in items)
+            if (has_prod or not has_srv) and not self._require_license_feature("installments"):
+                return
+            if has_srv and not self._require_license_feature("service_installments"):
+                return
         try:
             pf_d = self.dt_pf_date.get_date() or self.get_today_date_str()
             pf_dt = f"{pf_d} {self.get_now_time_str()}".strip()
@@ -9046,6 +9443,10 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "خطا در ثبت پیش‌فاکتور", str(exc))
 
     def _on_proforma_selected(self):
+        if self._guard_unsaved_cart_report_pick(
+            self.tbl_proformas, getattr(self, "_pf_cart_items", []), "selected_proforma_id"
+        ):
+            return
         items = self.tbl_proformas.selectedItems()
         if not items:
             self.selected_proforma_id = None
@@ -9180,6 +9581,22 @@ class MainWindow(QMainWindow):
         hdr_extra = self.pr_pf_extra.get_value() if hasattr(self, "pr_pf_extra") else 0
         if hdr_extra > 0 and not self._require_license_feature("incidental_costs"):
             return
+        pkwargs = self._collect_proforma_payment_kwargs(self.dt_pf_date.get_date() or self.get_today_date_str())
+        if (
+            pkwargs.get("payment_type") == "check"
+            or any(str(it.get("payment_type") or "") == "check" for it in items)
+        ) and not self._require_license_feature("checks_manage"):
+            return
+        if (
+            pkwargs.get("payment_type") == "installment"
+            or any(str(it.get("payment_type") or "") == "installment" for it in items)
+        ):
+            has_srv = any(str(it.get("item_kind") or "product") == "service" for it in items)
+            has_prod = any(str(it.get("item_kind") or "product") != "service" for it in items)
+            if (has_prod or not has_srv) and not self._require_license_feature("installments"):
+                return
+            if has_srv and not self._require_license_feature("service_installments"):
+                return
         try:
             pf_d = self.dt_pf_date.get_date() or self.get_today_date_str()
             pf_dt = f"{pf_d} {self.get_now_time_str()}".strip()
@@ -9431,15 +9848,20 @@ class MainWindow(QMainWindow):
         sv_c_l.addWidget(self.tbl_srv_cart)
         sv_c_foot = QHBoxLayout()
         self.lbl_srv_cart_total = QLabel("جمع کل خدمات: 0 تومان")
-        self.btn_sv_cart_update = QPushButton("✏️ اعمال تغییرات روی ردیف انتخابی")
+        self.btn_sv_cart_update = QPushButton("✏️ اعمال تغییرات")
         self.btn_sv_cart_update.setObjectName("btnSuccess")
         self.btn_sv_cart_update.setVisible(False)
         self.btn_sv_cart_update.clicked.connect(self._update_selected_srv_cart_item)
+        self.btn_sv_cart_cancel = QPushButton("↩️ لغو تغییرات")
+        self.btn_sv_cart_cancel.setObjectName("btnSecondary")
+        self.btn_sv_cart_cancel.setVisible(False)
+        self.btn_sv_cart_cancel.clicked.connect(lambda: self._cancel_cart_item_edit("srv"))
         btn_sv_cart_del = QPushButton("🗑️ حذف ردیف")
         btn_sv_cart_del.setObjectName("btnSecondary")
         btn_sv_cart_del.clicked.connect(self._remove_selected_srv_cart_item)
         sv_c_foot.addWidget(self.lbl_srv_cart_total, 1)
         sv_c_foot.addWidget(self.btn_sv_cart_update)
+        sv_c_foot.addWidget(self.btn_sv_cart_cancel)
         sv_c_foot.addWidget(btn_sv_cart_del)
         sv_c_l.addLayout(sv_c_foot)
         self.srv_cart_box.setVisible(False)
@@ -9449,6 +9871,12 @@ class MainWindow(QMainWindow):
 
         self.pr_srv_paid.valueChanged.connect(self._recalc_srv_live_summary)
         self.pr_srv_side.valueChanged.connect(self._recalc_srv_live_summary)
+        for _sig in (
+            self.pr_srv_fee.valueChanged,
+            self.pr_srv_side.valueChanged,
+            self.ed_srv_desc.textChanged,
+        ):
+            _sig.connect(lambda *_: self._mark_cart_dirty("srv"))
 
         srv_st_wrap = QWidget()
         srv_st_h = QHBoxLayout(srv_st_wrap)
@@ -9511,11 +9939,15 @@ class MainWindow(QMainWindow):
         btn_add_srv = QPushButton("✅ ثبت فاکتور خدمات")
         btn_add_srv.clicked.connect(self._save_new_service_record)
         btn_edit_srv = QPushButton("✏️ ویرایش فاکتور خدمت")
+        self.btn_srv_edit = btn_edit_srv
         btn_edit_srv.setObjectName("btnSuccess")
+        btn_edit_srv.setVisible(False)
         btn_edit_srv.clicked.connect(self._update_selected_service_record)
-        btn_del_srv = QPushButton("🗑️ حذف فاکتور خدمت انتخابی")
+        btn_del_srv = QPushButton("🗑️ حذف فاکتور خدمت")
+        self.btn_srv_del = btn_del_srv
         btn_del_srv.setObjectName("btnDanger")
-        btn_del_srv.setToolTip("حذف فاکتور یا ردیف‌های خدمت انتخاب‌شده")
+        btn_del_srv.setVisible(False)
+        btn_del_srv.setToolTip("حذف فاکتور یا ردیف‌های خدمت")
         btn_del_srv.clicked.connect(self._delete_selected_service_record)
         btn_rec_row.addWidget(btn_clr_srv)
         btn_rec_row.addWidget(btn_stage_srv)
@@ -9546,6 +9978,12 @@ class MainWindow(QMainWindow):
             ]
         )
         self.tbl_services.setMinimumHeight(290)
+        self.tbl_services.itemSelectionChanged.connect(
+            lambda: (
+                self.btn_srv_edit.setVisible(bool(self.tbl_services.selectedItems())),
+                self.btn_srv_del.setVisible(bool(self.tbl_services.selectedItems())),
+            )
+        )
         self.tbl_services.itemSelectionChanged.connect(self._on_srv_rec_selected)
         self._add_table_search(btn_rec_row, self.tbl_services, "service_records", "🔍 جست‌وجو در فاکتورهای خدمات...")
         v_rec_page.addWidget(self.tbl_services, 1)
@@ -9592,12 +10030,12 @@ class MainWindow(QMainWindow):
         btn_clr_cat.clicked.connect(self._clear_service_cat_form)
         btn_add_cat = QPushButton("➕ افزودن خدمت جدید")
         btn_add_cat.clicked.connect(self._add_new_service_tariff)
-        btn_edit_cat = QPushButton("✏️ ویرایش خدمت انتخابی")
+        btn_edit_cat = QPushButton("✏️ ویرایش خدمت")
         btn_edit_cat.setObjectName("btnSuccess")
         btn_edit_cat.clicked.connect(self._edit_selected_service_tariff)
-        btn_del_cat = QPushButton("🗑️ حذف خدمت انتخابی")
+        btn_del_cat = QPushButton("🗑️ حذف خدمت")
         btn_del_cat.setObjectName("btnDanger")
-        btn_del_cat.setToolTip("حذف خدمت انتخابی از فهرست خدمات")
+        btn_del_cat.setToolTip("حذف خدمت از فهرست خدمات")
         btn_del_cat.clicked.connect(self._delete_selected_service_tariff)
         cat_btns.addWidget(btn_clr_cat)
         cat_btns.addWidget(btn_add_cat)
@@ -9737,6 +10175,8 @@ class MainWindow(QMainWindow):
             rows,
             getattr(self, "_editing_srv_cart_idx", None),
             getattr(self, "btn_sv_cart_update", None),
+            getattr(self, "btn_sv_cart_cancel", None),
+            dirty=getattr(self, "_cart_dirty", {}).get("srv", False),
         )
         self.lbl_srv_cart_total.setText(
             f"تعداد خدمات: {len(rows)} | هزینه جانبی فاکتور: {hdr_extra:,} ت | جمع کل فاکتور: {grand_tot:,} تومان"
@@ -9749,34 +10189,40 @@ class MainWindow(QMainWindow):
         self._on_srv_status_changed(self.cb_srv_status.currentText())
 
     def _on_srv_cart_row_selected(self):
+        if self._guard_cart_selection_switch("srv", self.tbl_srv_cart, getattr(self, "_editing_srv_cart_idx", None)):
+            return
         rows = self._get_selected_row_indices(self.tbl_srv_cart)
         if not rows or not (0 <= rows[0] < len(self._srv_cart_items)):
             self._editing_srv_cart_idx = None
-            if hasattr(self, "btn_sv_cart_update"):
-                self.btn_sv_cart_update.setVisible(False)
+            self._set_cart_dirty_state("srv", False)
             return
         idx = rows[0]
         self._editing_srv_cart_idx = idx
         it = self._srv_cart_items[idx]
-        s_name = str(it.get("service_name") or "")
-        s_idx = -1
-        if it.get("service_id") is not None:
-            for i in range(self.cb_srv_select.count()):
-                cd = self.cb_srv_select.itemData(i)
-                if isinstance(cd, dict) and int(cd.get("id", -1)) == int(it["service_id"]):
-                    s_idx = i
-                    break
-        if s_idx < 0 and s_name:
-            s_idx = self.cb_srv_select.findText(s_name)
-        if s_idx >= 0:
-            self.cb_srv_select.blockSignals(True)
-            self.cb_srv_select.setCurrentIndex(s_idx)
-            self.cb_srv_select.blockSignals(False)
-        self.pr_srv_fee.set_value(int(it.get("service_fee") or 0))
-        self.pr_srv_side.set_value(int(it.get("side_cost") or 0))
-        self.ed_srv_desc.setText(str(it.get("description") or ""))
-        if hasattr(self, "btn_sv_cart_update"):
-            self.btn_sv_cart_update.setVisible(True)
+        if not hasattr(self, "_cart_loading"):
+            self._cart_loading = {}
+        self._cart_loading["srv"] = True
+        try:
+            s_name = str(it.get("service_name") or "")
+            s_idx = -1
+            if it.get("service_id") is not None:
+                for i in range(self.cb_srv_select.count()):
+                    cd = self.cb_srv_select.itemData(i)
+                    if isinstance(cd, dict) and int(cd.get("id", -1)) == int(it["service_id"]):
+                        s_idx = i
+                        break
+            if s_idx < 0 and s_name:
+                s_idx = self.cb_srv_select.findText(s_name)
+            if s_idx >= 0:
+                self.cb_srv_select.blockSignals(True)
+                self.cb_srv_select.setCurrentIndex(s_idx)
+                self.cb_srv_select.blockSignals(False)
+            self.pr_srv_fee.set_value(int(it.get("service_fee") or 0))
+            self.pr_srv_side.set_value(int(it.get("side_cost") or 0))
+            self.ed_srv_desc.setText(str(it.get("description") or ""))
+        finally:
+            self._cart_loading["srv"] = False
+        self._set_cart_dirty_state("srv", False)
 
     def _update_selected_srv_cart_item(self):
         idx = getattr(self, "_editing_srv_cart_idx", None)
@@ -9794,8 +10240,7 @@ class MainWindow(QMainWindow):
             "description": self.ed_srv_desc.text().strip(),
         }
         self._editing_srv_cart_idx = None
-        if hasattr(self, "btn_sv_cart_update"):
-            self.btn_sv_cart_update.setVisible(False)
+        self._set_cart_dirty_state("srv", False)
         self._refresh_srv_cart_ui()
 
     def _stage_srv_item(self):
@@ -9869,10 +10314,6 @@ class MainWindow(QMainWindow):
                 st_cur = self.cb_srv_status.currentText().strip()
                 if st_cur == "فروش اقساطی":
                     self._update_srv_installment_preview()
-                elif st_cur.startswith("تسویه‌شده"):
-                    self.pr_srv_paid.blockSignals(True)
-                    self.pr_srv_paid.set_value(base_fee)
-                    self.pr_srv_paid.blockSignals(False)
                 elif st_cur.startswith("تسویه‌نشده"):
                     self.pr_srv_paid.blockSignals(True)
                     self.pr_srv_paid.set_value(0)
@@ -10212,6 +10653,10 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "خطا در ثبت خدمت", str(exc))
 
     def _on_srv_rec_selected(self):
+        if self._guard_unsaved_cart_report_pick(
+            self.tbl_services, getattr(self, "_srv_cart_items", []), "_editing_service_invoice_number"
+        ):
+            return
         items = self.tbl_services.selectedItems()
         if not items:
             self.selected_srv_rec_id = None
@@ -10425,6 +10870,8 @@ class MainWindow(QMainWindow):
         self.refresh_all_data()
 
     def _delete_selected_service_record(self):
+        if not self._require_license_feature("services"):
+            return
         if not self._require_license_write_allowed():
             return
         ids = self._selected_row_ids(self.tbl_services)
@@ -10432,10 +10879,19 @@ class MainWindow(QMainWindow):
             ids = [int(self.selected_srv_rec_id)]
         if not ids:
             return
+        if len(ids) == 1:
+            mode, inv_no = self._ask_single_or_full_invoice_delete("service", ids[0])
+            if mode == "cancel":
+                return
+            if mode == "full" and inv_no:
+                self.db.delete_full_invoice("service", inv_no)
+                self._reset_service_after_submit()
+                self.refresh_all_data()
+                return
         prompt = (
             "آیا از حذف این فاکتور خدمت اطمینان دارید؟"
             if len(ids) == 1
-            else f"آیا از حذف {len(ids)} ردیف خدمت انتخاب‌شده اطمینان دارید؟"
+            else f"آیا از حذف {len(ids)} ردیف خدمت اطمینان دارید؟"
         )
         if _ask_yes_no(self, "تأیید حذف خدمت", prompt) is True:
             self.db.delete_service_records_batch(ids)
@@ -10515,7 +10971,7 @@ class MainWindow(QMainWindow):
         btn_clear_upg.clicked.connect(self._clear_upgrade_form)
         btn_upg = QPushButton("🔧 ثبت ارتقای جدید")
         btn_upg.clicked.connect(self._save_upgrade)
-        btn_edit_upg = QPushButton("✏️ ویرایش ارتقای انتخاب‌شده")
+        btn_edit_upg = QPushButton("✏️ ویرایش ارتقا")
         btn_edit_upg.setObjectName("btnSuccess")
         btn_edit_upg.clicked.connect(self._save_upgrade)
         btn_revert_upg = QPushButton("🗑️ حذف ارتقا و بازگردانی موجودی")
@@ -10890,10 +11346,10 @@ class MainWindow(QMainWindow):
         btn_sup_row = QHBoxLayout()
         btn_add_sup = QPushButton("➕ افزودن تأمین‌کننده")
         btn_add_sup.clicked.connect(self._add_supplier)
-        btn_edit_sup = QPushButton("✏️ ویرایش تأمین‌کننده انتخابی")
+        btn_edit_sup = QPushButton("✏️ ویرایش تأمین‌کننده")
         btn_edit_sup.setObjectName("btnSuccess")
         btn_edit_sup.clicked.connect(self._update_supplier)
-        btn_del_sup = QPushButton("🗑️ حذف تأمین‌کننده انتخابی")
+        btn_del_sup = QPushButton("🗑️ حذف تأمین‌کننده")
         btn_del_sup.setObjectName("btnDanger")
         btn_del_sup.clicked.connect(self._delete_supplier)
         btn_sup_row.addWidget(btn_add_sup)
@@ -11324,12 +11780,12 @@ class MainWindow(QMainWindow):
         btn_clr_cust.clicked.connect(self._clear_customer_form)
         btn_add_cust = QPushButton("➕ افزودن مشتری")
         btn_add_cust.clicked.connect(self._add_customer)
-        btn_edit_cust = QPushButton("✏️ ویرایش مشتری انتخابی")
+        btn_edit_cust = QPushButton("✏️ ویرایش مشتری")
         btn_edit_cust.setObjectName("btnSuccess")
         btn_edit_cust.clicked.connect(self._update_customer)
-        btn_del_cust = QPushButton("🗑️ حذف مشتری انتخابی")
+        btn_del_cust = QPushButton("🗑️ حذف مشتری")
         btn_del_cust.setObjectName("btnDanger")
-        btn_del_cust.setToolTip("حذف مشتری یا مشتریان انتخاب‌شده")
+        btn_del_cust.setToolTip("حذف مشتری از فهرست مشتریان")
         btn_del_cust.clicked.connect(self._delete_customer)
         btn_cust_row.addWidget(btn_clr_cust)
         btn_cust_row.addWidget(btn_add_cust)
@@ -12380,7 +12836,7 @@ class MainWindow(QMainWindow):
                            sr.service_name as title, COALESCE(sr.description, '') as specs, e.id as emp_id, e.name as emp_name,
                            sr.customer_name as party, 1 as qty, sr.service_fee as u_price,
                            sr.service_fee as sug_price, sr.side_cost as cost_total,
-                           sr.service_fee as amt, sr.paid_amount as paid,
+                           (sr.service_fee + COALESCE(sr.extra_cost_share, 0)) as amt, sr.paid_amount as paid,
                            sr.net_profit as prof, sr.settlement_status as st,
                            sr.payment_type as ptype, sr.settlement_subtype as sub_st,
                            sr.check_due_date as chk_due, sr.check_status as chk_st,
@@ -13020,7 +13476,7 @@ class MainWindow(QMainWindow):
                     ])
                 for r in self._execute_scoped_query(conn, """
                     SELECT sr.id, sr.invoice_number, sr.seller_employee_id, sr.technician_employee_id,
-                           sr.customer_name, sr.service_fee, sr.paid_amount, sr.settlement_status,
+                           sr.customer_name, (sr.service_fee + COALESCE(sr.extra_cost_share, 0)) AS service_fee, sr.paid_amount, sr.settlement_status,
                            sr.payment_type, sr.settlement_subtype, sr.check_due_date, sr.check_status,
                            sr.service_datetime, sr.updated_at, e.name as emp_name
                     FROM service_records sr
@@ -13106,6 +13562,7 @@ class MainWindow(QMainWindow):
                         f"{int(r['service_fee']):,}",
                         f"{srv_extra:,}",
                         f"{int(r['paid_amount']):,}",
+                        f"{adjustment:+,}" if adjustment else "0",
                         f"{rem_srv:,}",
                         r["settlement_status"],
                         resolve_detailed_settlement_subtype(
@@ -13328,7 +13785,7 @@ class MainWindow(QMainWindow):
                                s.suggested_unit_price, s.actual_unit_price, s.unit_cost_price,
                                s.unit_discount, s.total_discount, s.price_Markup_unit,
                                s.unit_profit, s.total_profit, s.total_amount, s.paid_amount,
-                               s.settlement_status, s.settlement_subtype, s.check_due_date, s.check_status,
+                               s.settlement_status, s.payment_type, s.settlement_subtype, s.check_due_date, s.check_status,
                                s.warranty_company, s.warranty_end,
                                s.serial_number, s.customer_name, s.customer_phone,
                                s.specifications, s.colors_json, s.updated_at, s.seller_employee_id,
@@ -13434,6 +13891,7 @@ class MainWindow(QMainWindow):
                             "سود کل فروش": f"{r['total_profit']:,}",
                             "مبلغ کل فاکتور": f"{r['total_amount']:,}",
                             "دریافتی فروش": f"{r['paid_amount']:,}",
+                            "مانده حساب فروش": f"{receivable_balance(r['total_amount'], r['paid_amount'], r['settlement_status']):,}",
                             "وضعیت تسویه فروش": r["settlement_status"],
                             "نحوه تسویه فروش": resolve_detailed_settlement_subtype(
                                 r["payment_type"] if "payment_type" in r.keys() else "",
@@ -13578,7 +14036,7 @@ class MainWindow(QMainWindow):
         btn_clr_emp.clicked.connect(self._clear_employee_form)
         btn_add = QPushButton("➕ افزودن کاربر جدید")
         btn_add.clicked.connect(self._add_employee)
-        btn_edit = QPushButton("✏️ ویرایش کاربر انتخابی")
+        btn_edit = QPushButton("✏️ ویرایش کاربر")
         btn_edit.setObjectName("btnSuccess")
         btn_edit.clicked.connect(self._update_employee)
         btn_del = QPushButton("🗑️ حذف کاربر")
