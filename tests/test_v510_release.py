@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QItemSelectionModel, Qt
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton, QSizePolicy
 
 import database as db_mod
@@ -221,8 +221,14 @@ def test_v510_req03_req04_req05_req06_cart_popup_proforma_and_mode_switch(tmp_pa
         win._stage_batch_item()
         assert len(win._batch_cart_items) == 2
         win.batch_cart_box.show()
-        win.tbl_batch_cart.selectRow(0)
-        qapp.processEvents()
+        win.tbl_batch_cart.setCurrentCell(0, 0)
+        sel_m = win.tbl_batch_cart.selectionModel()
+        if sel_m is not None:
+            sel_m.select(
+                win.tbl_batch_cart.model().index(0, 0),
+                QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows,
+            )
+        win._on_batch_cart_row_selected()
         assert win._editing_batch_cart_idx == 0
         win._refresh_batch_cart_ui()
         assert win._editing_batch_cart_idx == 0

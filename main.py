@@ -53,7 +53,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QFrame,
 )
-from PySide6.QtCore import Qt, QTimer, QObject, QEvent, QLocale, QCoreApplication
+from PySide6.QtCore import Qt, QTimer, QObject, QEvent, QLocale, QCoreApplication, QItemSelectionModel
 from PySide6.QtGui import QFont, QColor, QFontMetrics, QIcon
 
 from database import (
@@ -5188,7 +5188,13 @@ class MainWindow(QMainWindow):
         try:
             self._populate_table_safely(tbl, rows)
             if keep_idx is not None:
-                tbl.selectRow(keep_idx)
+                tbl.setCurrentCell(keep_idx, 0)
+                sel_m = tbl.selectionModel()
+                if sel_m is not None and tbl.model() is not None:
+                    sel_m.select(
+                        tbl.model().index(keep_idx, 0),
+                        QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows,
+                    )
         finally:
             tbl.blockSignals(False)
         if update_btn is not None:
