@@ -245,8 +245,8 @@ def test_v501_req01_req02_req03_sidebar_layout_warranty_and_services(tmp_path, m
         # REQ-03: Services 2 clean sub-tabs & contextual delete labels
         assert win.services_subtabs.count() == 2
         srv_btn_texts = [b.text() for b in win.services_subtabs.findChildren(QPushButton)]
-        assert "🗑️ حذف فاکتور خدمت انتخابی" in srv_btn_texts
-        assert "🗑️ حذف خدمت انتخابی" in srv_btn_texts
+        assert "🗑️ حذف فاکتور خدمت" in srv_btn_texts
+        assert "🗑️ حذف خدمت" in srv_btn_texts
 
         # REQ-03: Zero "دریافتنی" anywhere in live UI widgets or table headers
         for lbl in win.findChildren(QLabel):
@@ -616,10 +616,10 @@ def test_v501_req17_troubleshooter_empty_folder_removal(tmp_path, monkeypatch):
 
 def test_v501_req18_req19_req20_version_calendar_scale_and_ci(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.0.1", "5.0.2", "5.0.3", "5.1.0")
-    assert db_mod.get_live_app_version() in ("5.0.1", "5.0.2", "5.0.3", "5.1.0")
-    assert main_mod.APP_VERSION in ("5.0.1", "5.0.2", "5.0.3", "5.1.0")
-    assert create_device_request_dict(store_name="دقیق")["app_version"] in ("5.0.1", "5.0.2", "5.0.3", "5.1.0")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1")
+    assert db_mod.get_live_app_version() in ("5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1")
+    assert main_mod.APP_VERSION in ("5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1")
+    assert create_device_request_dict(store_name="دقیق")["app_version"] in ("5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1")
 
     ci_txt = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "actions/checkout@v7" in ci_txt

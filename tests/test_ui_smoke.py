@@ -1827,7 +1827,7 @@ def test_cold_start_first_shipment_quantity_10_edit_1_to_10_to_2_and_delete(
         )
         delete_button = next(
             button for button in window.findChildren(QPushButton)
-            if button.text().startswith("🗑️ حذف محموله انتخابی")
+            if button.text().startswith("🗑️ حذف محموله")
         )
         window.selected_batch_id = batch_id
         window.cb_batch_qty.setCurrentText("1")

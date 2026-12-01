@@ -166,7 +166,7 @@ def get_live_app_version() -> str:
                     return text
         except OSError:
             pass
-    return "5.1.0"
+    return "5.1.1"
 
 SQLITE_INTEGER_MIN = -(1 << 63)
 SQLITE_INTEGER_MAX = (1 << 63) - 1
@@ -3116,6 +3116,198 @@ class DatabaseManager:
                 conn.execute("DELETE FROM checks WHERE ref_type='sale' AND invoice_number=?", (inv_no,))
                 conn.execute("DELETE FROM invoice_headers WHERE invoice_kind='sale' AND invoice_number=?", (inv_no,))
 
+    def _reanchor_before_delete_tx(self, conn, invoice_kind: str, deleted_ids: list[int], invoice_numbers: list[str]):
+        """Re-anchor invoice-level checks/payments/installments to a surviving line when partially deleting a multi-item invoice."""
+        if not deleted_ids:
+            return
+        d_marks = ",".join("?" for _ in deleted_ids)
+        for inv_no in dict.fromkeys(str(x or "").strip() for x in invoice_numbers if str(x or "").strip()):
+            if invoice_kind == "batch":
+                surv = conn.execute(
+                    f"SELECT id FROM batches WHERE purchase_invoice_code=? AND id NOT IN ({d_marks}) ORDER BY id ASC LIMIT 1",
+                    [inv_no] + deleted_ids,
+                ).fetchone()
+                if surv:
+                    sid = int(surv["id"])
+                    conn.execute(
+                        f"UPDATE supplier_installment_plans SET batch_id=? WHERE purchase_invoice_code=? AND batch_id IN ({d_marks})",
+                        [sid, inv_no] + deleted_ids,
+                    )
+                    conn.execute(
+                        f"UPDATE checks SET ref_id=? WHERE ref_type='batch' AND invoice_number=? AND ref_id IN ({d_marks})",
+                        [sid, inv_no] + deleted_ids,
+                    )
+                    conn.execute(
+                        f"UPDATE payments SET ref_id=? WHERE ref_type='batch' AND ref_id IN ({d_marks})",
+                        [sid] + deleted_ids,
+                    )
+            elif invoice_kind == "sale":
+                surv = conn.execute(
+                    f"SELECT id FROM sales WHERE invoice_number=? AND id NOT IN ({d_marks}) ORDER BY id ASC LIMIT 1",
+                    [inv_no] + deleted_ids,
+                ).fetchone()
+                if surv:
+                    sid = int(surv["id"])
+                    conn.execute(
+                        f"UPDATE installment_plans SET sale_id=? WHERE sale_id IN ({d_marks})",
+                        [sid] + deleted_ids,
+                    )
+                    conn.execute(
+                        f"UPDATE checks SET ref_id=? WHERE ref_type='sale' AND invoice_number=? AND ref_id IN ({d_marks})",
+                        [sid, inv_no] + deleted_ids,
+                    )
+                    conn.execute(
+                        f"UPDATE payments SET ref_id=? WHERE ref_type='sale' AND ref_id IN ({d_marks})",
+                        [sid] + deleted_ids,
+                    )
+            elif invoice_kind == "service":
+                surv = conn.execute(
+                    f"SELECT id FROM service_records WHERE invoice_number=? AND id NOT IN ({d_marks}) ORDER BY id ASC LIMIT 1",
+                    [inv_no] + deleted_ids,
+                ).fetchone()
+                if surv:
+                    sid = int(surv["id"])
+                    conn.execute(
+                        f"UPDATE installment_plans SET service_record_id=? WHERE service_record_id IN ({d_marks})",
+                        [sid] + deleted_ids,
+                    )
+                    conn.execute(
+                        f"UPDATE checks SET ref_id=? WHERE ref_type='service' AND invoice_number=? AND ref_id IN ({d_marks})",
+                        [sid, inv_no] + deleted_ids,
+                    )
+                    conn.execute(
+                        f"UPDATE payments SET ref_id=? WHERE ref_type='service' AND ref_id IN ({d_marks})",
+                        [sid] + deleted_ids,
+                    )
+
+    def _sync_invoice_header_after_delete_tx(self, conn, invoice_kind: str, invoice_number: str):
+        """Recalculate invoice_headers from surviving rows, or delete header/checks/plans when 0 rows remain."""
+        inv_no = str(invoice_number or "").strip()
+        if not inv_no:
+            return
+        if invoice_kind == "batch":
+            rows = conn.execute(
+                "SELECT id, initial_qty, unit_purchase_price, extra_cost_total, paid_amount FROM batches WHERE purchase_invoice_code=? OR invoice_number=? OR batch_code=?",
+                (inv_no, inv_no, inv_no),
+            ).fetchall()
+            if not rows:
+                conn.execute(
+                    "DELETE FROM supplier_installment_payments WHERE plan_id IN (SELECT id FROM supplier_installment_plans WHERE purchase_invoice_code=?)",
+                    (inv_no,),
+                )
+                conn.execute("DELETE FROM supplier_installment_plans WHERE purchase_invoice_code=?", (inv_no,))
+                conn.execute("DELETE FROM checks WHERE ref_type='batch' AND invoice_number=?", (inv_no,))
+                conn.execute("DELETE FROM invoice_headers WHERE invoice_kind='batch' AND invoice_number=?", (inv_no,))
+                return
+            hdr = conn.execute(
+                "SELECT extra_cost_total, extra_cost_mode FROM invoice_headers WHERE invoice_kind='batch' AND invoice_number=?",
+                (inv_no,),
+            ).fetchone()
+            hdr_extra = int(hdr["extra_cost_total"] or 0) if hdr else 0
+            hdr_mode = normalize_extra_cost_mode(hdr["extra_cost_mode"] if hdr else "proportional")
+            base_sum = sum(int(r["unit_purchase_price"]) * int(r["initial_qty"]) for r in rows)
+            paid_sum = sum(int(r["paid_amount"] or 0) for r in rows)
+            tot_amt = base_sum + (hdr_extra if hdr_extra > 0 else sum(int(r["extra_cost_total"] or 0) for r in rows))
+            if hdr_extra > 0:
+                shares = allocate_extra_cost(hdr_extra, [int(r["unit_purchase_price"]) * int(r["initial_qty"]) for r in rows], hdr_mode)
+                for r, sh in zip(rows, shares):
+                    u_c = int(r["unit_purchase_price"]) + round_integer_division(sh, int(r["initial_qty"]))
+                    conn.execute("UPDATE batches SET extra_cost_total=?, unit_cost_price=? WHERE id=?", (sh, u_c, int(r["id"])))
+            conn.execute(
+                "UPDATE invoice_headers SET total_amount=?, paid_amount=?, item_count=? WHERE invoice_kind='batch' AND invoice_number=?",
+                (tot_amt, paid_sum, len(rows), inv_no),
+            )
+        elif invoice_kind == "sale":
+            rows = conn.execute(
+                "SELECT id, total_amount, paid_amount, extra_cost_share FROM sales WHERE invoice_number=?",
+                (inv_no,),
+            ).fetchall()
+            if not rows:
+                conn.execute("DELETE FROM checks WHERE ref_type='sale' AND invoice_number=?", (inv_no,))
+                conn.execute("DELETE FROM invoice_headers WHERE invoice_kind='sale' AND invoice_number=?", (inv_no,))
+                return
+            hdr = conn.execute(
+                "SELECT extra_cost_total, extra_cost_mode FROM invoice_headers WHERE invoice_kind='sale' AND invoice_number=?",
+                (inv_no,),
+            ).fetchone()
+            hdr_extra = int(hdr["extra_cost_total"] or 0) if hdr else 0
+            hdr_mode = normalize_extra_cost_mode(hdr["extra_cost_mode"] if hdr else "proportional")
+            base_sum = sum(int(r["total_amount"] or 0) for r in rows)
+            paid_sum = sum(int(r["paid_amount"] or 0) for r in rows)
+            tot_amt = base_sum + hdr_extra
+            if hdr_extra > 0:
+                shares = allocate_extra_cost(hdr_extra, [int(r["total_amount"] or 0) for r in rows], hdr_mode)
+                for r, sh in zip(rows, shares):
+                    conn.execute("UPDATE sales SET extra_cost_share=? WHERE id=?", (sh, int(r["id"])))
+            conn.execute(
+                "UPDATE invoice_headers SET total_amount=?, paid_amount=?, item_count=? WHERE invoice_kind='sale' AND invoice_number=?",
+                (tot_amt, paid_sum, len(rows), inv_no),
+            )
+        elif invoice_kind == "service":
+            rows = conn.execute(
+                "SELECT id, service_fee, paid_amount, extra_cost_share FROM service_records WHERE invoice_number=?",
+                (inv_no,),
+            ).fetchall()
+            if not rows:
+                conn.execute("DELETE FROM checks WHERE ref_type='service' AND invoice_number=?", (inv_no,))
+                conn.execute("DELETE FROM invoice_headers WHERE invoice_kind='service' AND invoice_number=?", (inv_no,))
+                return
+            hdr = conn.execute(
+                "SELECT extra_cost_total, extra_cost_mode FROM invoice_headers WHERE invoice_kind='service' AND invoice_number=?",
+                (inv_no,),
+            ).fetchone()
+            hdr_extra = int(hdr["extra_cost_total"] or 0) if hdr else 0
+            hdr_mode = normalize_extra_cost_mode(hdr["extra_cost_mode"] if hdr else "proportional")
+            base_sum = sum(int(r["service_fee"] or 0) for r in rows)
+            paid_sum = sum(int(r["paid_amount"] or 0) for r in rows)
+            tot_amt = base_sum + hdr_extra
+            if hdr_extra > 0:
+                shares = allocate_extra_cost(hdr_extra, [int(r["service_fee"] or 0) for r in rows], hdr_mode)
+                for r, sh in zip(rows, shares):
+                    conn.execute("UPDATE service_records SET extra_cost_share=? WHERE id=?", (sh, int(r["id"])))
+            conn.execute(
+                "UPDATE invoice_headers SET total_amount=?, paid_amount=?, item_count=? WHERE invoice_kind='service' AND invoice_number=?",
+                (tot_amt, paid_sum, len(rows), inv_no),
+            )
+
+    def delete_full_invoice(self, invoice_kind: str, invoice_number: str) -> int:
+        """Atomically delete an entire multi-item invoice (batch/sale/service) and reverse all side effects."""
+        kind = str(invoice_kind or "").strip().lower()
+        inv_no = str(invoice_number or "").strip()
+        if not inv_no:
+            return 0
+        if kind == "batch":
+            with self.get_connection() as conn:
+                ids = [
+                    int(r["id"])
+                    for r in conn.execute(
+                        "SELECT id FROM batches WHERE purchase_invoice_code=? OR batch_code=? OR invoice_number=?",
+                        (inv_no, inv_no, inv_no),
+                    ).fetchall()
+                ]
+            return self.delete_batches_batch(ids)
+        if kind == "sale":
+            with self.get_connection() as conn:
+                ids = [
+                    int(r["id"])
+                    for r in conn.execute(
+                        "SELECT id FROM sales WHERE invoice_number=?",
+                        (inv_no,),
+                    ).fetchall()
+                ]
+            return self.delete_sales_batch(ids)
+        if kind == "service":
+            with self.get_connection() as conn:
+                ids = [
+                    int(r["id"])
+                    for r in conn.execute(
+                        "SELECT id FROM service_records WHERE invoice_number=?",
+                        (inv_no,),
+                    ).fetchall()
+                ]
+            return self.delete_service_records_batch(ids)
+        return 0
+
     def _hard_delete_batches(self, conn, batch_ids):
         batch_ids = list(dict.fromkeys(int(value) for value in batch_ids))
         if not batch_ids:
@@ -3130,6 +3322,7 @@ class DatabaseManager:
         pinv_codes = {str(r["purchase_invoice_code"] or "").strip() for r in b_rows if str(r["purchase_invoice_code"] or "").strip()}
         inv_codes = {str(r["invoice_number"] or "").strip() for r in b_rows if str(r["invoice_number"] or "").strip()}
         batch_codes = {str(r["batch_code"] or "").strip() for r in b_rows if str(r["batch_code"] or "").strip()}
+        self._reanchor_before_delete_tx(conn, "batch", batch_ids, list(pinv_codes))
         conn.execute(
             f"DELETE FROM supplier_installment_payments WHERE plan_id IN (SELECT id FROM supplier_installment_plans WHERE batch_id IN ({marks}))",
             batch_ids,
@@ -3145,27 +3338,8 @@ class DatabaseManager:
         )
         conn.execute(f"DELETE FROM proforma_items WHERE batch_id IN ({marks})", batch_ids)
         conn.execute(f"DELETE FROM batches WHERE id IN ({marks})", batch_ids)
-        for pcode in pinv_codes:
-            rem_p = conn.execute(
-                "SELECT COUNT(*) FROM batches WHERE purchase_invoice_code=?",
-                (pcode,),
-            ).fetchone()[0]
-            if int(rem_p or 0) == 0:
-                conn.execute(
-                    "DELETE FROM supplier_installment_payments WHERE plan_id IN (SELECT id FROM supplier_installment_plans WHERE purchase_invoice_code=?)",
-                    (pcode,),
-                )
-                conn.execute("DELETE FROM supplier_installment_plans WHERE purchase_invoice_code=?", (pcode,))
-                conn.execute("DELETE FROM checks WHERE ref_type='batch' AND invoice_number=?", (pcode,))
-                conn.execute("DELETE FROM invoice_headers WHERE invoice_kind='batch' AND invoice_number=?", (pcode,))
-        for icode in inv_codes | batch_codes:
-            rem_i = conn.execute(
-                "SELECT COUNT(*) FROM batches WHERE invoice_number=? OR batch_code=? OR purchase_invoice_code=?",
-                (icode, icode, icode),
-            ).fetchone()[0]
-            if int(rem_i or 0) == 0:
-                conn.execute("DELETE FROM checks WHERE ref_type='batch' AND invoice_number=?", (icode,))
-                conn.execute("DELETE FROM invoice_headers WHERE invoice_kind='batch' AND invoice_number=?", (icode,))
+        for pcode in pinv_codes | inv_codes | batch_codes:
+            self._sync_invoice_header_after_delete_tx(conn, "batch", pcode)
 
     def delete_product(self, prod_id, expected_row_version=None):
         """Hard-delete product history and dependent batches transactionally."""
@@ -3713,6 +3887,10 @@ class DatabaseManager:
             if total_invoice_bill - total_paid_val <= 0:
                 raise ValueError("برای خرید اقساطی باید مبلغی پس از پیش‌پرداخت باقی بماند.")
             inv_status = "خرید اقساطی"
+        elif str(settlement_status or "").strip() == "تسویه‌شده":
+            inv_status = "تسویه‌شده"
+            p_raw = self._batch_integer(paid_amount, "مبلغ پرداخت‌شده")
+            total_paid_val = p_raw if p_raw > 0 else total_invoice_bill
         else:
             total_paid_val, inv_status = self._purchase_settlement(total_invoice_bill, paid_amount)
             if inv_status != "تسویه‌شده" and resolved_payment_type == "cash":
@@ -3836,7 +4014,10 @@ class DatabaseManager:
                 )
                 first_inst_paid_amt = int(plan_res.get("first_paid_amount") or 0)
 
-            final_paid_total = min(total_invoice_bill, total_paid_val + first_inst_paid_amt)
+            if inv_status == "تسویه‌شده":
+                final_paid_total = total_paid_val + first_inst_paid_amt
+            else:
+                final_paid_total = min(total_invoice_bill, total_paid_val + first_inst_paid_amt)
             if resolved_payment_type == "check":
                 final_status = "تسویه‌شده"
             elif installment_plan:
@@ -3848,7 +4029,15 @@ class DatabaseManager:
 
             rem_paid = final_paid_total
             for idx, brow in enumerate(inserted_batches):
-                if final_paid_total >= total_invoice_bill:
+                if final_status == "تسویه‌شده":
+                    if idx == len(inserted_batches) - 1:
+                        line_paid = rem_paid
+                        rem_paid = 0
+                    else:
+                        line_paid = min(brow["line_bill"], rem_paid)
+                        rem_paid = max(0, rem_paid - line_paid)
+                    line_status = "تسویه‌شده"
+                elif final_paid_total >= total_invoice_bill:
                     line_paid = brow["line_bill"]
                     line_status = "تسویه‌شده"
                 elif final_paid_total == 0:
@@ -4843,7 +5032,11 @@ class DatabaseManager:
         elif settlement_status in ("تسویه‌شده", "تسویه‌نشده", "تسویه جزئی"):
             inv_status = settlement_status
             if inv_status == "تسویه‌شده":
-                inv_paid_initial = total_invoice_amount
+                inv_paid_initial = (
+                    paid_amount
+                    if (paid_amount is not None and int(paid_amount) > 0)
+                    else total_invoice_amount
+                )
             elif inv_status == "تسویه‌نشده":
                 inv_paid_initial = 0
             else:
@@ -4988,7 +5181,10 @@ class DatabaseManager:
             )
             first_inst_paid_amt = int(plan_res.get("first_paid_amount") or 0)
 
-        final_paid_total = min(total_invoice_amount, inv_paid_initial + first_inst_paid_amt)
+        if inv_status == "تسویه‌شده":
+            final_paid_total = inv_paid_initial + first_inst_paid_amt
+        else:
+            final_paid_total = min(total_invoice_amount, inv_paid_initial + first_inst_paid_amt)
         if resolved_payment_type == "check":
             final_status = "تسویه‌شده"
         elif installment_plan:
@@ -5008,8 +5204,8 @@ class DatabaseManager:
                 l_tot = int(srow["line_total"])
                 l_st = str(line.get("settlement_status") or inv_status or "تسویه‌شده").strip()
                 l_pt = str(line.get("payment_type") or resolved_payment_type or "cash").strip().lower()
-                if l_st == "تسویه‌شده" and line.get("paid_amount") is None:
-                    l_paid = l_tot
+                if l_st == "تسویه‌شده":
+                    l_paid = l_tot if line.get("paid_amount") is None else max(0, int(line.get("paid_amount") or 0))
                 elif l_st == "تسویه‌نشده":
                     l_paid = 0
                     if l_pt == "cash":
@@ -5044,8 +5240,16 @@ class DatabaseManager:
             )
         else:
             rem_to_alloc = final_paid_total
-            for srow in inserted_sales:
-                if final_paid_total >= total_invoice_amount:
+            for idx_s, srow in enumerate(inserted_sales):
+                if final_status == "تسویه‌شده":
+                    if idx_s == len(inserted_sales) - 1:
+                        l_paid = rem_to_alloc
+                        rem_to_alloc = 0
+                    else:
+                        l_paid = min(srow["line_total"], rem_to_alloc)
+                        rem_to_alloc = max(0, rem_to_alloc - l_paid)
+                    l_status = "تسویه‌شده"
+                elif final_paid_total >= total_invoice_amount:
                     l_paid = srow["line_total"]
                     l_status = "تسویه‌شده"
                 elif final_paid_total == 0:
@@ -5490,6 +5694,7 @@ class DatabaseManager:
             )
             if stock_update.rowcount != 1:
                 raise ValueError("موجودی مصرف‌شدهٔ محموله با سابقهٔ فروش سازگار نیست.")
+            self._reanchor_before_delete_tx(conn, "sale", [sale_id], [old_sale["invoice_number"]])
             conn.execute(
                 "DELETE FROM installment_payments WHERE plan_id IN (SELECT id FROM installment_plans WHERE sale_id=?)",
                 (sale_id,),
@@ -5498,15 +5703,7 @@ class DatabaseManager:
             conn.execute("DELETE FROM payments WHERE ref_type='sale' AND ref_id=?", (sale_id,))
             conn.execute("DELETE FROM checks WHERE ref_type='sale' AND ref_id=?", (sale_id,))
             conn.execute("DELETE FROM sales WHERE id=?", (sale_id,))
-            rem_lines = conn.execute(
-                "SELECT COUNT(*) FROM sales WHERE invoice_number=?",
-                (old_sale["invoice_number"],),
-            ).fetchone()[0]
-            if int(rem_lines or 0) == 0:
-                conn.execute(
-                    "DELETE FROM invoice_headers WHERE invoice_kind='sale' AND invoice_number=?",
-                    (old_sale["invoice_number"],),
-                )
+            self._sync_invoice_header_after_delete_tx(conn, "sale", old_sale["invoice_number"])
             self.log_audit(
                 conn,
                 "حذف فروش و بازگشت به انبار",
@@ -5862,8 +6059,8 @@ class DatabaseManager:
             inv_status = settlement_status
             if inv_status == "تسویه‌شده":
                 inv_paid_initial = (
-                    min(total_invoice_bill, paid_amount)
-                    if (paid_amount is not None and 0 < int(paid_amount) < total_invoice_bill)
+                    int(paid_amount)
+                    if (paid_amount is not None and int(paid_amount) > 0)
                     else total_invoice_bill
                 )
             elif inv_status == "تسویه‌نشده":
@@ -5936,7 +6133,10 @@ class DatabaseManager:
             )
             first_inst_paid_amt = int(plan_res.get("first_paid_amount") or 0)
 
-        final_paid_total = min(total_invoice_bill, inv_paid_initial + first_inst_paid_amt)
+        if inv_status == "تسویه‌شده":
+            final_paid_total = inv_paid_initial + first_inst_paid_amt
+        else:
+            final_paid_total = min(total_invoice_bill, inv_paid_initial + first_inst_paid_amt)
         if resolved_payment_type == "check":
             final_status = "تسویه‌شده"
         elif installment_plan:
@@ -5958,8 +6158,8 @@ class DatabaseManager:
                 l_tot = int(line["service_fee"])
                 l_st = str(line.get("settlement_status") or inv_status or "تسویه‌شده").strip()
                 l_pt = str(line.get("payment_type") or resolved_payment_type or "cash").strip().lower()
-                if l_st == "تسویه‌شده" and line.get("paid_amount") is None:
-                    l_paid = l_tot
+                if l_st == "تسویه‌شده":
+                    l_paid = l_tot if line.get("paid_amount") is None else max(0, int(line.get("paid_amount") or 0))
                 elif l_st == "تسویه‌نشده":
                     l_paid = 0
                     if l_pt == "cash":
@@ -5998,16 +6198,16 @@ class DatabaseManager:
             rem_paid = final_paid_total
             for idx_line, row_info in enumerate(inserted_rows):
                 line = row_info["line"]
-                if final_paid_total >= total_invoice_bill:
+                if final_status == "تسویه‌شده":
+                    l_paid = rem_paid if idx_line == len(inserted_rows) - 1 else min(line["service_fee"], rem_paid)
+                    rem_paid = max(0, rem_paid - l_paid)
+                    l_status = "تسویه‌شده"
+                elif final_paid_total >= total_invoice_bill:
                     l_paid = line["service_fee"]
                     l_status = "تسویه‌شده"
                 elif final_paid_total == 0:
                     l_paid = 0
                     l_status = "فروش اقساطی" if installment_plan else "تسویه‌نشده"
-                elif final_status == "تسویه‌شده":
-                    l_paid = rem_paid if idx_line == len(inserted_rows) - 1 else min(line["service_fee"], rem_paid)
-                    rem_paid = max(0, rem_paid - l_paid)
-                    l_status = "تسویه‌شده"
                 else:
                     l_paid = min(line["service_fee"], rem_paid)
                     rem_paid = max(0, rem_paid - l_paid)
@@ -6265,6 +6465,8 @@ class DatabaseManager:
             if expected_row_version is not None:
                 self._check_row_version(conn, "service_records", record_id, expected_row_version, "خدمت")
             old = conn.execute("SELECT invoice_number FROM service_records WHERE id=?", (record_id,)).fetchone()
+            if old:
+                self._reanchor_before_delete_tx(conn, "service", [record_id], [old["invoice_number"]])
             conn.execute(
                 "DELETE FROM installment_payments WHERE plan_id IN (SELECT id FROM installment_plans WHERE service_record_id=?)",
                 (record_id,),
@@ -6274,19 +6476,7 @@ class DatabaseManager:
             conn.execute("DELETE FROM checks WHERE ref_type='service' AND ref_id=?", (record_id,))
             conn.execute("DELETE FROM service_records WHERE id=?", (record_id,))
             if old:
-                rem = conn.execute(
-                    "SELECT COUNT(*) FROM service_records WHERE invoice_number=?",
-                    (old["invoice_number"],),
-                ).fetchone()[0]
-                if int(rem or 0) == 0:
-                    conn.execute(
-                        "DELETE FROM checks WHERE ref_type='service' AND invoice_number=?",
-                        (old["invoice_number"],),
-                    )
-                    conn.execute(
-                        "DELETE FROM invoice_headers WHERE invoice_kind='service' AND invoice_number=?",
-                        (old["invoice_number"],),
-                    )
+                self._sync_invoice_header_after_delete_tx(conn, "service", old["invoice_number"])
                 self.log_audit(conn, "حذف رکورد خدمت", f"شناسه: {record_id} | فاکتور: {old['invoice_number']}")
 
         self.run_write_transaction(_tx)
@@ -9074,6 +9264,8 @@ class DatabaseManager:
                 SELECT pi.*,
                        p.code AS product_code,
                        p.name AS product_name,
+                       p.category AS product_category,
+                       p.sub_category AS product_sub_category,
                        p.brand AS product_brand,
                        p.model AS product_model,
                        b.batch_code,
@@ -9504,6 +9696,7 @@ class DatabaseManager:
                 if stock_upd.rowcount != 1:
                     raise ValueError(f"موجودی مصرف‌شدهٔ محموله برای فاکتور {r['invoice_number']} سازگار نیست.")
                 touched_invoices.add(str(r["invoice_number"] or "").strip())
+            self._reanchor_before_delete_tx(conn, "sale", ids, list(touched_invoices))
             conn.execute(
                 f"DELETE FROM installment_payments WHERE plan_id IN (SELECT id FROM installment_plans WHERE sale_id IN ({marks}))",
                 ids,
@@ -9513,12 +9706,7 @@ class DatabaseManager:
             conn.execute(f"DELETE FROM checks WHERE ref_type='sale' AND ref_id IN ({marks})", ids)
             conn.execute(f"DELETE FROM sales WHERE id IN ({marks})", ids)
             for inv_no in touched_invoices:
-                if not inv_no:
-                    continue
-                rem = conn.execute("SELECT COUNT(*) FROM sales WHERE invoice_number=?", (inv_no,)).fetchone()[0]
-                if int(rem or 0) == 0:
-                    conn.execute("DELETE FROM checks WHERE ref_type='sale' AND invoice_number=?", (inv_no,))
-                    conn.execute("DELETE FROM invoice_headers WHERE invoice_kind='sale' AND invoice_number=?", (inv_no,))
+                self._sync_invoice_header_after_delete_tx(conn, "sale", inv_no)
             self.log_audit(conn, "حذف گروهی فروش", f"تعداد: {len(rows)} | فاکتورها: {', '.join(sorted(touched_invoices))}")
             return len(rows)
 
@@ -9538,6 +9726,7 @@ class DatabaseManager:
             if not rows:
                 return 0
             invs = {str(r["invoice_number"] or "").strip() for r in rows if str(r["invoice_number"] or "").strip()}
+            self._reanchor_before_delete_tx(conn, "service", ids, list(invs))
             conn.execute(
                 f"DELETE FROM installment_payments WHERE plan_id IN (SELECT id FROM installment_plans WHERE service_record_id IN ({marks}))",
                 ids,
@@ -9547,10 +9736,7 @@ class DatabaseManager:
             conn.execute(f"DELETE FROM checks WHERE ref_type='service' AND ref_id IN ({marks})", ids)
             conn.execute(f"DELETE FROM service_records WHERE id IN ({marks})", ids)
             for inv_no in invs:
-                rem = conn.execute("SELECT COUNT(*) FROM service_records WHERE invoice_number=?", (inv_no,)).fetchone()[0]
-                if int(rem or 0) == 0:
-                    conn.execute("DELETE FROM checks WHERE ref_type='service' AND invoice_number=?", (inv_no,))
-                    conn.execute("DELETE FROM invoice_headers WHERE invoice_kind='service' AND invoice_number=?", (inv_no,))
+                self._sync_invoice_header_after_delete_tx(conn, "service", inv_no)
             self.log_audit(conn, "حذف گروهی خدمات", f"تعداد: {len(rows)} | فاکتورها: {', '.join(sorted(invs))}")
             return len(rows)
 

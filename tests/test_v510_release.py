@@ -90,9 +90,9 @@ def _seed_store(tmp_path, monkeypatch, db_name="v510.db"):
 
 def test_v510_req00_version_and_proforma_items_additive_upgrade(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() == "5.1.0"
-    assert db_mod.get_live_app_version() == "5.1.0"
-    assert main_mod.APP_VERSION == "5.1.0"
+    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.1.0", "5.1.1")
+    assert db_mod.get_live_app_version() in ("5.1.0", "5.1.1")
+    assert main_mod.APP_VERSION in ("5.1.0", "5.1.1")
 
     # Simulate a v5.0.3 database without the 6 new v5.1.0 proforma_items settlement columns
     db_path = tmp_path / "upgrade_503_to_510.db"
@@ -304,7 +304,7 @@ def test_v510_req02_req07_req08_req09_req11_ui_theme_banner_and_dialogs(tmp_path
         assert "QPushButton#btnPurple" in win.styleSheet()
         sale_btns = {b.text(): b.objectName() for b in win.findChildren(QPushButton)}
         assert sale_btns.get("✅ ثبت فروش", "") == ""  # primary blue
-        assert sale_btns.get("✏️ ویرایش فروش انتخابی") == "btnSuccess"
+        assert sale_btns.get("✏️ ویرایش فروش") == "btnSuccess"
         assert sale_btns.get("🗑️ حذف فروش (برگشت کالا به انبار)") == "btnDanger"
 
         # REQ-08: تمدید لایسنس stretched horizontally and vertically centered
@@ -346,9 +346,9 @@ def test_v510_req10_print_brand_model_and_clean_rtl_parens(tmp_path):
     assert "برند کالا + مدل کالا" not in html_out
     assert not any(0x2066 <= ord(ch) <= 0x2069 for ch in html_out)
 
-    # Mixed RTL/date parenthesis gets <bdi dir='rtl'> without U+2066..U+2069
+    # Mixed RTL/date parenthesis gets <span dir='rtl'> without U+2066..U+2069
     escaped = _esc_html_dates("تسویه چکی (سررسید: 1405/09/01)")
-    assert "<bdi dir='rtl'>" in escaped
+    assert "<span dir='rtl'>" in escaped
     assert "<bdo dir='ltr'" in escaped
     assert not any(0x2066 <= ord(ch) <= 0x2069 for ch in escaped)
 
@@ -395,7 +395,7 @@ def test_v510_req12_authentic_expired_license_import_warns_and_locks(tmp_path, m
         user_dir=str(tmp_path / "lic_store" / "user"),
     )
     verifier = LicenseVerifier(public_key_bytes=pub_bytes)
-    svc = LicenseService(store=store, verifier=verifier, app_version="5.1.0")
+    svc = LicenseService(store=store, verifier=verifier, app_version="5.1.1")
 
     # Authentic expired license MUST be accepted into storage and enforce EXPIRED lock
     res = svc.import_license_bytes(lic_bytes)
@@ -418,7 +418,7 @@ def test_v510_req12_authentic_expired_license_import_warns_and_locks(tmp_path, m
         machine_dir=str(tmp_path / "lic_store_forged" / "machine"),
         user_dir=str(tmp_path / "lic_store_forged" / "user"),
     )
-    svc2 = LicenseService(store=store2, verifier=verifier, app_version="5.1.0")
+    svc2 = LicenseService(store=store2, verifier=verifier, app_version="5.1.1")
     bad_res = svc2.import_license_bytes(forged)
     assert bad_res.status == ValidationStatus.INVALID_SIGNATURE
     assert store2.load_license_bytes() is None

@@ -73,11 +73,11 @@ def isolate_bidi_dates(text: Any) -> str:
     return _BIDI_STRIP_RE.sub("", raw)
 
 
-_PAREN_RTL_RE = re.compile(r"(\([^()]*(?:[\u0600-\u06FF][^()]*[0-9۰-۹A-Za-z]|[0-9۰-۹A-Za-z][^()]*[\u0600-\u06FF])[^()]*\))")
+_PAREN_RTL_RE = re.compile(r"(\([^()]*[0-9۰-۹A-Za-z][^()]*\))")
 
 
 def _esc_html_dates(val: Any) -> str:
-    """Escape HTML, keep RTL parentheses properly oriented, and lock numeric date/time tokens LTR (zero U+2066..U+2069)."""
+    """Escape HTML, keep RTL parentheses properly oriented in Qt QTextDocument, and lock numeric date/time tokens LTR (zero U+2066..U+2069)."""
     raw = "" if val is None else str(val)
     if not raw:
         return ""
@@ -102,7 +102,7 @@ def _esc_html_dates(val: Any) -> str:
         if pm.start() > pos:
             out.append(_fmt_segment(cleaned[pos:pm.start()]))
         inner = _fmt_segment(pm.group(1))
-        out.append(f"<bdi dir='rtl'>{inner}</bdi>")
+        out.append(f"<span dir='rtl'>{inner}</span>")
         pos = pm.end()
     if pos < len(cleaned):
         out.append(_fmt_segment(cleaned[pos:]))
@@ -306,19 +306,38 @@ def build_sales_invoice_spec(
     summary.append(("جمع کل قابل پرداخت", f"{_fmt_int_fa(grand_payable)} تومان"))
     remaining = max(0, grand_payable - grand_paid)
     first_item = records[0] if records else {}
+    sub_lbl = str(first_item.get("settlement_subtype") or "").strip()
+    st_lbl = str(first_item.get("settlement_status") or "تسویه‌شده").strip()
     is_chk = (
-        str(first_item.get("settlement_subtype") or "").strip() == "تسویه چکی"
+        sub_lbl == "تسویه چکی"
         or str(first_item.get("payment_type") or "").strip().lower() == "check"
     )
     chk_due = str(first_item.get("check_due_date") or "").strip()
-    if any_installment or remaining > 0:
+    chk_st = str(first_item.get("check_status") or "").strip()
+    chk_st_fa = {"pending": "در انتظار وصول", "cleared": "وصول شده", "bounced": "برگشتی"}.get(chk_st, "")
+    pay_adj = grand_paid - grand_payable if (st_lbl == "تسویه‌شده" and grand_paid > 0 and grand_paid != grand_payable) else 0
+    if pay_adj != 0:
+        lbl_adj = "تخفیف تسویه" if pay_adj < 0 else "تشدید تسویه"
+        summary.append((lbl_adj, f"{_fmt_int_fa(abs(pay_adj))} تومان"))
+    if any_installment:
+        summary.append(("نحوه پرداخت", sub_lbl or "فروش اقساطی"))
         summary.append(("مبلغ پرداخت‌شده / پیش‌پرداخت", f"{_fmt_int_fa(grand_paid)} تومان"))
         summary.append(("مانده حساب", f"{_fmt_int_fa(remaining)} تومان"))
     elif is_chk:
-        chk_desc = f"تسویه چکی (سررسید: {to_persian_digits(chk_due)})" if chk_due else "تسویه چکی"
-        summary.append(("نحوه پرداخت", chk_desc))
+        chk_parts = ["تسویه چکی"]
+        if chk_due:
+            chk_parts.append(f"سررسید: {to_persian_digits(chk_due)}")
+        if chk_st_fa:
+            chk_parts.append(chk_st_fa)
+        summary.append(("نحوه پرداخت", " — ".join(chk_parts)))
+        summary.append(("مبلغ پرداخت‌شده", f"{_fmt_int_fa(grand_paid)} تومان"))
+    elif remaining > 0 and st_lbl != "تسویه‌شده":
+        summary.append(("وضعیت پرداخت", sub_lbl or st_lbl))
+        summary.append(("مبلغ پرداخت‌شده", f"{_fmt_int_fa(grand_paid)} تومان"))
+        summary.append(("مانده حساب", f"{_fmt_int_fa(remaining)} تومان"))
     else:
-        summary.append(("وضعیت پرداخت", "تسویه‌شده"))
+        summary.append(("وضعیت پرداخت", sub_lbl or "تسویه نقدی"))
+        summary.append(("مبلغ پرداخت‌شده", f"{_fmt_int_fa(grand_paid)} تومان"))
 
     return PrintDocumentSpec(
         section_key="sales",
@@ -479,6 +498,9 @@ def build_purchase_voucher_spec(
         ("جمع پرداخت‌شده", f"{_fmt_int_fa(grand_paid)} تومان"),
         ("مانده بدهی به تأمین‌کننده", f"{_fmt_int_fa(grand_rem)} تومان"),
     ])
+    first_b = records[0] if records else {}
+    b_sub = str(first_b.get("settlement_subtype") or "").strip()
+    b_st = str(first_b.get("settlement_status") or "تسویه‌شده").strip()
     chk_notes = [
         f"{str(rec.get('settlement_subtype'))} (سررسید: {to_persian_digits(rec.get('check_due_date') or '-')})"
         for rec in records
@@ -486,6 +508,8 @@ def build_purchase_voucher_spec(
     ]
     if chk_notes:
         summary_pairs.append(("جزئیات تسویه", chk_notes[0]))
+    elif b_sub or b_st:
+        summary_pairs.append(("نحوه تسویه", b_sub or b_st))
 
     return PrintDocumentSpec(
         section_key="batches",
@@ -595,12 +619,19 @@ def build_service_or_upgrade_spec(
         summary.append(("جمع خدمات", f"{_fmt_int_fa(tot_fee)} تومان"))
         summary.append(("هزینه جانبی فاکتور", f"{_fmt_int_fa(sep_extra)} تومان"))
     summary.append(("جمع کل هزینه خدمات", f"{_fmt_int_fa(tot_payable)} تومان"))
-    if rem > 0:
-        summary.append(("مبلغ پرداخت‌شده", f"{_fmt_int_fa(tot_paid)} تومان"))
-        summary.append(("مانده حساب", f"{_fmt_int_fa(rem)} تومان"))
-    elif str(first.get("settlement_subtype") or "").strip() == "تسویه چکی":
+    srv_sub = str(first.get("settlement_subtype") or "").strip()
+    srv_st = str(first.get("settlement_status") or "تسویه‌شده").strip()
+    if srv_st == "تسویه‌شده" and tot_paid > 0 and tot_paid != tot_payable:
+        adj_srv = tot_paid - tot_payable
+        summary.append(("تخفیف خدمت" if adj_srv < 0 else "تشدید خدمت", f"{_fmt_int_fa(abs(adj_srv))} تومان"))
+    if srv_sub == "تسویه چکی":
         chk_due = str(first.get("check_due_date") or "").strip()
         summary.append(("نحوه پرداخت", f"تسویه چکی (سررسید: {to_persian_digits(chk_due)})" if chk_due else "تسویه چکی"))
+    elif srv_sub or srv_st:
+        summary.append(("نحوه تسویه", srv_sub or srv_st))
+    summary.append(("مبلغ پرداخت‌شده", f"{_fmt_int_fa(tot_paid)} تومان"))
+    if rem > 0 and srv_st != "تسویه‌شده":
+        summary.append(("مانده حساب", f"{_fmt_int_fa(rem)} تومان"))
     return PrintDocumentSpec(
         section_key="service_records",
         title="فاکتور خدمات و تعمیرات",
@@ -1082,7 +1113,7 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
         w_pct = f"{spec.col_widths_pct[idx]}%" if (spec.col_widths_pct and idx < len(spec.col_widths_pct)) else ""
         w_attr = f" width='{w_pct}'" if w_pct else ""
         w_style = f" style='width:{w_pct};text-align:center;vertical-align:middle;'" if w_pct else " style='text-align:center;vertical-align:middle;'"
-        ths.append(f"<th align='center' valign='middle'{w_attr}{w_style}>{_esc_html_dates(h)}</th>")
+        ths.append(f"<th dir='rtl' align='center' valign='middle'{w_attr}{w_style}>{_esc_html_dates(h)}</th>")
 
     trs: List[str] = []
     for r_idx, row in enumerate(spec.rows):
@@ -1094,7 +1125,7 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
         for idx, cell in reversed(list(enumerate(padded_row))):
             w_pct = f"{spec.col_widths_pct[idx]}%" if (spec.col_widths_pct and idx < len(spec.col_widths_pct)) else ""
             w_attr = f" width='{w_pct}'" if w_pct else ""
-            tds.append(f"<td align='center' valign='middle'{w_attr} style='text-align:center;vertical-align:middle;{row_bg}'>{_esc_html_dates(cell)}</td>")
+            tds.append(f"<td dir='rtl' align='center' valign='middle'{w_attr} style='text-align:center;vertical-align:middle;{row_bg}'>{_esc_html_dates(cell)}</td>")
         trs.append(f"<tr>{''.join(tds)}</tr>")
 
     table_html = (
@@ -1391,6 +1422,9 @@ def _set_cell_pct_width(cell, pct: float) -> None:
     tcPr.append(tcW)
 
 
+_LTR_WORD_TOKEN_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9\-_.:/]*)")
+
+
 def _write_docx_runs_with_date_isolation(
     paragraph,
     text: Any,
@@ -1399,19 +1433,30 @@ def _write_docx_runs_with_date_isolation(
     size_pt: float = 9.0,
     bold: bool = True,
 ) -> None:
-    """Emit OOXML runs with explicit w:rtl='0' on date/time tokens (zero U+2066..U+2069 invisible chars)."""
+    """Emit OOXML runs with explicit w:rtl='0' on date/time and Latin tokens (zero U+2066..U+2069 invisible chars)."""
     clean_text = isolate_bidi_dates("" if text is None else str(text))
     parts = _DATE_TIME_TOKEN_RE.split(clean_text)
     for part in parts:
         if not part:
             continue
         is_date_seg = bool(_DATE_TIME_TOKEN_RE.fullmatch(part))
-        run = paragraph.add_run(part)
-        _format_persian_run(run, font_name=font_name, size_pt=size_pt, bold=bold)
         if is_date_seg:
+            run = paragraph.add_run(part)
+            _format_persian_run(run, font_name=font_name, size_pt=size_pt, bold=bold)
             rPr = run._r.get_or_add_rPr()
             for old_rtl in rPr.findall(qn("w:rtl")):
                 old_rtl.set(qn("w:val"), "0")
+        else:
+            for sub in _LTR_WORD_TOKEN_RE.split(part):
+                if not sub:
+                    continue
+                is_ltr = bool(_LTR_WORD_TOKEN_RE.fullmatch(sub))
+                run = paragraph.add_run(sub)
+                _format_persian_run(run, font_name=font_name, size_pt=size_pt, bold=bold)
+                if is_ltr:
+                    rPr = run._r.get_or_add_rPr()
+                    for old_rtl in rPr.findall(qn("w:rtl")):
+                        old_rtl.set(qn("w:val"), "0")
 
 
 def _set_table_rtl_and_borders(table, width_pct: int = 5000) -> None:
@@ -1540,7 +1585,7 @@ def export_spec_to_docx(
     sec.page_width = Mm(w_mm)
     sec.page_height = Mm(h_mm)
     sec.top_margin = Mm(9)
-    sec.bottom_margin = Mm(11)
+    sec.bottom_margin = Mm(13)
     sec.right_margin = Mm(9)
     sec.left_margin = Mm(9)
 
@@ -1691,7 +1736,26 @@ def export_spec_to_docx(
         sig_p = doc.add_paragraph()
         sig_p.paragraph_format.space_before = Pt(8)
         sig_tbl = doc.add_table(rows=1, cols=2)
-        _set_table_rtl_and_borders(sig_tbl)
+        sig_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+        tblPr = sig_tbl._tbl.tblPr
+        bidi_v = OxmlElement("w:bidiVisual")
+        tblPr.append(bidi_v)
+        tblBorders = OxmlElement("w:tblBorders")
+        for bname, bval, bsz, bcol in (
+            ("top", "dashed", "6", "333333"),
+            ("left", "none", "0", "auto"),
+            ("bottom", "none", "0", "auto"),
+            ("right", "none", "0", "auto"),
+            ("insideH", "none", "0", "auto"),
+            ("insideV", "none", "0", "auto"),
+        ):
+            bel = OxmlElement(f"w:{bname}")
+            bel.set(qn("w:val"), bval)
+            bel.set(qn("w:sz"), bsz)
+            bel.set(qn("w:space"), "0")
+            bel.set(qn("w:color"), bcol)
+            tblBorders.append(bel)
+        tblPr.append(tblBorders)
         _apply_table_col_grid(sig_tbl, usable_w_mm, [50.0, 50.0])
         sig_tbl.rows[0]._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
         for idx, s_lbl in enumerate(spec.signatures):
