@@ -220,13 +220,13 @@ def test_v510_req03_req04_req05_req06_cart_popup_proforma_and_mode_switch(tmp_pa
         win._stage_batch_item()
         win._stage_batch_item()
         assert len(win._batch_cart_items) == 2
+        win.batch_cart_box.show()
         win.tbl_batch_cart.selectRow(0)
         qapp.processEvents()
-        if win._editing_batch_cart_idx is None:
-            win._on_batch_cart_row_selected()
         assert win._editing_batch_cart_idx == 0
         win._refresh_batch_cart_ui()
         assert win._editing_batch_cart_idx == 0
+        win.batch_cart_box.hide()
 
         # REQ-04: Proforma has cb_pf_status & pr_pf_paid, extra cost after valid_until, & per-item conversion
         assert hasattr(win, "cb_pf_status") and hasattr(win, "pr_pf_paid")
