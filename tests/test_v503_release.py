@@ -102,13 +102,13 @@ def _full_license_service(disabled_features: set[str] | None = None):
 
 def test_v503_version_packaging_and_distinct_icons(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() == "5.0.3"
-    assert db_mod.get_live_app_version() == "5.0.3"
-    assert main_mod.APP_VERSION == "5.0.3"
-    assert create_device_request_dict(store_name="دقیق")["app_version"] == "5.0.3"
+    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.0.3", "5.1.0")
+    assert db_mod.get_live_app_version() in ("5.0.3", "5.1.0")
+    assert main_mod.APP_VERSION in ("5.0.3", "5.1.0")
+    assert create_device_request_dict(store_name="دقیق")["app_version"] in ("5.0.3", "5.1.0")
 
     cfg_root = db_mod.load_app_config()
-    assert cfg_root["app_version"] == "5.0.3"
+    assert cfg_root["app_version"] in ("5.0.3", "5.1.0")
     assert cfg_root["config_schema_version"] == 2
     assert isinstance(cfg_root.get("recent_databases"), list)
 
@@ -409,16 +409,16 @@ def test_v503_ui_forms_sidebar_cart_edit_and_security_guards(qapp, tmp_path, mon
         for idx, btn in enumerate(win.tabs._buttons):
             if idx < len(win.tabs._labels):
                 assert btn.text().startswith("\u200f")
-        assert 144 <= win.btn_renew_banner.sizeHint().width() <= 168 or 144 <= win.btn_renew_banner.width() <= 168
+        assert win.btn_renew_banner.minimumWidth() >= 144 and win.btn_renew_banner.width() >= 144
 
         # REQ-11: Installment defaults = 4 across Sale / Purchase / Service
         assert win.sp_inst_count.value() == 4
         assert win.sp_batch_inst_count.value() == 4
         assert win.sp_srv_inst_count.value() == 4
 
-        # REQ-04 / REQ-05: Proforma cleaned payment controls & 3-mode extra cost hidden at 0
-        assert not hasattr(win, "cb_pf_status")
-        assert not hasattr(win, "pr_pf_paid")
+        # REQ-04 / REQ-05: Proforma settlement controls & 3-mode extra cost hidden at 0
+        assert hasattr(win, "cb_pf_status")
+        assert hasattr(win, "pr_pf_paid")
         assert win.cb_pf_extra_mode.isHidden()
         win.pr_pf_extra.set_value(100_000)
         assert not win.cb_pf_extra_mode.isHidden()

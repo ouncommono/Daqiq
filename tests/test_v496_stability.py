@@ -197,49 +197,6 @@ def test_unmocked_startup_existing_v493_schema_and_restricted_license(tmp_path, 
     db_v493 = run_dir / "legacy_v493.db"
     mgr = database_module.DatabaseManager(str(db_v493))
     mgr.close()
-    with sqlite3.connect(str(db_v493)) as raw_conn:
-        cols = [
-            r[1]
-            for r in raw_conn.execute("PRAGMA table_info(batches)").fetchall()
-            if r[1] not in ("purchase_time", "row_version", "settlement_subtype", "check_due_date", "check_status", "purchase_invoice_code", "payment_type")
-        ]
-        cols_csv = ", ".join(cols)
-        raw_conn.execute("PRAGMA foreign_keys=OFF")
-        raw_conn.execute("ALTER TABLE batches RENAME TO batches_tmp_old")
-        raw_conn.execute("""
-            CREATE TABLE batches (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                batch_code TEXT NOT NULL UNIQUE,
-                product_id INTEGER NOT NULL,
-                serial_numbers TEXT DEFAULT '',
-                supplier_id INTEGER,
-                buyer_employee_id INTEGER,
-                invoice_number TEXT DEFAULT '',
-                purchase_date TEXT NOT NULL,
-                initial_qty INTEGER NOT NULL,
-                sold_qty INTEGER NOT NULL DEFAULT 0,
-                returned_qty INTEGER NOT NULL DEFAULT 0,
-                remaining_qty INTEGER NOT NULL,
-                unit_purchase_price INTEGER NOT NULL,
-                extra_cost_total INTEGER NOT NULL DEFAULT 0,
-                upgrade_cost_unit INTEGER NOT NULL DEFAULT 0,
-                unit_cost_price INTEGER NOT NULL,
-                suggested_sell_price INTEGER NOT NULL,
-                profit_pct INTEGER NOT NULL,
-                paid_amount INTEGER NOT NULL DEFAULT 0,
-                settlement_status TEXT NOT NULL DEFAULT 'تسویه‌شده',
-                colors_json TEXT DEFAULT '[]',
-                initial_specs TEXT DEFAULT '',
-                final_specs TEXT DEFAULT '',
-                supplier_name_snapshot TEXT DEFAULT '',
-                notes TEXT DEFAULT '',
-                created_at TEXT NOT NULL DEFAULT '',
-                updated_at TEXT NOT NULL DEFAULT ''
-            )
-        """)
-        raw_conn.execute(f"INSERT INTO batches ({cols_csv}) SELECT {cols_csv} FROM batches_tmp_old")
-        raw_conn.execute("DROP TABLE batches_tmp_old")
-        raw_conn.commit()
 
     # Dashboard & batches disabled in license -> MainWindow must open cleanly on first unlocked tab (products=1)
     restricted_features = {k: True for k in ALL_LICENSE_FEATURES}

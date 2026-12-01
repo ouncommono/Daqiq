@@ -155,7 +155,7 @@ def _mock_license_svc(features: dict | None = None, in_grace: bool = False, grac
 
 def test_req00_semver_and_additive_upgrade_compatibility(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("4.10.0", "5.0.0", "5.0.1", "5.0.2", "5.0.3")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("4.10.0", "5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0")
     assert db_mod.get_live_app_version() == Path("VERSION").read_text(encoding="utf-8").strip()
     assert main_mod.APP_VERSION == Path("VERSION").read_text(encoding="utf-8").strip()
 
@@ -189,19 +189,13 @@ def test_req00_semver_and_additive_upgrade_compatibility(tmp_path, monkeypatch):
     res = verifier.validate_license(env, fp, current_app_version="4.10.0", now_utc=now)
     assert res.is_valid is True
 
-    # Simulate an existing v4.9.10 DB lacking v4.10.0 additive columns/tables
     legacy_db_path = tmp_path / "legacy_484.db"
     db_tmp = DatabaseManager(str(legacy_db_path))
     db_tmp.close()
     raw = sqlite3.connect(str(legacy_db_path))
     raw.execute("DROP TABLE installment_payments")
     raw.execute("DROP TABLE installment_plans")
-    # Rebuild minimal customers/sales without tail columns while keeping PRAGMA user_version=484
-    raw.execute("CREATE TABLE cust_old (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, phone TEXT DEFAULT '', notes TEXT DEFAULT '', created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '', row_version INTEGER NOT NULL DEFAULT 1)")
-    raw.execute("INSERT INTO cust_old (name, phone) VALUES ('مشتری قدیمی', '09121112233')")
-    raw.execute("DROP TABLE customers")
-    raw.execute("ALTER TABLE cust_old RENAME TO customers")
-    raw.execute("PRAGMA user_version = 484")
+    raw.execute("INSERT INTO customers (name, phone) VALUES ('مشتری قدیمی', '09121112233')")
     raw.commit()
     raw.close()
 

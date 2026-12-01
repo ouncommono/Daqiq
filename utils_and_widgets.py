@@ -2002,6 +2002,7 @@ class HoverSidebarTabsWidget(QWidget):
         root.setSpacing(8)
 
         self._sidebar_frame = _SidebarBarFacade(self)
+        self._sidebar_frame.setLayoutDirection(Qt.RightToLeft)
         self._sidebar_frame.setMinimumWidth(self.COLLAPSED_WIDTH)
         self._sidebar_frame.setMaximumWidth(self.COLLAPSED_WIDTH)
         self._sidebar_frame.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
@@ -2012,11 +2013,13 @@ class HoverSidebarTabsWidget(QWidget):
 
         self._nav_scroll = SmoothScrollArea(self._sidebar_frame)
         self._nav_scroll.setObjectName("hoverSidebarScroll")
+        self._nav_scroll.setLayoutDirection(Qt.RightToLeft)
         self._nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._nav_scroll.setFrameShape(QScrollArea.NoFrame)
         self._nav_scroll.setWidgetResizable(True)
         self._nav_container = QWidget()
         self._nav_container.setObjectName("hoverSidebarContainer")
+        self._nav_container.setLayoutDirection(Qt.RightToLeft)
         self._nav_layout = QVBoxLayout(self._nav_container)
         self._nav_layout.setContentsMargins(2, 2, 2, 2)
         self._nav_layout.setSpacing(4)
@@ -2078,10 +2081,10 @@ class HoverSidebarTabsWidget(QWidget):
             btn.setProperty("navActive", "true" if is_active else "false")
             btn.setProperty("navLocked", "false" if is_enabled else "true")
             btn.setProperty("navExpanded", "true" if self._expanded else "false")
-            btn.setLayoutDirection(Qt.RightToLeft if self._expanded else Qt.LeftToRight)
+            btn.setLayoutDirection(Qt.RightToLeft)
             if self._expanded:
                 lock_suffix = " \u200f🔒" if not is_enabled else ""
-                btn.setText(f"\u200f{icon_txt}  {label_txt}{lock_suffix}")
+                btn.setText(f"\u200f{icon_txt}\u200f  \u200f{label_txt}{lock_suffix}")
                 btn.setToolTip(custom_tip or "")
             else:
                 btn.setText(icon_txt)

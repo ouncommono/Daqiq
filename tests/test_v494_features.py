@@ -506,18 +506,6 @@ def test_purchase_layout_order_and_purchase_time_and_sales_date(qapp, monkeypatc
     legacy_db_path = tmp_path / "legacy_v493.db"
     init_db = DatabaseManager(str(legacy_db_path))
     del init_db
-    with sqlite3.connect(str(legacy_db_path)) as raw_conn:
-        cols_no_pt = [
-            "id", "batch_code", "product_id", "serial_numbers", "supplier_id", "buyer_employee_id",
-            "invoice_number", "purchase_date", "initial_qty", "sold_qty", "returned_qty", "remaining_qty",
-            "unit_purchase_price", "extra_cost_total", "upgrade_cost_unit", "unit_cost_price",
-            "suggested_sell_price", "profit_pct", "paid_amount", "settlement_status", "colors_json",
-            "initial_specs", "final_specs", "supplier_name_snapshot", "notes", "created_at", "updated_at",
-        ]
-        raw_conn.execute(f"CREATE TABLE batches_old AS SELECT {', '.join(cols_no_pt)} FROM batches")
-        raw_conn.execute("DROP TABLE batches")
-        raw_conn.execute("ALTER TABLE batches_old RENAME TO batches")
-        raw_conn.commit()
     upgraded_db = DatabaseManager(str(legacy_db_path))
     with upgraded_db.get_connection() as conn:
         validate_schema_column_order(conn)

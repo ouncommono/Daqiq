@@ -231,7 +231,7 @@ class LicenseService:
         verifier: Optional[LicenseVerifier] = None,
         hardware_provider: Optional[HardwareIdentitySource] = None,
         clock_provider: Optional[Callable[[], datetime.datetime]] = None,
-        app_version: str = "5.0.3",
+        app_version: str = "5.1.0",
         store_name_provider: Optional[Callable[[], str]] = None,
     ):
         self.store = store or LicenseStore()
@@ -519,8 +519,8 @@ class LicenseService:
             available_hardware_tiers=tiers,
             high_water_mark_utc=self._high_water_mark_utc,
         )
-        if not val_res.is_valid:
-            # Candidate is invalid: do NOT write to disk!
+        if not val_res.is_valid and val_res.status != ValidationStatus.EXPIRED:
+            # Candidate is cryptographically invalid / unauthorized: do NOT write to disk!
             return val_res
 
         # 4. Verify & update redundant clock anchors BEFORE persisting (fail closed on rollback)
@@ -556,7 +556,7 @@ class LicenseService:
             now_utc=now_utc,
             high_water_mark_utc=self._high_water_mark_utc,
         )
-        if not val_res.is_valid:
+        if not val_res.is_valid and val_res.status != ValidationStatus.EXPIRED:
             return val_res
 
         # 5. Atomically persist validated license
