@@ -1300,21 +1300,35 @@ class LicenseDialog(QDialog):
         if path:
             self._import_from_path(path)
 
-    def _import_from_path(self, path: str):
-        res = self.service.import_license_file(path)
-        if res.is_valid:
+    def _show_import_result_notice(self, res, invalid_fallback: str, success_msg: str):
+        if res.status == ValidationStatus.EXPIRED:
             self._show_notice(
-                "فعال‌سازی موفق",
-                "لایسنس با موفقیت بررسی و بر روی این سیستم فعال شد.",
-                kind="success",
-            )
-        else:
-            msg = res.message_fa or "فایل لایسنس انتخاب‌شده معتبر نیست."
-            self._show_notice(
-                "خطا در فعال‌سازی",
-                msg,
+                "هشدار انقضای لایسنس",
+                res.message_fa or "این لایسنس معتبر است اما مهلت اعتبار آن به پایان رسیده است؛ محدودیت‌های دسترسی اعمال شد.",
                 kind="warning",
             )
+            return True
+        if res.is_valid and res.in_grace_period:
+            mode_fa = "فقط‌خواندنی (Read-Only)" if str(res.grace_mode or "").lower() == "readonly" else "کامل موقت"
+            self._show_notice(
+                "هشدار دوره ارفاق لایسنس",
+                f"لایسنس ثبت شد اما در دوره ارفاق ({mode_fa}) قرار دارد. لطفاً برای تمدید اقدام کنید.",
+                kind="warning",
+            )
+            return True
+        if res.is_valid:
+            self._show_notice("فعال‌سازی موفق", success_msg, kind="success")
+            return True
+        self._show_notice("خطا در فعال‌سازی", res.message_fa or invalid_fallback, kind="warning")
+        return False
+
+    def _import_from_path(self, path: str):
+        res = self.service.import_license_file(path)
+        self._show_import_result_notice(
+            res,
+            "فایل لایسنس انتخاب‌شده معتبر نیست.",
+            "لایسنس با موفقیت بررسی و بر روی این سیستم فعال شد.",
+        )
         self.refresh_status()
 
     def _apply_token_flow(self):
@@ -1322,21 +1336,13 @@ class LicenseDialog(QDialog):
         if not token:
             return
         res = self.service.import_license_token(token)
-        if res.is_valid:
-            self._show_notice(
-                "فعال‌سازی موفق",
-                "لایسنس با موفقیت بررسی و ثبت شد.",
-                kind="success",
-            )
+        if self._show_import_result_notice(
+            res,
+            "کد واردشده معتبر نیست.",
+            "لایسنس با موفقیت بررسی و ثبت شد.",
+        ):
             self.txt_token.clear()
             self.token_frame.setVisible(False)
-        else:
-            msg = res.message_fa or "کد واردشده معتبر نیست."
-            self._show_notice(
-                "خطا در فعال‌سازی",
-                msg,
-                kind="warning",
-            )
         self.refresh_status()
 
     def _remove_license_flow(self):

@@ -166,7 +166,7 @@ def get_live_app_version() -> str:
                     return text
         except OSError:
             pass
-    return "5.0.3"
+    return "5.1.0"
 
 SQLITE_INTEGER_MIN = -(1 << 63)
 SQLITE_INTEGER_MAX = (1 << 63) - 1
@@ -197,7 +197,7 @@ EXPECTED_SCHEMA_COLUMNS = {
     "checks": ("id", "direction", "ref_type", "ref_id", "invoice_number", "customer_id", "supplier_id", "party_name", "party_phone", "check_number", "amount", "due_date", "status", "cleared_date", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version"),
     "invoice_headers": ("id", "invoice_kind", "invoice_number", "party_id", "party_name", "party_phone", "operator_id", "total_amount", "paid_amount", "settlement_status", "settlement_subtype", "check_due_date", "check_status", "first_installment_paid", "item_count", "invoice_datetime", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version", "extra_cost_total", "extra_cost_mode"),
     "proforma_invoices": ("id", "proforma_number", "customer_id", "customer_name", "customer_phone", "seller_employee_id", "proforma_datetime", "valid_until", "status", "converted_sale_invoice", "total_amount", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version", "extra_cost_total", "payment_type", "settlement_status", "settlement_subtype", "paid_amount", "check_due_date", "check_status", "first_installment_paid", "installment_count", "installment_interval_days", "installment_start_due", "converted_service_invoice", "extra_cost_mode"),
-    "proforma_items": ("id", "proforma_id", "line_no", "product_id", "batch_id", "qty", "suggested_unit_price", "actual_unit_price", "line_total", "serial_number", "warranty_company", "warranty_start", "warranty_months", "warranty_days", "warranty_end", "specifications", "colors_json", "notes", "created_at", "updated_at", "row_version", "item_kind", "service_id", "service_type", "service_name", "side_cost", "extra_cost_share"),
+    "proforma_items": ("id", "proforma_id", "line_no", "product_id", "batch_id", "qty", "suggested_unit_price", "actual_unit_price", "line_total", "serial_number", "warranty_company", "warranty_start", "warranty_months", "warranty_days", "warranty_end", "specifications", "colors_json", "notes", "created_at", "updated_at", "row_version", "item_kind", "service_id", "service_type", "service_name", "side_cost", "extra_cost_share", "settlement_status", "settlement_subtype", "paid_amount", "payment_type", "check_due_date", "check_status"),
 }
 
 def validate_schema_column_order(conn):
@@ -879,6 +879,34 @@ def allocate_extra_cost(total_extra: int, weights, mode: str = "proportional") -
     return shares
 
 
+def resolve_detailed_settlement_subtype(
+    payment_type: str,
+    settlement_status: str,
+    settlement_subtype: str = "",
+    *,
+    is_purchase: bool = False,
+) -> str:
+    """Return canonical Persian settlement label for reports and storage."""
+    ptype = str(payment_type or "").strip().lower()
+    st = str(settlement_status or "").strip()
+    sub = str(settlement_subtype or "").strip()
+    if (
+        ptype == "installment"
+        or st in ("فروش اقساطی", "خرید اقساطی")
+        or sub in ("فروش اقساطی", "خرید اقساطی", "پرداخت اقساطی")
+    ):
+        return "خرید اقساطی" if (is_purchase or st == "خرید اقساطی" or sub == "خرید اقساطی") else "فروش اقساطی"
+    if ptype == "check" or sub == "تسویه چکی":
+        return "تسویه چکی"
+    if st == "تسویه جزئی" or sub == "تسویه جزئی":
+        return "تسویه جزئی"
+    if st in ("تسویه‌نشده", "تسویه نشده"):
+        return "تسویه‌نشده"
+    if ptype == "partial":
+        return "تسویه جزئی"
+    return "تسویه نقدی"
+
+
 def receivable_balance(total_amount, paid_amount, settlement_status):
     """Only partially-settled, installment, or unsettled transactions carry a receivable."""
     status = str(settlement_status or "").strip().replace(" ", "")
@@ -903,12 +931,19 @@ def service_financial_breakdown(service_fee, paid_amount, settlement_status):
 
 def save_app_config(cfg):
     """Write config atomically; preserve the last valid settings file."""
-    temp_path = CONFIG_FILE + ".tmp"
+    temp_path = f"{CONFIG_FILE}.{os.getpid()}.tmp"
     with open(temp_path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(temp_path, CONFIG_FILE)
+    for attempt in range(8):
+        try:
+            os.replace(temp_path, CONFIG_FILE)
+            return
+        except PermissionError:
+            if attempt >= 7:
+                raise
+            time.sleep(0.03 * (attempt + 1))
 
 
 class ManagedConnection(sqlite3.Connection):
@@ -1780,6 +1815,12 @@ class DatabaseManager:
                     service_name TEXT DEFAULT '',
                     side_cost INTEGER NOT NULL DEFAULT 0 CHECK (side_cost >= 0),
                     extra_cost_share INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_share >= 0),
+                    settlement_status TEXT NOT NULL DEFAULT 'تسویه‌شده',
+                    settlement_subtype TEXT NOT NULL DEFAULT 'تسویه نقدی',
+                    paid_amount INTEGER NOT NULL DEFAULT 0 CHECK (paid_amount >= 0),
+                    payment_type TEXT NOT NULL DEFAULT 'cash' CHECK (payment_type IN ('cash', 'check', 'installment', 'partial')),
+                    check_due_date TEXT DEFAULT '',
+                    check_status TEXT DEFAULT '',
                     FOREIGN KEY(proforma_id) REFERENCES proforma_invoices(id) ON DELETE CASCADE,
                     FOREIGN KEY(product_id) REFERENCES products(id),
                     FOREIGN KEY(batch_id) REFERENCES batches(id),
@@ -1787,254 +1828,22 @@ class DatabaseManager:
                 )
             """)
 
-            # Backward-compatible additive upgrade for existing v4 databases (row_version + v4.10.0 additive columns)
-            if existing_tables:
-                for rv_table in ROW_VERSION_TABLES:
-                    if rv_table in existing_tables:
-                        cols_existing = {
-                            row["name"]
-                            for row in conn.execute(f"PRAGMA table_info({rv_table})").fetchall()
-                        }
-                        if "row_version" not in cols_existing:
-                            conn.execute(
-                                f"ALTER TABLE {rv_table} ADD COLUMN row_version INTEGER NOT NULL DEFAULT 1"
-                            )
-                additive_tail_columns = {
-                    "customers": (
-                        ("national_id", "TEXT DEFAULT ''"),
-                        ("address", "TEXT DEFAULT ''"),
-                        ("last_modified_by", "TEXT DEFAULT ''"),
-                        ("last_modified_at", "TEXT DEFAULT ''"),
-                    ),
-                    "batches": (
-                        ("settlement_subtype", "TEXT NOT NULL DEFAULT ''"),
-                        ("check_due_date", "TEXT DEFAULT ''"),
-                        ("check_status", "TEXT DEFAULT ''"),
-                        ("purchase_invoice_code", "TEXT NOT NULL DEFAULT ''"),
-                        ("payment_type", "TEXT NOT NULL DEFAULT 'cash'"),
-                    ),
-                    "sales": (
-                        ("customer_id", "INTEGER REFERENCES customers(id) ON DELETE SET NULL"),
-                        ("payment_type", "TEXT NOT NULL DEFAULT 'cash'"),
-                        ("settlement_subtype", "TEXT NOT NULL DEFAULT ''"),
-                        ("check_due_date", "TEXT DEFAULT ''"),
-                        ("check_status", "TEXT DEFAULT ''"),
-                        ("extra_cost_share", "INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_share >= 0)"),
-                    ),
-                    "service_records": (
-                        ("settlement_subtype", "TEXT NOT NULL DEFAULT ''"),
-                        ("check_due_date", "TEXT DEFAULT ''"),
-                        ("check_status", "TEXT DEFAULT ''"),
-                        ("customer_phone", "TEXT DEFAULT ''"),
-                        ("customer_id", "INTEGER REFERENCES customers(id) ON DELETE SET NULL"),
-                        ("payment_type", "TEXT NOT NULL DEFAULT 'cash'"),
-                        ("extra_cost_share", "INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_share >= 0)"),
-                    ),
-                    "installment_plans": (
-                        ("first_installment_paid", "INTEGER NOT NULL DEFAULT 0 CHECK (first_installment_paid IN (0, 1))"),
-                    ),
-                    "invoice_headers": (
-                        ("extra_cost_total", "INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_total >= 0)"),
-                        ("extra_cost_mode", "TEXT NOT NULL DEFAULT 'proportional'"),
-                    ),
-                    "proforma_invoices": (
-                        ("extra_cost_total", "INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_total >= 0)"),
-                        ("payment_type", "TEXT NOT NULL DEFAULT 'cash'"),
-                        ("settlement_status", "TEXT NOT NULL DEFAULT 'تسویه‌شده'"),
-                        ("settlement_subtype", "TEXT NOT NULL DEFAULT 'تسویه نقدی'"),
-                        ("paid_amount", "INTEGER NOT NULL DEFAULT 0 CHECK (paid_amount >= 0)"),
-                        ("check_due_date", "TEXT DEFAULT ''"),
-                        ("check_status", "TEXT DEFAULT ''"),
-                        ("first_installment_paid", "INTEGER NOT NULL DEFAULT 0 CHECK (first_installment_paid IN (0, 1))"),
-                        ("installment_count", "INTEGER NOT NULL DEFAULT 4 CHECK (installment_count > 0)"),
-                        ("installment_interval_days", "INTEGER NOT NULL DEFAULT 30 CHECK (installment_interval_days > 0)"),
-                        ("installment_start_due", "TEXT DEFAULT ''"),
-                        ("converted_service_invoice", "TEXT DEFAULT ''"),
-                        ("extra_cost_mode", "TEXT NOT NULL DEFAULT 'proportional'"),
-                    ),
-                    "proforma_items": (
-                        ("extra_cost_share", "INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_share >= 0)"),
-                    ),
+            # Targeted additive upgrade for v5.0.3 -> v5.1.0 databases (per-item proforma settlement columns).
+            if existing_tables and "proforma_items" in existing_tables:
+                pfi_cols = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(proforma_items)").fetchall()
                 }
-                for tbl_name, col_defs in additive_tail_columns.items():
-                    if tbl_name in existing_tables:
-                        cols_existing = {
-                            row["name"]
-                            for row in conn.execute(f"PRAGMA table_info({tbl_name})").fetchall()
-                        }
-                        for col_name, col_def in col_defs:
-                            if col_name not in cols_existing:
-                                conn.execute(
-                                    f"ALTER TABLE {tbl_name} ADD COLUMN {col_name} {col_def}"
-                                )
-                # Upgrade sales table CHECK constraint on pre-v5.0.0 databases so payment_type='check' works natively.
-                if "sales" in existing_tables:
-                    sales_ddl_row = conn.execute(
-                        "SELECT sql FROM sqlite_master WHERE type='table' AND name='sales'"
-                    ).fetchone()
-                    sales_ddl = str(sales_ddl_row[0] if sales_ddl_row else "")
-                    if sales_ddl and "'check'" not in sales_ddl:
-                        conn.execute("PRAGMA foreign_keys = OFF")
-                        try:
-                            conn.execute("ALTER TABLE sales RENAME TO _sales_pre_v5")
-                            conn.execute("""
-                                CREATE TABLE sales (
-                                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                                    invoice_number TEXT NOT NULL,
-                                    product_id INTEGER NOT NULL,
-                                    batch_id INTEGER NOT NULL,
-                                    serial_number TEXT DEFAULT '',
-                                    seller_employee_id INTEGER,
-                                    customer_name TEXT DEFAULT '',
-                                    customer_phone TEXT DEFAULT '',
-                                    qty INTEGER NOT NULL CHECK (qty > 0),
-                                    returned_qty INTEGER NOT NULL DEFAULT 0 CHECK (returned_qty >= 0 AND returned_qty <= qty),
-                                    suggested_unit_price INTEGER NOT NULL CHECK (suggested_unit_price >= 0),
-                                    actual_unit_price INTEGER NOT NULL CHECK (actual_unit_price >= 0),
-                                    unit_cost_price INTEGER NOT NULL CHECK (unit_cost_price >= 0),
-                                    unit_discount INTEGER NOT NULL DEFAULT 0 CHECK (unit_discount >= 0),
-                                    total_discount INTEGER NOT NULL DEFAULT 0 CHECK (total_discount >= 0),
-                                    price_Markup_unit INTEGER NOT NULL DEFAULT 0 CHECK (price_Markup_unit >= 0),
-                                    unit_profit INTEGER NOT NULL DEFAULT 0,
-                                    total_profit INTEGER NOT NULL DEFAULT 0,
-                                    total_amount INTEGER NOT NULL CHECK (total_amount >= 0),
-                                    paid_amount INTEGER NOT NULL CHECK (paid_amount >= 0),
-                                    settlement_status TEXT NOT NULL DEFAULT 'تسویه‌شده',
-                                    sale_datetime TEXT NOT NULL,
-                                    warranty_company TEXT DEFAULT '',
-                                    warranty_start TEXT DEFAULT '',
-                                    warranty_months INTEGER NOT NULL DEFAULT 0,
-                                    warranty_days INTEGER NOT NULL DEFAULT 0,
-                                    warranty_end TEXT DEFAULT '',
-                                    specifications TEXT DEFAULT '',
-                                    colors_json TEXT NOT NULL DEFAULT '[]',
-                                    notes TEXT DEFAULT '',
-                                    created_at TEXT NOT NULL DEFAULT '',
-                                    updated_at TEXT NOT NULL DEFAULT '',
-                                    row_version INTEGER NOT NULL DEFAULT 1,
-                                    customer_id INTEGER,
-                                    payment_type TEXT NOT NULL DEFAULT 'cash'
-                                        CHECK (payment_type IN ('cash', 'check', 'installment', 'partial')),
-                                    settlement_subtype TEXT NOT NULL DEFAULT '',
-                                    check_due_date TEXT DEFAULT '',
-                                    check_status TEXT DEFAULT '',
-                                    extra_cost_share INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_share >= 0),
-                                    FOREIGN KEY(product_id) REFERENCES products(id),
-                                    FOREIGN KEY(batch_id) REFERENCES batches(id),
-                                    FOREIGN KEY(seller_employee_id) REFERENCES employees(id),
-                                    FOREIGN KEY(customer_id) REFERENCES customers(id) ON DELETE SET NULL
-                                )
-                            """)
-                            old_sales_cols = {
-                                r["name"] for r in conn.execute("PRAGMA table_info(_sales_pre_v5)").fetchall()
-                            }
-                            common_sales_cols = ", ".join(
-                                col for col in EXPECTED_SCHEMA_COLUMNS["sales"] if col in old_sales_cols
-                            )
-                            conn.execute(f"INSERT INTO sales ({common_sales_cols}) SELECT {common_sales_cols} FROM _sales_pre_v5")
-                            conn.execute("DROP TABLE _sales_pre_v5")
-                        finally:
-                            conn.execute("PRAGMA foreign_keys = ON")
-
-                # Upgrade installment_plans on pre-v5.0.2 databases to support nullable sale_id and service installments.
-                if "installment_plans" in existing_tables:
-                    ip_cols = {
-                        r["name"] for r in conn.execute("PRAGMA table_info(installment_plans)").fetchall()
-                    }
-                    if "service_record_id" not in ip_cols:
-                        conn.execute("PRAGMA foreign_keys = OFF")
-                        try:
-                            conn.execute("ALTER TABLE installment_plans RENAME TO _installment_plans_pre_v502")
-                            conn.execute("""
-                                CREATE TABLE installment_plans (
-                                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                                    sale_id INTEGER UNIQUE,
-                                    customer_id INTEGER,
-                                    total_bill INTEGER NOT NULL CHECK (total_bill >= 0),
-                                    down_payment INTEGER NOT NULL DEFAULT 0 CHECK (down_payment >= 0),
-                                    financed_amount INTEGER NOT NULL CHECK (financed_amount >= 0),
-                                    installment_count INTEGER NOT NULL CHECK (installment_count > 0),
-                                    interval_days INTEGER NOT NULL DEFAULT 30 CHECK (interval_days > 0),
-                                    start_due_date TEXT NOT NULL DEFAULT '',
-                                    status TEXT NOT NULL DEFAULT 'active'
-                                        CHECK (status IN ('active', 'completed', 'cancelled')),
-                                    notes TEXT DEFAULT '',
-                                    last_modified_by TEXT DEFAULT '',
-                                    last_modified_at TEXT DEFAULT '',
-                                    created_at TEXT NOT NULL DEFAULT '',
-                                    updated_at TEXT NOT NULL DEFAULT '',
-                                    row_version INTEGER NOT NULL DEFAULT 1,
-                                    first_installment_paid INTEGER NOT NULL DEFAULT 0 CHECK (first_installment_paid IN (0, 1)),
-                                    ref_type TEXT NOT NULL DEFAULT 'sale' CHECK (ref_type IN ('sale', 'service')),
-                                    service_record_id INTEGER UNIQUE,
-                                    FOREIGN KEY(sale_id) REFERENCES sales(id) ON DELETE CASCADE,
-                                    FOREIGN KEY(customer_id) REFERENCES customers(id) ON DELETE CASCADE,
-                                    FOREIGN KEY(service_record_id) REFERENCES service_records(id) ON DELETE CASCADE
-                                )
-                            """)
-                            common_ip_cols = ", ".join(
-                                col for col in EXPECTED_SCHEMA_COLUMNS["installment_plans"] if col in ip_cols
-                            )
-                            conn.execute(
-                                f"INSERT INTO installment_plans ({common_ip_cols}) SELECT {common_ip_cols} FROM _installment_plans_pre_v502"
-                            )
-                            conn.execute("DROP TABLE _installment_plans_pre_v502")
-                        finally:
-                            conn.execute("PRAGMA foreign_keys = ON")
-
-                # Upgrade proforma_items on pre-v5.0.2 databases to support nullable product_id/batch_id and service lines.
-                if "proforma_items" in existing_tables:
-                    pfi_cols = {
-                        r["name"] for r in conn.execute("PRAGMA table_info(proforma_items)").fetchall()
-                    }
-                    if "item_kind" not in pfi_cols:
-                        conn.execute("PRAGMA foreign_keys = OFF")
-                        try:
-                            conn.execute("ALTER TABLE proforma_items RENAME TO _proforma_items_pre_v502")
-                            conn.execute("""
-                                CREATE TABLE proforma_items (
-                                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                                    proforma_id INTEGER NOT NULL,
-                                    line_no INTEGER NOT NULL DEFAULT 1 CHECK (line_no > 0),
-                                    product_id INTEGER DEFAULT NULL,
-                                    batch_id INTEGER DEFAULT NULL,
-                                    qty INTEGER NOT NULL CHECK (qty > 0),
-                                    suggested_unit_price INTEGER NOT NULL DEFAULT 0 CHECK (suggested_unit_price >= 0),
-                                    actual_unit_price INTEGER NOT NULL CHECK (actual_unit_price >= 0),
-                                    line_total INTEGER NOT NULL CHECK (line_total >= 0),
-                                    serial_number TEXT DEFAULT '',
-                                    warranty_company TEXT DEFAULT '',
-                                    warranty_start TEXT DEFAULT '',
-                                    warranty_months INTEGER NOT NULL DEFAULT 0,
-                                    warranty_days INTEGER NOT NULL DEFAULT 0,
-                                    warranty_end TEXT DEFAULT '',
-                                    specifications TEXT DEFAULT '',
-                                    colors_json TEXT NOT NULL DEFAULT '[]',
-                                    notes TEXT DEFAULT '',
-                                    created_at TEXT NOT NULL DEFAULT '',
-                                    updated_at TEXT NOT NULL DEFAULT '',
-                                    row_version INTEGER NOT NULL DEFAULT 1,
-                                    item_kind TEXT NOT NULL DEFAULT 'product' CHECK (item_kind IN ('product', 'service')),
-                                    service_id INTEGER DEFAULT NULL,
-                                    service_type TEXT DEFAULT '',
-                                    service_name TEXT DEFAULT '',
-                                    side_cost INTEGER NOT NULL DEFAULT 0 CHECK (side_cost >= 0),
-                                    extra_cost_share INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_share >= 0),
-                                    FOREIGN KEY(proforma_id) REFERENCES proforma_invoices(id) ON DELETE CASCADE,
-                                    FOREIGN KEY(product_id) REFERENCES products(id),
-                                    FOREIGN KEY(batch_id) REFERENCES batches(id),
-                                    FOREIGN KEY(service_id) REFERENCES service_catalog(id) ON DELETE SET NULL
-                                )
-                            """)
-                            common_pfi_cols = ", ".join(
-                                col for col in EXPECTED_SCHEMA_COLUMNS["proforma_items"] if col in pfi_cols
-                            )
-                            conn.execute(
-                                f"INSERT INTO proforma_items ({common_pfi_cols}) SELECT {common_pfi_cols} FROM _proforma_items_pre_v502"
-                            )
-                            conn.execute("DROP TABLE _proforma_items_pre_v502")
-                        finally:
-                            conn.execute("PRAGMA foreign_keys = ON")
+                for col_name, col_def in (
+                    ("settlement_status", "TEXT NOT NULL DEFAULT 'تسویه‌شده'"),
+                    ("settlement_subtype", "TEXT NOT NULL DEFAULT 'تسویه نقدی'"),
+                    ("paid_amount", "INTEGER NOT NULL DEFAULT 0 CHECK (paid_amount >= 0)"),
+                    ("payment_type", "TEXT NOT NULL DEFAULT 'cash' CHECK (payment_type IN ('cash', 'check', 'installment', 'partial'))"),
+                    ("check_due_date", "TEXT DEFAULT ''"),
+                    ("check_status", "TEXT DEFAULT ''"),
+                ):
+                    if col_name not in pfi_cols:
+                        conn.execute(f"ALTER TABLE proforma_items ADD COLUMN {col_name} {col_def}")
 
             validate_schema_column_order(conn)
 
@@ -3906,6 +3715,11 @@ class DatabaseManager:
             inv_status = "خرید اقساطی"
         else:
             total_paid_val, inv_status = self._purchase_settlement(total_invoice_bill, paid_amount)
+            if inv_status != "تسویه‌شده" and resolved_payment_type == "cash":
+                resolved_payment_type = "partial"
+        clean_subtype = resolve_detailed_settlement_subtype(
+            resolved_payment_type, inv_status, clean_subtype, is_purchase=True
+        )
 
         def _tx(conn):
             nonlocal supplier_id, invoice_number, p_inv_input
@@ -5044,6 +4858,11 @@ class DatabaseManager:
             else:
                 inv_status = "تسویه جزئی"
                 inv_paid_initial = paid_amount
+        if inv_status != "تسویه‌شده" and resolved_payment_type == "cash":
+            resolved_payment_type = "partial"
+        clean_subtype = resolve_detailed_settlement_subtype(
+            resolved_payment_type, inv_status, clean_subtype, is_purchase=False
+        )
 
         resolved_extra_mode = normalize_extra_cost_mode(extra_cost_mode)
         line_extra_shares = allocate_extra_cost(
@@ -5179,25 +4998,70 @@ class DatabaseManager:
         else:
             final_status = inv_status
 
-        rem_to_alloc = final_paid_total
-        for srow in inserted_sales:
-            if final_paid_total >= total_invoice_amount:
-                l_paid = srow["line_total"]
-                l_status = "تسویه‌شده"
-            elif final_paid_total == 0:
-                l_paid = 0
-                l_status = "فروش اقساطی" if installment_plan else "تسویه‌نشده"
-            else:
-                l_paid = min(srow["line_total"], rem_to_alloc)
-                rem_to_alloc = max(0, rem_to_alloc - l_paid)
-                l_status = (
-                    "تسویه‌شده" if l_paid >= srow["line_total"]
-                    else ("فروش اقساطی" if installment_plan else ("تسویه‌نشده" if l_paid == 0 else "تسویه جزئی"))
+        has_per_item_settlement = (
+            not installment_plan
+            and any(bool(ln.get("_per_item_settlement")) for ln in prepared_lines)
+        )
+        if has_per_item_settlement:
+            final_paid_total = 0
+            for srow, line in zip(inserted_sales, prepared_lines):
+                l_tot = int(srow["line_total"])
+                l_st = str(line.get("settlement_status") or inv_status or "تسویه‌شده").strip()
+                l_pt = str(line.get("payment_type") or resolved_payment_type or "cash").strip().lower()
+                if l_st == "تسویه‌شده" and line.get("paid_amount") is None:
+                    l_paid = l_tot
+                elif l_st == "تسویه‌نشده":
+                    l_paid = 0
+                    if l_pt == "cash":
+                        l_pt = "partial"
+                else:
+                    l_paid = min(l_tot, max(0, int(line.get("paid_amount") or 0)))
+                    if l_paid >= l_tot and l_tot > 0 and l_st != "فروش اقساطی":
+                        l_st = "تسویه‌شده"
+                    elif l_paid == 0 and l_st == "تسویه جزئی":
+                        l_st = "تسویه‌نشده"
+                    if l_st != "تسویه‌شده" and l_pt == "cash":
+                        l_pt = "partial"
+                l_sub = resolve_detailed_settlement_subtype(
+                    l_pt, l_st, str(line.get("settlement_subtype") or clean_subtype), is_purchase=False
                 )
-            conn.execute(
-                "UPDATE sales SET paid_amount=?, settlement_status=? WHERE id=?",
-                (l_paid, l_status, srow["id"]),
+                l_chk_due = str(line.get("check_due_date") or "").strip() if l_pt == "check" else ""
+                l_chk_st = str(line.get("check_status") or "").strip() if l_pt == "check" else ""
+                final_paid_total += l_paid
+                conn.execute(
+                    """UPDATE sales
+                       SET paid_amount=?, settlement_status=?, settlement_subtype=?,
+                           payment_type=?, check_due_date=?, check_status=?
+                       WHERE id=?""",
+                    (l_paid, l_st, l_sub, l_pt, l_chk_due, l_chk_st, srow["id"]),
+                )
+            final_status = (
+                "تسویه‌شده" if final_paid_total >= total_invoice_amount
+                else ("تسویه‌نشده" if final_paid_total == 0 else "تسویه جزئی")
             )
+            clean_subtype = resolve_detailed_settlement_subtype(
+                resolved_payment_type, final_status, clean_subtype, is_purchase=False
+            )
+        else:
+            rem_to_alloc = final_paid_total
+            for srow in inserted_sales:
+                if final_paid_total >= total_invoice_amount:
+                    l_paid = srow["line_total"]
+                    l_status = "تسویه‌شده"
+                elif final_paid_total == 0:
+                    l_paid = 0
+                    l_status = "فروش اقساطی" if installment_plan else "تسویه‌نشده"
+                else:
+                    l_paid = min(srow["line_total"], rem_to_alloc)
+                    rem_to_alloc = max(0, rem_to_alloc - l_paid)
+                    l_status = (
+                        "تسویه‌شده" if l_paid >= srow["line_total"]
+                        else ("فروش اقساطی" if installment_plan else ("تسویه‌نشده" if l_paid == 0 else "تسویه جزئی"))
+                    )
+                conn.execute(
+                    "UPDATE sales SET paid_amount=?, settlement_status=? WHERE id=?",
+                    (l_paid, l_status, srow["id"]),
+                )
 
         if inv_paid_initial > 0 and resolved_payment_type != "check":
             conn.execute(
@@ -6012,6 +5876,11 @@ class DatabaseManager:
                 "تسویه‌شده" if inv_paid_initial >= total_invoice_bill
                 else ("تسویه‌نشده" if inv_paid_initial == 0 else "تسویه جزئی")
             )
+        if inv_status != "تسویه‌شده" and resolved_payment_type == "cash":
+            resolved_payment_type = "partial"
+        clean_subtype = resolve_detailed_settlement_subtype(
+            resolved_payment_type, inv_status, clean_subtype, is_purchase=False
+        )
 
         resolved_extra_mode = normalize_extra_cost_mode(extra_cost_mode)
         srv_extra_shares = allocate_extra_cost(
@@ -6077,33 +5946,81 @@ class DatabaseManager:
         else:
             final_status = inv_status
 
-        rem_paid = final_paid_total
+        has_per_item_srv_settlement = (
+            not installment_plan
+            and any(bool(row_info["line"].get("_per_item_settlement")) for row_info in inserted_rows)
+        )
         total_net_profit = 0
-        for idx_line, row_info in enumerate(inserted_rows):
-            line = row_info["line"]
-            if final_paid_total >= total_invoice_bill:
-                l_paid = line["service_fee"]
-                l_status = "تسویه‌شده"
-            elif final_paid_total == 0:
-                l_paid = 0
-                l_status = "فروش اقساطی" if installment_plan else "تسویه‌نشده"
-            elif final_status == "تسویه‌شده":
-                l_paid = rem_paid if idx_line == len(inserted_rows) - 1 else min(line["service_fee"], rem_paid)
-                rem_paid = max(0, rem_paid - l_paid)
-                l_status = "تسویه‌شده"
-            else:
-                l_paid = min(line["service_fee"], rem_paid)
-                rem_paid = max(0, rem_paid - l_paid)
-                l_status = (
-                    "تسویه‌شده" if l_paid >= line["service_fee"]
-                    else ("فروش اقساطی" if installment_plan else ("تسویه‌نشده" if l_paid == 0 else "تسویه جزئی"))
+        if has_per_item_srv_settlement:
+            final_paid_total = 0
+            for row_info in inserted_rows:
+                line = row_info["line"]
+                l_tot = int(line["service_fee"])
+                l_st = str(line.get("settlement_status") or inv_status or "تسویه‌شده").strip()
+                l_pt = str(line.get("payment_type") or resolved_payment_type or "cash").strip().lower()
+                if l_st == "تسویه‌شده" and line.get("paid_amount") is None:
+                    l_paid = l_tot
+                elif l_st == "تسویه‌نشده":
+                    l_paid = 0
+                    if l_pt == "cash":
+                        l_pt = "partial"
+                else:
+                    l_paid = min(l_tot, max(0, int(line.get("paid_amount") or 0)))
+                    if l_paid >= l_tot and l_tot > 0 and l_st != "فروش اقساطی":
+                        l_st = "تسویه‌شده"
+                    elif l_paid == 0 and l_st == "تسویه جزئی":
+                        l_st = "تسویه‌نشده"
+                    if l_st != "تسویه‌شده" and l_pt == "cash":
+                        l_pt = "partial"
+                l_sub = resolve_detailed_settlement_subtype(
+                    l_pt, l_st, str(line.get("settlement_subtype") or clean_subtype), is_purchase=False
                 )
-            net_profit = self._sqlite_integer(l_paid - line["side_cost"], "سود خالص خدمت")
-            total_net_profit = self._sqlite_integer(total_net_profit + net_profit, "جمع سود خدمات")
-            conn.execute(
-                "UPDATE service_records SET paid_amount=?, net_profit=?, settlement_status=? WHERE id=?",
-                (l_paid, net_profit, l_status, row_info["id"]),
+                l_chk_due = str(line.get("check_due_date") or "").strip() if l_pt == "check" else ""
+                l_chk_st = str(line.get("check_status") or "").strip() if l_pt == "check" else ""
+                final_paid_total += l_paid
+                net_profit = self._sqlite_integer(l_paid - line["side_cost"], "سود خالص خدمت")
+                total_net_profit = self._sqlite_integer(total_net_profit + net_profit, "جمع سود خدمات")
+                conn.execute(
+                    """UPDATE service_records
+                       SET paid_amount=?, net_profit=?, settlement_status=?, settlement_subtype=?,
+                           payment_type=?, check_due_date=?, check_status=?
+                       WHERE id=?""",
+                    (l_paid, net_profit, l_st, l_sub, l_pt, l_chk_due, l_chk_st, row_info["id"]),
+                )
+            final_status = (
+                "تسویه‌شده" if final_paid_total >= total_invoice_bill
+                else ("تسویه‌نشده" if final_paid_total == 0 else "تسویه جزئی")
             )
+            clean_subtype = resolve_detailed_settlement_subtype(
+                resolved_payment_type, final_status, clean_subtype, is_purchase=False
+            )
+        else:
+            rem_paid = final_paid_total
+            for idx_line, row_info in enumerate(inserted_rows):
+                line = row_info["line"]
+                if final_paid_total >= total_invoice_bill:
+                    l_paid = line["service_fee"]
+                    l_status = "تسویه‌شده"
+                elif final_paid_total == 0:
+                    l_paid = 0
+                    l_status = "فروش اقساطی" if installment_plan else "تسویه‌نشده"
+                elif final_status == "تسویه‌شده":
+                    l_paid = rem_paid if idx_line == len(inserted_rows) - 1 else min(line["service_fee"], rem_paid)
+                    rem_paid = max(0, rem_paid - l_paid)
+                    l_status = "تسویه‌شده"
+                else:
+                    l_paid = min(line["service_fee"], rem_paid)
+                    rem_paid = max(0, rem_paid - l_paid)
+                    l_status = (
+                        "تسویه‌شده" if l_paid >= line["service_fee"]
+                        else ("فروش اقساطی" if installment_plan else ("تسویه‌نشده" if l_paid == 0 else "تسویه جزئی"))
+                    )
+                net_profit = self._sqlite_integer(l_paid - line["side_cost"], "سود خالص خدمت")
+                total_net_profit = self._sqlite_integer(total_net_profit + net_profit, "جمع سود خدمات")
+                conn.execute(
+                    "UPDATE service_records SET paid_amount=?, net_profit=?, settlement_status=? WHERE id=?",
+                    (l_paid, net_profit, l_status, row_info["id"]),
+                )
 
         if inv_paid_initial > 0 and resolved_payment_type != "check":
             conn.execute(
@@ -8564,6 +8481,7 @@ class DatabaseManager:
                     "specifications": "",
                     "colors_json": "[]",
                     "notes": str(raw.get("notes") or raw.get("description") or notes or "").strip(),
+                    **self._apply_proforma_item_settlement(raw, line_tot),
                 })
             else:
                 pid = self._batch_integer(raw.get("product_id"), "کالا", minimum=1)
@@ -8594,8 +8512,48 @@ class DatabaseManager:
                     "specifications": str(raw.get("specifications") or ""),
                     "colors_json": json.dumps(self._normalize_color_list(raw.get("colors")) or [], ensure_ascii=False),
                     "notes": str(raw.get("notes") or notes or "").strip(),
+                    **self._apply_proforma_item_settlement(raw, line_tot),
                 })
         return prepared, total_amount
+
+    @staticmethod
+    def _apply_proforma_item_settlement(raw: dict, line_tot: int, default_meta: Optional[dict] = None) -> dict:
+        dm = default_meta or {}
+        st = str(raw.get("settlement_status") or dm.get("settlement_status") or "تسویه‌شده").strip()
+        if st not in ("تسویه‌شده", "تسویه‌نشده", "تسویه جزئی", "فروش اقساطی"):
+            st = "تسویه‌شده"
+        pt = str(raw.get("payment_type") or dm.get("payment_type") or "cash").strip().lower()
+        sub = str(raw.get("settlement_subtype") or dm.get("settlement_subtype") or "").strip()
+        if sub == "تسویه چکی" and st != "فروش اقساطی":
+            pt = "check"
+        elif st == "فروش اقساطی":
+            pt = "installment"
+        elif pt not in ("cash", "check", "installment", "partial"):
+            pt = "cash"
+        raw_paid = raw.get("paid_amount")
+        if st == "تسویه‌نشده":
+            paid = 0
+            if pt == "cash":
+                pt = "partial"
+        elif st == "تسویه‌شده" and raw_paid is None:
+            paid = line_tot
+        else:
+            paid = min(line_tot, max(0, int(raw_paid if raw_paid is not None else (line_tot if st == "تسویه‌شده" else 0))))
+            if st == "تسویه جزئی" and paid == 0:
+                st = "تسویه‌نشده"
+            if st != "تسویه‌شده" and pt == "cash":
+                pt = "partial"
+        resolved_sub = resolve_detailed_settlement_subtype(pt, st, sub, is_purchase=False)
+        chk_due = str(raw.get("check_due_date") or dm.get("check_due_date") or "").strip() if pt == "check" else ""
+        chk_st = str(raw.get("check_status") or dm.get("check_status") or "").strip() if pt == "check" else ""
+        return {
+            "settlement_status": st,
+            "settlement_subtype": resolved_sub,
+            "paid_amount": paid,
+            "payment_type": pt,
+            "check_due_date": chk_due,
+            "check_status": chk_st,
+        }
 
     def _normalize_proforma_payment_meta(
         self,
@@ -8638,7 +8596,7 @@ class DatabaseManager:
             inst_start_due = str(installment_plan.get("start_due_date") or dt_str.split(" ")[0]).strip()
             first_inst_paid = bool(installment_plan.get("first_installment_paid", False))
             st_val = "تسویه‌شده" if paid_val >= total_amount and total_amount > 0 else "فروش اقساطی"
-            clean_sub = ""
+            clean_sub = resolve_detailed_settlement_subtype("installment", st_val, "", is_purchase=False)
         elif ptype == "check":
             paid_val = total_amount
             st_val = "تسویه‌شده"
@@ -8655,16 +8613,15 @@ class DatabaseManager:
                     paid_val = total_amount
                 elif paid_amount is None:
                     paid_val = total_amount
-                if not clean_sub:
-                    clean_sub = "تسویه نقدی"
+                clean_sub = resolve_detailed_settlement_subtype(ptype, st_val, clean_sub, is_purchase=False)
             elif st_val == "تسویه‌نشده":
                 paid_val = 0
-                clean_sub = ""
                 ptype = "partial"
+                clean_sub = resolve_detailed_settlement_subtype(ptype, st_val, "", is_purchase=False)
             else:
                 paid_val = min(total_amount, self._batch_integer(paid_amount or 0, "مبلغ دریافتی"))
-                clean_sub = ""
                 ptype = "partial"
+                clean_sub = resolve_detailed_settlement_subtype(ptype, st_val, "", is_purchase=False)
         return {
             "payment_type": ptype,
             "settlement_status": st_val,
@@ -8781,8 +8738,9 @@ class DatabaseManager:
                         suggested_unit_price, actual_unit_price, line_total,
                         serial_number, warranty_company, warranty_start, warranty_months,
                         warranty_days, warranty_end, specifications, colors_json, notes,
-                        item_kind, service_id, service_type, service_name, side_cost, extra_cost_share
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        item_kind, service_id, service_type, service_name, side_cost, extra_cost_share,
+                        settlement_status, settlement_subtype, paid_amount, payment_type, check_due_date, check_status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         pf_id, line_no, item["product_id"], item["batch_id"], item["qty"],
@@ -8792,6 +8750,8 @@ class DatabaseManager:
                         item["specifications"], item["colors_json"], item["notes"],
                         item["item_kind"], item["service_id"], item["service_type"],
                         item["service_name"], item["side_cost"], int(item.get("extra_cost_share") or 0),
+                        item["settlement_status"], item["settlement_subtype"], int(item["paid_amount"]),
+                        item["payment_type"], item["check_due_date"], item["check_status"],
                     ),
                 )
             self.log_audit(
@@ -8902,8 +8862,9 @@ class DatabaseManager:
                         suggested_unit_price, actual_unit_price, line_total,
                         serial_number, warranty_company, warranty_start, warranty_months,
                         warranty_days, warranty_end, specifications, colors_json, notes,
-                        item_kind, service_id, service_type, service_name, side_cost, extra_cost_share
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        item_kind, service_id, service_type, service_name, side_cost, extra_cost_share,
+                        settlement_status, settlement_subtype, paid_amount, payment_type, check_due_date, check_status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         pf_id, line_no, item["product_id"], item["batch_id"], item["qty"],
@@ -8913,6 +8874,8 @@ class DatabaseManager:
                         item["specifications"], item["colors_json"], item["notes"],
                         item["item_kind"], item["service_id"], item["service_type"],
                         item["service_name"], item["side_cost"], int(item.get("extra_cost_share") or 0),
+                        item["settlement_status"], item["settlement_subtype"], int(item["paid_amount"]),
+                        item["payment_type"], item["check_due_date"], item["check_status"],
                     ),
                 )
             self.log_audit(conn, "ویرایش پیش‌فاکتور", f"شماره: {final_num} | مبلغ کل: {total_amount:,}")
@@ -8991,14 +8954,17 @@ class DatabaseManager:
                         suggested_unit_price, actual_unit_price, line_total,
                         serial_number, warranty_company, warranty_start, warranty_months,
                         warranty_days, warranty_end, specifications, colors_json, notes,
-                        item_kind, service_id, service_type, service_name, side_cost
-                    ) VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, '', '', '', 0, 0, '', '', '[]', ?, 'service', ?, ?, ?, ?)
+                        item_kind, service_id, service_type, service_name, side_cost,
+                        settlement_status, settlement_subtype, paid_amount, payment_type, check_due_date, check_status
+                    ) VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, '', '', '', 0, 0, '', '', '[]', ?, 'service', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         pf_id, next_ln + offset_ln, item["qty"],
                         item["suggested_unit_price"], item["actual_unit_price"], item["line_total"],
                         item["notes"], item["service_id"], item["service_type"],
                         item["service_name"], item["side_cost"],
+                        item["settlement_status"], item["settlement_subtype"], int(item["paid_amount"]),
+                        item["payment_type"], item["check_due_date"], item["check_status"],
                     ),
                 )
             new_tot = self._sqlite_integer(int(pf["total_amount"]) + added_total + hdr_extra_add, "جمع کل پیش‌فاکتور")
@@ -9256,6 +9222,14 @@ class DatabaseManager:
             hdr_extra_mode = normalize_extra_cost_mode(
                 pf["extra_cost_mode"] if "extra_cost_mode" in pf.keys() else "proportional"
             )
+            use_per_item_settlement = (
+                settlement_status is None
+                and paid_amount is None
+                and payment_type is None
+                and installment_plan is None
+                and not eff_inst
+                and any("settlement_status" in pi.keys() for pi in pf_items)
+            )
             product_lines = []
             service_lines = []
             product_subtotal = 0
@@ -9263,6 +9237,20 @@ class DatabaseManager:
             for pi in pf_items:
                 kind = str(pi["item_kind"] or "product").strip().lower()
                 line_tot = int(pi["line_total"])
+                pi_keys = pi.keys()
+                per_item_meta = (
+                    {
+                        "_per_item_settlement": True,
+                        "settlement_status": str(pi["settlement_status"] or eff_settlement),
+                        "settlement_subtype": str(pi["settlement_subtype"] or eff_subtype),
+                        "paid_amount": int(pi["paid_amount"] if pi["paid_amount"] is not None else line_tot),
+                        "payment_type": str(pi["payment_type"] or eff_ptype),
+                        "check_due_date": str(pi["check_due_date"] or clean_chk_due),
+                        "check_status": str(pi["check_status"] or clean_chk_status),
+                    }
+                    if (use_per_item_settlement and "settlement_status" in pi_keys)
+                    else {}
+                )
                 if kind == "service":
                     service_subtotal = self._sqlite_integer(service_subtotal + line_tot, "جمع خدمات پیش‌فاکتور")
                     service_lines.append({
@@ -9272,6 +9260,7 @@ class DatabaseManager:
                         "service_fee": line_tot,
                         "side_cost": int(pi["side_cost"] or 0),
                         "description": str(pi["notes"] or pf["notes"] or "").strip(),
+                        **per_item_meta,
                     })
                 else:
                     product_subtotal = self._sqlite_integer(product_subtotal + line_tot, "جمع کالاهای پیش‌فاکتور")
@@ -9296,6 +9285,7 @@ class DatabaseManager:
                         "warranty_end": str(pi["warranty_end"] or "").strip(),
                         "expected_batch_row_version": None,
                         "notes": str(pi["notes"] or pf["notes"] or "").strip(),
+                        **per_item_meta,
                     })
 
             converted_sale_inv = ""

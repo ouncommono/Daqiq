@@ -3,7 +3,7 @@ import os
 import json
 from datetime import datetime
 import jdatetime
-from database import DatabaseManager
+from database import DatabaseManager, resolve_detailed_settlement_subtype
 from utils_and_widgets import add_jalali_months, normalize_digits, strip_bidi_controls
 
 
@@ -343,9 +343,11 @@ def export_safe_inventory_excel(
                 )
                 else (row["purchase_status"] or "-")
             ),
-            "settlement_subtype": (
-                row["settlement_subtype"]
-                or ("پرداخت اقساطی" if str(row["payment_type"] or "").strip().lower() == "installment" else "تسویه نقدی")
+            "settlement_subtype": resolve_detailed_settlement_subtype(
+                str(row["payment_type"] or ""),
+                str(row["purchase_status"] or ""),
+                str(row["settlement_subtype"] or ""),
+                is_purchase=True,
             ),
             "check_due_date": row["check_due_date"] or "-",
             "purchase_paid_amount": int(row["purchase_paid_amount"] or 0),

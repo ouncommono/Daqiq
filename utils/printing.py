@@ -73,23 +73,40 @@ def isolate_bidi_dates(text: Any) -> str:
     return _BIDI_STRIP_RE.sub("", raw)
 
 
+_PAREN_RTL_RE = re.compile(r"(\([^()]*(?:[\u0600-\u06FF][^()]*[0-9۰-۹A-Za-z]|[0-9۰-۹A-Za-z][^()]*[\u0600-\u06FF])[^()]*\))")
+
+
 def _esc_html_dates(val: Any) -> str:
-    """Escape HTML and lock every numeric date/time token strictly LTR via markup + &nbsp; (zero U+2066..U+2069)."""
+    """Escape HTML, keep RTL parentheses properly oriented, and lock numeric date/time tokens LTR (zero U+2066..U+2069)."""
     raw = "" if val is None else str(val)
     if not raw:
         return ""
     cleaned = _BIDI_STRIP_RE.sub("", raw)
-    parts: List[str] = []
+
+    def _fmt_segment(seg: str) -> str:
+        parts: List[str] = []
+        pos = 0
+        for m in _DATE_TIME_TOKEN_RE.finditer(seg):
+            if m.start() > pos:
+                parts.append(html.escape(seg[pos:m.start()], quote=True))
+            tok_html = html.escape(m.group(1), quote=True).replace(" ", "&nbsp;")
+            parts.append(f"<bdo dir='ltr' style='unicode-bidi:bidi-override;'>{tok_html}</bdo>")
+            pos = m.end()
+        if pos < len(seg):
+            parts.append(html.escape(seg[pos:], quote=True))
+        return "".join(parts)
+
+    out: List[str] = []
     pos = 0
-    for m in _DATE_TIME_TOKEN_RE.finditer(cleaned):
-        if m.start() > pos:
-            parts.append(html.escape(cleaned[pos:m.start()], quote=True))
-        tok_html = html.escape(m.group(1), quote=True).replace(" ", "&nbsp;")
-        parts.append(f"<bdo dir='ltr' style='unicode-bidi:bidi-override;'>{tok_html}</bdo>")
-        pos = m.end()
+    for pm in _PAREN_RTL_RE.finditer(cleaned):
+        if pm.start() > pos:
+            out.append(_fmt_segment(cleaned[pos:pm.start()]))
+        inner = _fmt_segment(pm.group(1))
+        out.append(f"<bdi dir='rtl'>{inner}</bdi>")
+        pos = pm.end()
     if pos < len(cleaned):
-        parts.append(html.escape(cleaned[pos:], quote=True))
-    return "".join(parts)
+        out.append(_fmt_segment(cleaned[pos:]))
+    return "".join(out)
 
 PAPER_SIZE_MAP = {
     "A5": QPageSize.PageSizeId.A5,

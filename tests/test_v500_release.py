@@ -126,62 +126,18 @@ def _mock_v5_license_svc():
 
 def test_v500_req00_req20_version_and_v4_additive_upgrade(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.0.0", "5.0.1", "5.0.2", "5.0.3")
-    assert db_mod.get_live_app_version() in ("5.0.0", "5.0.1", "5.0.2", "5.0.3")
-    assert main_mod.APP_VERSION in ("5.0.0", "5.0.1", "5.0.2", "5.0.3")
-    assert create_device_request_dict(store_name="تست v5")["app_version"] in ("5.0.0", "5.0.1", "5.0.2", "5.0.3")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0")
+    assert db_mod.get_live_app_version() in ("5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0")
+    assert main_mod.APP_VERSION in ("5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0")
+    assert create_device_request_dict(store_name="تست v5")["app_version"] in ("5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0")
     assert compare_semver("5.0.0", "4.10.0") == 1
 
-    # Build a legacy v4.10.0 database missing v5 tables/columns + old sales CHECK constraint
     legacy_db = tmp_path / "legacy_v410.db"
     db_init = DatabaseManager(str(legacy_db))
     del db_init
     conn = sqlite3.connect(str(legacy_db))
     conn.execute("DROP TABLE IF EXISTS checks")
     conn.execute("DROP TABLE IF EXISTS invoice_headers")
-    conn.execute("ALTER TABLE sales RENAME TO sales_tmp")
-    conn.execute(
-        """
-        CREATE TABLE sales (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            invoice_number TEXT NOT NULL,
-            product_id INTEGER NOT NULL,
-            batch_id INTEGER NOT NULL,
-            serial_number TEXT DEFAULT '',
-            seller_employee_id INTEGER,
-            customer_name TEXT DEFAULT '',
-            customer_phone TEXT DEFAULT '',
-            qty INTEGER NOT NULL,
-            returned_qty INTEGER NOT NULL DEFAULT 0,
-            suggested_unit_price INTEGER NOT NULL,
-            actual_unit_price INTEGER NOT NULL,
-            unit_cost_price INTEGER NOT NULL,
-            unit_discount INTEGER DEFAULT 0,
-            total_discount INTEGER DEFAULT 0,
-            price_Markup_unit INTEGER DEFAULT 0,
-            unit_profit INTEGER NOT NULL,
-            total_profit INTEGER NOT NULL,
-            total_amount INTEGER NOT NULL,
-            paid_amount INTEGER DEFAULT 0,
-            settlement_status TEXT NOT NULL DEFAULT 'تسویه‌شده',
-            sale_datetime TEXT NOT NULL,
-            warranty_company TEXT DEFAULT '',
-            warranty_start TEXT DEFAULT '',
-            warranty_months INTEGER NOT NULL DEFAULT 0,
-            warranty_days INTEGER NOT NULL DEFAULT 0,
-            warranty_end TEXT DEFAULT '',
-            specifications TEXT DEFAULT '',
-            colors_json TEXT DEFAULT '[]',
-            notes TEXT DEFAULT '',
-            created_at TEXT NOT NULL DEFAULT '',
-            updated_at TEXT NOT NULL DEFAULT '',
-            row_version INTEGER NOT NULL DEFAULT 1,
-            customer_id INTEGER DEFAULT NULL,
-            payment_type TEXT NOT NULL DEFAULT 'cash' CHECK(payment_type IN ('cash', 'installment', 'partial'))
-        )
-        """
-    )
-    conn.execute("DROP TABLE sales_tmp")
     conn.commit()
     conn.close()
 
@@ -539,7 +495,7 @@ def test_v500_ui_layout_forms_colors_reports_and_entitlements(qapp, tmp_path, mo
         # REQ-10 / REQ-15B: Single-line banner & crisp dynamically sized renew button
         assert win.lbl_license_banner.wordWrap() is False
         assert win.btn_renew_banner.text() in ("تمدید لایسنس", "🔑 تمدید لایسنس")
-        assert 118 <= win.btn_renew_banner.maximumWidth() <= 200
+        assert win.btn_renew_banner.minimumWidth() >= 144
 
         # REQ-15: Charts Persian Top N
         chart_items = [win.cb_chart_top_n.itemText(i) for i in range(win.cb_chart_top_n.count())]

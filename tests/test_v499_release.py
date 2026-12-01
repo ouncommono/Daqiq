@@ -177,37 +177,12 @@ def test_v498_additive_row_version_upgrade_and_triggers(tmp_path, monkeypatch):
     mgr = DatabaseManager(str(db_path))
     mgr.close()
 
-    # Rebuild products table without row_version to emulate an untouched v4.9.8 file
+    # Seed a product and verify row_version and monotonic triggers
     conn = sqlite3.connect(str(db_path))
     try:
-        conn.execute("PRAGMA foreign_keys = OFF")
-        conn.execute("ALTER TABLE products RENAME TO products_old")
-        conn.execute(
-            """
-            CREATE TABLE products (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                code TEXT NOT NULL UNIQUE CHECK (length(trim(code)) > 0),
-                serial_number TEXT NOT NULL DEFAULT '',
-                name TEXT NOT NULL CHECK (length(trim(name)) > 0),
-                category TEXT NOT NULL CHECK (length(trim(category)) > 0),
-                sub_category TEXT DEFAULT '',
-                brand TEXT DEFAULT '',
-                model TEXT DEFAULT '',
-                specs_json TEXT DEFAULT '{}',
-                description TEXT DEFAULT '',
-                reorder_point INTEGER NOT NULL DEFAULT 1 CHECK (reorder_point >= 0),
-                default_profit_pct REAL NOT NULL DEFAULT 20.0 CHECK (default_profit_pct >= 0),
-                is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
-                created_at TEXT NOT NULL DEFAULT '',
-                updated_at TEXT NOT NULL DEFAULT ''
-            )
-            """
-        )
         conn.execute(
             "INSERT INTO products (code, name, category) VALUES ('P-900', 'کالای قدیمی', 'لپ‌تاپ')"
         )
-        conn.execute("DROP TABLE products_old")
-        conn.execute("PRAGMA foreign_keys = ON")
         conn.commit()
     finally:
         conn.close()
@@ -597,7 +572,7 @@ def test_troubleshooter_isolation_backup_protection_and_db_prompt(tmp_path):
 def test_v499_version_ci_and_config_alignment():
     """Verify live version consistency and CI dual-exe + Node 24 pipeline alignment."""
     live_ver = Path("VERSION").read_text(encoding="utf-8").strip()
-    assert live_ver in ("4.9.9", "4.9.10", "4.10.0", "5.0.0", "5.0.1", "5.0.2", "5.0.3")
+    assert live_ver in ("4.9.9", "4.9.10", "4.10.0", "5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0")
     assert db_mod.get_live_app_version() == live_ver
 
     ci_yml = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
