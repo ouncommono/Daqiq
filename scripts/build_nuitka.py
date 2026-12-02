@@ -16,7 +16,7 @@ from pathlib import Path
 
 
 def _to_pe_version_4part(version: str) -> str:
-    """Normalize SemVer (e.g. '5.1.2' or '5.1.2.0') into a Windows 4-part PE version."""
+    """Normalize SemVer (e.g. '5.1.3' or '5.1.3.0') into a Windows 4-part PE version."""
     import re
     nums = [int(x) for x in re.findall(r"\d+", str(version or ""))[:4]]
     while len(nums) < 4:
@@ -29,7 +29,7 @@ def get_version(repo_root: Path) -> str:
     v_path = repo_root / "VERSION"
     if v_path.is_file():
         return v_path.read_text(encoding="utf-8").strip()
-    return "5.1.2"
+    return "5.1.3"
 
 
 def compute_sha256(file_path: Path) -> str:

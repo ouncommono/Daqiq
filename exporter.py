@@ -336,14 +336,7 @@ def export_safe_inventory_excel(
             "sold_qty": int(row["sold_qty"] or 0),
             "returned_qty": int(row["returned_qty"] or 0),
             "stock": int(row["remaining_qty"] or 0),
-            "purchase_status": (
-                "خرید اقساطی"
-                if (
-                    str(row["payment_type"] or "").strip().lower() == "installment"
-                    and str(row["purchase_status"] or "").strip() != "تسویه‌شده"
-                )
-                else (row["purchase_status"] or "-")
-            ),
+            "purchase_status": row["purchase_status"] or "-",
             "settlement_subtype": resolve_detailed_settlement_subtype(
                 str(row["payment_type"] or ""),
                 str(row["purchase_status"] or ""),

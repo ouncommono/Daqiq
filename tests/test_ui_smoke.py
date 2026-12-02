@@ -50,11 +50,11 @@ def test_main_window_builds_with_empty_database(tmp_path, monkeypatch, qapp):
         assert window.tabs.tabText(window.tabs.count() - 1).endswith("تنظیمات")
         assert window.lbl_app_version.text() in ("دقیق | نسخه برنامه: 4.8.4", f"دقیق | نسخه برنامه: {main_module.APP_VERSION}")
         assert [window.catalog_tabs.tabText(i) for i in range(window.catalog_tabs.count())] == [
-            "مدیریت کالاها",
-            "مدیریت خدمات",
-            "تنظیمات خروجی موجودی همکار",
-            "تنظیمات خروجی اکسل گزارش‌ها",
-            "مدیریت سطوح دسترسی",
+            "📦 مدیریت کالاها",
+            "🛠️ مدیریت خدمات",
+            "📊 تنظیمات خروجی موجودی همکار",
+            "📑 تنظیمات خروجی اکسل گزارش‌ها",
+            "🔐 مدیریت سطوح دسترسی",
         ]
         assert len(window.inventory_export_column_checks) == 34
         for key in ("code", "batch_code", "category", "subcategory", "brand_model", "specs"):
@@ -1172,8 +1172,7 @@ def test_catalog_settings_recovers_product_subcategories_and_filters_feature_sco
         assert window.ed_subcategory_caption.text() == "نوع قطعه"
         window.ed_subcategory_caption.setText("نوع قطعه جدید")
         window._save_subcategory_caption()
-        saved_labels = json.loads(manager.get_setting("subcategory_field_labels", "{}"))
-        assert saved_labels["قطعات"] == "نوع قطعه جدید"
+        assert window._subcategory_labels_draft["قطعات"] == "نوع قطعه جدید"
 
         cpu_index = window.cb_cfg_attribute_subcategory.findData("پردازنده (CPU)")
         gpu_index = window.cb_cfg_attribute_subcategory.findData("کارت گرافیک (Graphic Card)")
@@ -1751,8 +1750,7 @@ def test_settings_catalog_synchronizes_builtin_and_saved_product_features(
 
         window.ed_subcategory_caption.setText("نوع دستگاه آزمایشی")
         window._add_or_rename_catalog_subcategory()
-        saved_labels = json.loads(manager.get_setting("subcategory_field_labels", "{}"))
-        assert saved_labels[mon_cat] == "نوع دستگاه آزمایشی"
+        assert window._subcategory_labels_draft[mon_cat] == "نوع دستگاه آزمایشی"
     finally:
         window.close()
         qapp.processEvents()
