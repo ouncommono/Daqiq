@@ -167,7 +167,7 @@ def get_live_app_version() -> str:
                     return text
         except OSError:
             pass
-    return "5.1.3"
+    return "5.1.4"
 
 SQLITE_INTEGER_MIN = -(1 << 63)
 SQLITE_INTEGER_MAX = (1 << 63) - 1

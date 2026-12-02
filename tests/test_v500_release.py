@@ -126,10 +126,10 @@ def _mock_v5_license_svc():
 
 def test_v500_req00_req20_version_and_v4_additive_upgrade(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3")
-    assert db_mod.get_live_app_version() in ("5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3")
-    assert main_mod.APP_VERSION in ("5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3")
-    assert create_device_request_dict(store_name="تست v5")["app_version"] in ("5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert db_mod.get_live_app_version() in ("5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert main_mod.APP_VERSION in ("5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert create_device_request_dict(store_name="تست v5")["app_version"] in ("5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
     assert compare_semver("5.0.0", "4.10.0") == 1
 
     legacy_db = tmp_path / "legacy_v410.db"

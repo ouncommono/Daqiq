@@ -48,11 +48,14 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QScrollArea,
     QTableWidget,
+    QTableWidgetItem,
     QListWidget,
     QAbstractItemView,
     QFrame,
     QStackedWidget,
     QToolButton,
+    QCheckBox,
+    QDialogButtonBox,
 )
 from PySide6.QtCore import (
     Qt,
@@ -80,6 +83,9 @@ def _qt_is_valid(obj) -> bool:
         return bool(shiboken6.isValid(obj))
     except Exception:
         return True
+
+
+qt_is_valid = _qt_is_valid
 
 
 def resolve_active_dark_theme(parent=None, db=None, default: bool = False) -> bool:
@@ -470,12 +476,14 @@ def add_jalali_days(start_date_str: str, days: int, cal_type: str | None = None)
 
 def _animate_scrollbar(owner, scrollbar, amount):
     """Accumulate successive wheel ticks against the pending animation target."""
+    if not _qt_is_valid(owner) or not _qt_is_valid(scrollbar):
+        return False
     if not amount or scrollbar.maximum() <= scrollbar.minimum():
         return False
 
     animation = getattr(owner, "_wheel_animation", None)
     base_value = scrollbar.value()
-    if animation is not None and animation.state() == QAbstractAnimation.Running:
+    if _qt_is_valid(animation) and animation.state() == QAbstractAnimation.Running:
         try:
             base_value = int(animation.endValue())
         except (TypeError, ValueError):
@@ -486,14 +494,14 @@ def _animate_scrollbar(owner, scrollbar, amount):
         min(scrollbar.maximum(), base_value - int(amount)),
     )
     if target == scrollbar.value():
-        if animation is not None and animation.state() == QAbstractAnimation.Running:
+        if _qt_is_valid(animation) and animation.state() == QAbstractAnimation.Running:
             animation.stop()
         return True
 
-    if animation is not None:
+    if _qt_is_valid(animation):
         animation.stop()
         animation.deleteLater()
-        owner._wheel_animation = None
+    owner._wheel_animation = None
 
     animation = QPropertyAnimation(scrollbar, b"value", owner)
     animation.setDuration(180)
@@ -502,9 +510,10 @@ def _animate_scrollbar(owner, scrollbar, amount):
     animation.setEndValue(target)
 
     def release_animation():
-        if getattr(owner, "_wheel_animation", None) is animation:
+        if _qt_is_valid(owner) and getattr(owner, "_wheel_animation", None) is animation:
             owner._wheel_animation = None
-        animation.deleteLater()
+        if _qt_is_valid(animation):
+            animation.deleteLater()
 
     animation.finished.connect(release_animation)
     owner._wheel_animation = animation
@@ -2249,3 +2258,322 @@ def apply_interactive_cursors(root_widget: QWidget):
             tb.setCursor(Qt.PointingHandCursor)
     except Exception:
         pass
+
+
+class SettlementConfigDialog(QDialog):
+    """Dedicated Light/Dark-aware RTL pop-up for configuring settlement status, payment method(s), and paid amount."""
+
+    def __init__(
+        self,
+        db,
+        *,
+        total_amount: int = 0,
+        settlement_status: str = "تسویه‌شده",
+        settlement_subtype: str = "تسویه نقدی",
+        paid_amount: int = 0,
+        check_due_date: str = "",
+        check_status: str = "pending",
+        installment_count: int = 4,
+        installment_interval: int = 30,
+        installment_start: str = "",
+        first_installment_paid: bool = True,
+        checks_list: list | None = None,
+        split_breakdown: dict | None = None,
+        is_purchase: bool = False,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.db = db
+        self.total_amount = max(0, int(total_amount or 0))
+        self.is_purchase = bool(is_purchase)
+        self.setLayoutDirection(Qt.RightToLeft)
+        self.setWindowTitle("تنظیم وضعیت تسویه و مبلغ پرداخت‌شده")
+        self.setMinimumWidth(640)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 12)
+        root.setSpacing(10)
+
+        hdr = QLabel(
+            f"مبلغ کل فاکتور: {self.total_amount:,} تومان"
+        )
+        hdr.setAlignment(Qt.AlignCenter)
+        hdr.setStyleSheet("font-weight: bold; font-size: 13px; padding: 6px;")
+        root.addWidget(hdr)
+
+        top_grid = QGridLayout()
+        top_grid.setSpacing(8)
+        self.cb_status = QComboBox()
+        self.cb_status.addItems(["تسویه‌شده", "تسویه جزئی", "تسویه‌نشده"])
+        st_clean = str(settlement_status or "تسویه‌شده").strip()
+        if st_clean in ("خرید اقساطی", "فروش اقساطی"):
+            st_clean = "تسویه جزئی" if int(paid_amount or 0) < self.total_amount else "تسویه‌شده"
+        idx_st = self.cb_status.findText(st_clean)
+        self.cb_status.setCurrentIndex(idx_st if idx_st >= 0 else 0)
+
+        self.cb_method = QComboBox()
+        self.cb_method.addItems(["تسویه نقدی", "تسویه چکی", "تسویه اقساطی", "ترکیبی (چندروشی)"])
+        sub_clean = str(settlement_subtype or "تسویه نقدی").strip()
+        if "ترکیب" in sub_clean or split_breakdown:
+            sub_clean = "ترکیبی (چندروشی)"
+        elif "چک" in sub_clean:
+            sub_clean = "تسویه چکی"
+        elif "اقساط" in sub_clean:
+            sub_clean = "تسویه اقساطی"
+        else:
+            sub_clean = "تسویه نقدی"
+        idx_m = self.cb_method.findText(sub_clean)
+        self.cb_method.setCurrentIndex(idx_m if idx_m >= 0 else 0)
+
+        self.pr_paid = PriceInput(self.db)
+        self.pr_paid.set_value(max(0, int(paid_amount or 0)))
+
+        top_grid.addWidget(QLabel("وضعیت تسویه:"), 0, 0)
+        top_grid.addWidget(self.cb_status, 0, 1)
+        top_grid.addWidget(QLabel("نوع / روش پرداخت:"), 0, 2)
+        top_grid.addWidget(self.cb_method, 0, 3)
+        top_grid.addWidget(QLabel("مبلغ پرداخت‌شده (تومان):"), 1, 0)
+        top_grid.addWidget(self.pr_paid, 1, 1)
+
+        quick_wrap = QHBoxLayout()
+        btn_full = QPushButton("تسویه کامل")
+        btn_full.setObjectName("btnSecondary")
+        btn_full.clicked.connect(lambda: self.pr_paid.set_value(self.total_amount))
+        btn_half = QPushButton("۵۰٪")
+        btn_half.setObjectName("btnSecondary")
+        btn_half.clicked.connect(lambda: self.pr_paid.set_value(self.total_amount // 2))
+        btn_zero = QPushButton("صفر")
+        btn_zero.setObjectName("btnSecondary")
+        btn_zero.clicked.connect(lambda: self.pr_paid.set_value(0))
+        quick_wrap.addWidget(btn_full)
+        quick_wrap.addWidget(btn_half)
+        quick_wrap.addWidget(btn_zero)
+        top_grid.addLayout(quick_wrap, 1, 2, 1, 2)
+        root.addLayout(top_grid)
+
+        # Check panel (single + multi-check list)
+        self.gb_check = QGroupBox("جزئیات پرداخت چکی (تکی یا چندچکی)")
+        chk_v = QVBoxLayout(self.gb_check)
+        chk_top = QHBoxLayout()
+        self.dt_chk_due = JalaliDateEdit(default_today=True)
+        if check_due_date:
+            self.dt_chk_due.set_date(check_due_date)
+        self.cb_chk_status = QComboBox()
+        for lbl_c, code_c in (("در انتظار وصول", "pending"), ("وصول شده", "cleared"), ("برگشتی", "bounced")):
+            self.cb_chk_status.addItem(lbl_c, code_c)
+        idx_cs = self.cb_chk_status.findData(check_status or "pending")
+        if idx_cs >= 0:
+            self.cb_chk_status.setCurrentIndex(idx_cs)
+        self.pr_chk_add_amt = PriceInput(self.db)
+        self.pr_chk_add_amt.set_value(max(0, self.total_amount - int(paid_amount or 0)) or self.total_amount)
+        btn_add_chk = QPushButton("➕ افزودن فقره چک")
+        btn_add_chk.setObjectName("btnSecondary")
+        btn_add_chk.clicked.connect(self._add_check_row)
+        chk_top.addWidget(QLabel("سررسید:"))
+        chk_top.addWidget(self.dt_chk_due)
+        chk_top.addWidget(QLabel("وضعیت:"))
+        chk_top.addWidget(self.cb_chk_status)
+        chk_top.addWidget(QLabel("مبلغ چک:"))
+        chk_top.addWidget(self.pr_chk_add_amt)
+        chk_top.addWidget(btn_add_chk)
+        chk_v.addLayout(chk_top)
+
+        self.tbl_checks = QTableWidget(0, 3)
+        self.tbl_checks.setHorizontalHeaderLabels(["سررسید چک", "مبلغ (تومان)", "وضعیت"])
+        self.tbl_checks.setMaximumHeight(120)
+        self.tbl_checks.horizontalHeader().setStretchLastSection(True)
+        chk_v.addWidget(self.tbl_checks)
+        self._checks_data = list(checks_list or [])
+        self._refresh_checks_table()
+        root.addWidget(self.gb_check)
+
+        # Installment panel
+        self.gb_inst = QGroupBox("برنامه اقساط")
+        inst_g = QGridLayout(self.gb_inst)
+        self.sp_inst_count = QSpinBox()
+        self.sp_inst_count.setRange(1, 60)
+        self.sp_inst_count.setValue(max(1, int(installment_count or 4)))
+        self.sp_inst_interval = QSpinBox()
+        self.sp_inst_interval.setRange(1, 365)
+        self.sp_inst_interval.setValue(max(1, int(installment_interval or 30)))
+        self.dt_inst_start = JalaliDateEdit(default_today=True)
+        if installment_start:
+            self.dt_inst_start.set_date(installment_start)
+        self.chk_first_paid = QCheckBox(
+            "قسط اول پرداخت شد" if self.is_purchase else "قسط اول دریافت شد"
+        )
+        self.chk_first_paid.setChecked(bool(first_installment_paid))
+        self.lbl_inst_preview = QLabel("")
+        inst_g.addWidget(QLabel("تعداد اقساط:"), 0, 0)
+        inst_g.addWidget(self.sp_inst_count, 0, 1)
+        inst_g.addWidget(QLabel("فاصله (روز):"), 0, 2)
+        inst_g.addWidget(self.sp_inst_interval, 0, 3)
+        inst_g.addWidget(QLabel("شروع سررسید:"), 1, 0)
+        inst_g.addWidget(self.dt_inst_start, 1, 1)
+        inst_g.addWidget(self.chk_first_paid, 1, 2, 1, 2)
+        inst_g.addWidget(self.lbl_inst_preview, 2, 0, 1, 4)
+        root.addWidget(self.gb_inst)
+
+        # Split / mixed payment panel
+        self.gb_split = QGroupBox("پرداخت ترکیبی (تفکیک نقدی / چکی / اقساطی)")
+        sp_g = QGridLayout(self.gb_split)
+        sb = dict(split_breakdown or {})
+        self.pr_split_cash = PriceInput(self.db)
+        self.pr_split_cash.set_value(int(sb.get("cash") or 0))
+        self.pr_split_check = PriceInput(self.db)
+        self.pr_split_check.set_value(int(sb.get("check") or 0))
+        self.pr_split_inst = PriceInput(self.db)
+        self.pr_split_inst.set_value(int(sb.get("installment") or 0))
+        sp_g.addWidget(QLabel("سهم نقدی:"), 0, 0)
+        sp_g.addWidget(self.pr_split_cash, 0, 1)
+        sp_g.addWidget(QLabel("سهم چکی:"), 0, 2)
+        sp_g.addWidget(self.pr_split_check, 0, 3)
+        sp_g.addWidget(QLabel("سهم اقساطی:"), 1, 0)
+        sp_g.addWidget(self.pr_split_inst, 1, 1)
+        root.addWidget(self.gb_split)
+
+        self.lbl_live_summary = QLabel("")
+        self.lbl_live_summary.setAlignment(Qt.AlignCenter)
+        self.lbl_live_summary.setStyleSheet("font-weight: bold; padding: 6px;")
+        root.addWidget(self.lbl_live_summary)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.button(QDialogButtonBox.Ok).setText("تأیید و اعمال")
+        btns.button(QDialogButtonBox.Cancel).setText("انصراف")
+        btns.setCenterButtons(True)
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        root.addWidget(btns)
+
+        self.cb_status.currentTextChanged.connect(self._sync_ui)
+        self.cb_method.currentTextChanged.connect(self._sync_ui)
+        self.pr_paid.valueChanged.connect(self._update_summary)
+        self.sp_inst_count.valueChanged.connect(self._update_summary)
+        self.chk_first_paid.toggled.connect(self._update_summary)
+        for p_w in (self.pr_split_cash, self.pr_split_check, self.pr_split_inst):
+            p_w.valueChanged.connect(self._on_split_changed)
+
+        self._sync_ui()
+        apply_dialog_theme(self, parent=parent)
+
+    def _add_check_row(self):
+        amt = self.pr_chk_add_amt.get_value()
+        if amt <= 0:
+            return
+        self._checks_data.append({
+            "due_date": self.dt_chk_due.get_date(),
+            "amount": amt,
+            "status": self.cb_chk_status.currentData() or "pending",
+            "status_label": self.cb_chk_status.currentText(),
+        })
+        self._refresh_checks_table()
+        self._update_summary()
+
+    def _refresh_checks_table(self):
+        self.tbl_checks.setRowCount(len(self._checks_data))
+        for r, item in enumerate(self._checks_data):
+            self.tbl_checks.setItem(r, 0, QTableWidgetItem(str(item.get("due_date") or "-")))
+            self.tbl_checks.setItem(r, 1, QTableWidgetItem(f"{int(item.get('amount') or 0):,}"))
+            self.tbl_checks.setItem(r, 2, QTableWidgetItem(str(item.get("status_label") or item.get("status") or "-")))
+
+    def _on_split_changed(self):
+        if self.cb_method.currentText().strip() == "ترکیبی (چندروشی)":
+            cash_v = self.pr_split_cash.get_value()
+            chk_v = self.pr_split_check.get_value()
+            self.pr_paid.blockSignals(True)
+            self.pr_paid.set_value(cash_v + chk_v)
+            self.pr_paid.blockSignals(False)
+            self._update_summary()
+
+    def _sync_ui(self, *_):
+        st = self.cb_status.currentText().strip()
+        unsettled = st.startswith("تسویه‌نشده")
+        self.cb_method.setVisible(not unsettled)
+        self.pr_paid.setEnabled(not unsettled)
+        method = self.cb_method.currentText().strip() if not unsettled else ""
+        if unsettled:
+            self.pr_paid.blockSignals(True)
+            self.pr_paid.set_value(0)
+            self.pr_paid.blockSignals(False)
+        elif st == "تسویه‌شده" and method == "تسویه نقدی" and self.pr_paid.get_value() == 0:
+            self.pr_paid.blockSignals(True)
+            self.pr_paid.set_value(self.total_amount)
+            self.pr_paid.blockSignals(False)
+        self.gb_check.setVisible((not unsettled) and method in ("تسویه چکی", "ترکیبی (چندروشی)"))
+        self.gb_inst.setVisible((not unsettled) and method in ("تسویه اقساطی", "ترکیبی (چندروشی)"))
+        self.gb_split.setVisible((not unsettled) and method == "ترکیبی (چندروشی)")
+        self._update_summary()
+
+    def _update_summary(self, *_):
+        st = self.cb_status.currentText().strip()
+        method = self.cb_method.currentText().strip()
+        paid = 0 if st.startswith("تسویه‌نشده") else self.pr_paid.get_value()
+        rem = max(0, self.total_amount - paid)
+        if self.gb_inst.isVisible():
+            cnt = max(1, int(self.sp_inst_count.value()))
+            financed = rem if self.cb_method.currentText().strip() != "ترکیبی (چندروشی)" else self.pr_split_inst.get_value()
+            base_a, extra_a = divmod(financed, cnt)
+            self.lbl_inst_preview.setText(
+                f"مبلغ تقسیط: {financed:,} ت | {cnt} قسط × {base_a:,} ت" + (f" (+{extra_a:,} ت قسط آخر)" if extra_a else "")
+            )
+        if st.startswith("تسویه‌نشده"):
+            self.lbl_live_summary.setText(f"وضعیت: تسویه‌نشده | بدهی/مانده: {self.total_amount:,} تومان")
+        elif st == "تسویه جزئی":
+            self.lbl_live_summary.setText(f"وضعیت: {st} ({method}) | پرداختی: {paid:,} ت | مانده: {rem:,} ت")
+        else:
+            adj = paid - self.total_amount
+            adj_txt = f" | تعدیل: {adj:+,} ت" if adj != 0 and paid > 0 else ""
+            self.lbl_live_summary.setText(f"وضعیت: {st} — {method} | پرداختی: {paid:,} ت{adj_txt}")
+
+    def get_result(self) -> dict:
+        st = self.cb_status.currentText().strip()
+        unsettled = st.startswith("تسویه‌نشده")
+        method = self.cb_method.currentText().strip() if not unsettled else ""
+        paid = 0 if unsettled else self.pr_paid.get_value()
+        if unsettled:
+            ptype = "partial"
+            sub = ""
+        elif method == "تسویه چکی":
+            ptype = "check"
+            sub = "تسویه چکی"
+        elif method == "تسویه اقساطی":
+            ptype = "installment"
+            sub = "تسویه اقساطی"
+        elif method == "ترکیبی (چندروشی)":
+            parts = []
+            if self.pr_split_cash.get_value() > 0:
+                parts.append("نقدی")
+            if self.pr_split_check.get_value() > 0 or self._checks_data:
+                parts.append("چکی")
+            if self.pr_split_inst.get_value() > 0:
+                parts.append("اقساطی")
+            ptype = "installment" if self.pr_split_inst.get_value() > 0 else ("check" if (self.pr_split_check.get_value() > 0 or self._checks_data) else "partial")
+            sub = f"ترکیبی ({' + '.join(parts)})" if parts else "تسویه نقدی"
+        else:
+            ptype = "partial" if st == "تسویه جزئی" else "cash"
+            sub = "تسویه نقدی"
+        inst_plan = None
+        if (not unsettled) and method in ("تسویه اقساطی", "ترکیبی (چندروشی)"):
+            inst_plan = {
+                "down_payment": paid,
+                "count": int(self.sp_inst_count.value()),
+                "interval_days": int(self.sp_inst_interval.value()),
+                "start_due_date": self.dt_inst_start.get_date(),
+                "first_installment_paid": bool(self.chk_first_paid.isChecked()),
+            }
+        return {
+            "settlement_status": st,
+            "settlement_subtype": sub,
+            "paid_amount": paid,
+            "payment_type": ptype,
+            "check_due_date": self.dt_chk_due.get_date() if self.gb_check.isVisible() else "",
+            "check_status": (self.cb_chk_status.currentData() or "pending") if self.gb_check.isVisible() else "",
+            "checks": list(self._checks_data),
+            "installment_plan": inst_plan,
+            "split_breakdown": {
+                "cash": self.pr_split_cash.get_value(),
+                "check": self.pr_split_check.get_value(),
+                "installment": self.pr_split_inst.get_value(),
+            } if method == "ترکیبی (چندروشی)" else {},
+            "summary_text": self.lbl_live_summary.text(),
+        }

@@ -93,6 +93,9 @@ from utils_and_widgets import (
     resolve_active_dark_theme,
     build_theme_palette,
     apply_dialog_theme,
+    _qt_is_valid,
+    qt_is_valid,
+    SettlementConfigDialog,
 )
 from exporter import (
     export_safe_inventory_excel,
@@ -102,6 +105,7 @@ from exporter import (
 )
 from utils.printing import (
     PrintPreviewDialog,
+    build_proforma_invoice_spec,
     build_purchase_voucher_html,
     build_purchase_voucher_spec,
     build_sales_invoice_html,
@@ -146,7 +150,7 @@ def _load_app_version() -> str:
                         return ver
             except Exception:
                 pass
-    return "5.1.3"
+    return "5.1.4"
 
 APP_VERSION = _load_app_version()
 
@@ -1921,18 +1925,19 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         try:
-            if hasattr(self, "backup_timer") and self.backup_timer.isActive():
-                self.backup_timer.stop()
-            if hasattr(self, "clock_timer") and self.clock_timer.isActive():
-                self.clock_timer.stop()
-            if hasattr(self, "_license_timer") and self._license_timer.isActive():
-                self._license_timer.stop()
-            if hasattr(self, "_sync_timer") and self._sync_timer.isActive():
-                self._sync_timer.stop()
-            if hasattr(self, "_prod_search_timer") and self._prod_search_timer.isActive():
-                self._prod_search_timer.stop()
-            if hasattr(self, "_rep_search_timer") and self._rep_search_timer.isActive():
-                self._rep_search_timer.stop()
+            for pop_dlg in list(getattr(self, "_cart_popups", {}).values()):
+                try:
+                    if qt_is_valid(pop_dlg):
+                        pop_dlg.close()
+                except RuntimeError:
+                    pass
+            for timer_attr in (
+                "backup_timer", "clock_timer", "_license_timer",
+                "_sync_timer", "_prod_search_timer", "_rep_search_timer",
+            ):
+                t = getattr(self, timer_attr, None)
+                if qt_is_valid(t) and t.isActive():
+                    t.stop()
             if hasattr(self, "db") and self.db:
                 with self.db.get_connection() as conn:
                     conn.commit()
@@ -2601,6 +2606,8 @@ class MainWindow(QMainWindow):
 
     def _reapply_auto_table_widths(self):
         for table in self.findChildren(QTableWidget):
+            if not qt_is_valid(table):
+                continue
             self._apply_content_fit_to_table(table)
         self._refresh_visual_layout()
 
@@ -2631,6 +2638,8 @@ class MainWindow(QMainWindow):
     def _toggle_table_autosize(self):
         enable_auto_fit = not self._tables_auto_fit
         for table in self.findChildren(QTableWidget):
+            if not qt_is_valid(table):
+                continue
             header = table.horizontalHeader()
             table_key = id(table)
             if enable_auto_fit:
@@ -2831,6 +2840,8 @@ class MainWindow(QMainWindow):
             )
 
         for button in self.findChildren(QPushButton):
+            if not qt_is_valid(button):
+                continue
             page_index = -1
             for index in range(self.tabs.count()):
                 page = self.tabs.widget(index)
@@ -3943,7 +3954,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _get_selected_row_indices(table: QTableWidget) -> list[int]:
-        if table is None:
+        if not qt_is_valid(table):
             return []
         rows = []
         sel_model = table.selectionModel()
@@ -3952,6 +3963,12 @@ class MainWindow(QMainWindow):
         if not rows:
             rows = sorted({item.row() for item in table.selectedItems() if not table.isRowHidden(item.row())})
         return rows
+
+    def _build_print_shop_info(self) -> dict:
+        return {
+            "shop_name": (self.db.get_setting("shop_name", "فروشگاه دقیق") or "فروشگاه دقیق").strip(),
+            "print_time": self.get_now_datetime_str(),
+        }
 
     def _build_print_builder_for_selection(self, key: str, table: QTableWidget, selected_rows: list[int]):
         headers = [
@@ -3965,10 +3982,7 @@ class MainWindow(QMainWindow):
             ]
             for r in selected_rows
         ]
-        shop_info = {
-            "shop_name": (self.db.get_setting("shop_name", "فروشگاه دقیق") or "فروشگاه دقیق").strip(),
-            "print_time": self.get_now_datetime_str(),
-        }
+        shop_info = self._build_print_shop_info()
 
         effective_kind = key
         rep_title = ""
@@ -5343,6 +5357,8 @@ class MainWindow(QMainWindow):
     ):
         """Rebuild a multi-item cart table without dropping the active selected/edited row."""
         keep_idx = editing_idx if (editing_idx is not None and 0 <= editing_idx < len(rows)) else None
+        if not qt_is_valid(tbl):
+            return keep_idx
         tbl.blockSignals(True)
         try:
             self._populate_table_safely(tbl, rows)
@@ -5357,11 +5373,131 @@ class MainWindow(QMainWindow):
         finally:
             tbl.blockSignals(False)
         show_actions = (keep_idx is not None) and bool(dirty)
-        if update_btn is not None:
+        if qt_is_valid(update_btn):
             update_btn.setVisible(show_actions)
-        if cancel_btn is not None:
+        if qt_is_valid(cancel_btn):
             cancel_btn.setVisible(show_actions)
         return keep_idx
+
+    def _open_settlement_dialog(self, kind: str, *, exec_dialog: bool = True):
+        """Open dedicated Settlement & Paid-Amount pop-up dialog uniformly for batch/sale/pf/srv."""
+        spec_map = {
+            "batch": {
+                "total_fn": self._batch_cart_grand_total,
+                "cb_status": getattr(self, "cb_batch_status", None),
+                "cb_subtype": getattr(self, "cb_batch_subtype", None),
+                "pr_paid": getattr(self, "pr_batch_paid", None),
+                "dt_chk": getattr(self, "dt_batch_chk_due", None),
+                "cb_chk": getattr(self, "cb_batch_chk_status", None),
+                "sp_cnt": getattr(self, "sp_batch_inst_count", None),
+                "sp_int": getattr(self, "sp_batch_inst_interval", None),
+                "dt_start": getattr(self, "dt_batch_inst_start", None),
+                "chk_first": getattr(self, "chk_batch_inst_first_paid", None),
+                "is_purchase": True,
+            },
+            "sale": {
+                "total_fn": self._sale_cart_grand_total,
+                "cb_status": getattr(self, "cb_sale_status", None),
+                "cb_subtype": getattr(self, "cb_sale_subtype", None),
+                "pr_paid": getattr(self, "pr_sale_paid", None),
+                "dt_chk": getattr(self, "dt_sale_chk_due", None),
+                "cb_chk": getattr(self, "cb_sale_chk_status", None),
+                "sp_cnt": getattr(self, "sp_inst_count", None),
+                "sp_int": getattr(self, "sp_inst_interval", None),
+                "dt_start": getattr(self, "dt_inst_start", None),
+                "chk_first": getattr(self, "chk_inst_first_paid", None),
+                "is_purchase": False,
+            },
+            "pf": {
+                "total_fn": self._pf_cart_grand_total,
+                "cb_status": getattr(self, "cb_pf_status", None),
+                "cb_subtype": getattr(self, "cb_pf_subtype", None),
+                "pr_paid": getattr(self, "pr_pf_paid", None),
+                "dt_chk": getattr(self, "dt_pf_chk_due", None),
+                "cb_chk": None,
+                "sp_cnt": getattr(self, "sp_pf_inst_count", None),
+                "sp_int": getattr(self, "sp_pf_inst_interval", None),
+                "dt_start": getattr(self, "dt_pf_inst_start", None),
+                "chk_first": getattr(self, "chk_pf_inst_first_paid", None),
+                "is_purchase": False,
+            },
+            "srv": {
+                "total_fn": self._srv_cart_fee_total,
+                "cb_status": getattr(self, "cb_srv_status", None),
+                "cb_subtype": getattr(self, "cb_srv_subtype", None),
+                "pr_paid": getattr(self, "pr_srv_paid", None),
+                "dt_chk": getattr(self, "dt_srv_chk_due", None),
+                "cb_chk": getattr(self, "cb_srv_chk_status", None),
+                "sp_cnt": getattr(self, "sp_srv_inst_count", None),
+                "sp_int": getattr(self, "sp_srv_inst_interval", None),
+                "dt_start": getattr(self, "dt_srv_inst_start", None),
+                "chk_first": getattr(self, "chk_srv_inst_first_paid", None),
+                "is_purchase": False,
+            },
+        }
+        cfg = spec_map.get(kind)
+        if not cfg:
+            return None
+        meta_store = getattr(self, "_settlement_dialog_meta", None)
+        if meta_store is None:
+            meta_store = {}
+            self._settlement_dialog_meta = meta_store
+        prev_meta = meta_store.get(kind, {})
+        dlg = SettlementConfigDialog(
+            self.db,
+            total_amount=int(cfg["total_fn"]() or 0),
+            settlement_status=(cfg["cb_status"].currentText() if cfg["cb_status"] else "تسویه‌شده"),
+            settlement_subtype=(prev_meta.get("settlement_subtype") or (cfg["cb_subtype"].currentText() if cfg["cb_subtype"] else "تسویه نقدی")),
+            paid_amount=(cfg["pr_paid"].get_value() if cfg["pr_paid"] else 0),
+            check_due_date=(cfg["dt_chk"].get_date() if cfg["dt_chk"] else ""),
+            check_status=(cfg["cb_chk"].currentData() if cfg["cb_chk"] else "pending"),
+            installment_count=(int(cfg["sp_cnt"].value()) if cfg["sp_cnt"] else 4),
+            installment_interval=(int(cfg["sp_int"].value()) if cfg["sp_int"] else 30),
+            installment_start=(cfg["dt_start"].get_date() if cfg["dt_start"] else ""),
+            first_installment_paid=(bool(cfg["chk_first"].isChecked()) if cfg["chk_first"] else True),
+            checks_list=prev_meta.get("checks"),
+            split_breakdown=prev_meta.get("split_breakdown"),
+            is_purchase=cfg["is_purchase"],
+            parent=self,
+        )
+        if not exec_dialog:
+            return dlg
+        if dlg.exec() == QDialog.Accepted:
+            self._apply_settlement_dialog_result(kind, dlg.get_result(), cfg)
+        return dlg
+
+    def _apply_settlement_dialog_result(self, kind: str, res: dict, cfg: dict | None = None):
+        if not hasattr(self, "_settlement_dialog_meta"):
+            self._settlement_dialog_meta = {}
+        self._settlement_dialog_meta[kind] = dict(res)
+        if cfg is None:
+            return
+        st_lbl = str(res.get("settlement_status") or "تسویه‌شده")
+        sub_lbl = str(res.get("settlement_subtype") or "تسویه نقدی")
+        ui_sub = "تسویه اقساطی" if "اقساط" in sub_lbl else ("تسویه چکی" if "چک" in sub_lbl else "تسویه نقدی")
+        if cfg["cb_status"] is not None:
+            cfg["cb_status"].setCurrentText(st_lbl)
+        if cfg["cb_subtype"] is not None and not st_lbl.startswith("تسویه‌نشده"):
+            cfg["cb_subtype"].setCurrentText(ui_sub)
+        if cfg["pr_paid"] is not None:
+            cfg["pr_paid"].set_value(int(res.get("paid_amount") or 0))
+        if cfg["dt_chk"] is not None and res.get("check_due_date"):
+            cfg["dt_chk"].set_date(str(res["check_due_date"]))
+        if cfg["cb_chk"] is not None and res.get("check_status"):
+            idx_c = cfg["cb_chk"].findData(res["check_status"])
+            if idx_c >= 0:
+                cfg["cb_chk"].setCurrentIndex(idx_c)
+        inst_plan = res.get("installment_plan")
+        if isinstance(inst_plan, dict):
+            if cfg["sp_cnt"] is not None:
+                cfg["sp_cnt"].setValue(max(1, int(inst_plan.get("count") or 4)))
+            if cfg["sp_int"] is not None:
+                cfg["sp_int"].setValue(max(1, int(inst_plan.get("interval_days") or 30)))
+            if cfg["dt_start"] is not None and inst_plan.get("start_due_date"):
+                cfg["dt_start"].set_date(str(inst_plan["start_due_date"]))
+            if cfg["chk_first"] is not None:
+                cfg["chk_first"].setChecked(bool(inst_plan.get("first_installment_paid")))
+        self._mark_cart_dirty(kind)
 
     def _set_cart_dirty_state(self, kind: str, dirty: bool):
         if not hasattr(self, "_cart_dirty"):
@@ -5374,9 +5510,9 @@ class MainWindow(QMainWindow):
             "srv": (getattr(self, "btn_sv_cart_update", None), getattr(self, "btn_sv_cart_cancel", None)),
         }
         upd_btn, can_btn = btn_map.get(kind, (None, None))
-        if upd_btn is not None:
+        if qt_is_valid(upd_btn):
             upd_btn.setVisible(bool(dirty))
-        if can_btn is not None:
+        if qt_is_valid(can_btn):
             can_btn.setVisible(bool(dirty))
 
     def _mark_cart_dirty(self, kind: str):
@@ -5492,9 +5628,10 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(dlg)
         lay.setContentsMargins(12, 12, 12, 12)
         lay.setSpacing(10)
-        prev_parent = cart_box.parentWidget()
-        cart_box.setVisible(True)
-        lay.addWidget(cart_box, 1)
+        prev_parent = cart_box.parentWidget() if qt_is_valid(cart_box) else None
+        if qt_is_valid(cart_box):
+            cart_box.setVisible(True)
+            lay.addWidget(cart_box, 1)
         btn_row = QHBoxLayout()
         btn_row.addStretch()
         btn_close = QPushButton("بستن")
@@ -5504,12 +5641,32 @@ class MainWindow(QMainWindow):
         lay.addLayout(btn_row)
         apply_dialog_theme(dlg, parent=self)
 
-        def _cleanup_popup(*_):
-            if _qt_is_valid(cart_box) and _qt_is_valid(prev_parent):
-                cart_box.setParent(prev_parent)
-                cart_box.setVisible(False)
-            popups.pop(popup_key, None)
+        cleaned = {"done": False}
 
+        def _cleanup_popup(*_):
+            if cleaned["done"]:
+                return
+            cleaned["done"] = True
+            if qt_is_valid(cart_box):
+                try:
+                    if qt_is_valid(prev_parent):
+                        cart_box.setParent(prev_parent)
+                    else:
+                        cart_box.setParent(None)
+                    cart_box.setVisible(False)
+                except RuntimeError:
+                    pass
+            popups.pop(popup_key, None)
+            if qt_is_valid(dlg):
+                dlg.deleteLater()
+
+        orig_close_event = dlg.closeEvent
+
+        def _dlg_close_event(ev):
+            _cleanup_popup()
+            orig_close_event(ev)
+
+        dlg.closeEvent = _dlg_close_event
         dlg.finished.connect(_cleanup_popup)
         popups[popup_key] = dlg
         dlg.show()
@@ -5681,6 +5838,11 @@ class MainWindow(QMainWindow):
         st_h.setSpacing(6)
         st_h.addWidget(self.cb_batch_status, 1)
         st_h.addWidget(self.cb_batch_subtype, 1)
+        self.btn_batch_settlement_dlg = QPushButton("💳 جزئیات")
+        self.btn_batch_settlement_dlg.setObjectName("btnSecondary")
+        self.btn_batch_settlement_dlg.setToolTip("باز کردن پنجره تنظیم تسویه، چک‌ها، اقساط و پرداخت ترکیبی")
+        self.btn_batch_settlement_dlg.clicked.connect(lambda: self._open_settlement_dialog("batch"))
+        st_h.addWidget(self.btn_batch_settlement_dlg)
 
         grid.addWidget(QLabel("شناسه فاکتور خرید:"), 0, 0)
         grid.addWidget(self.ed_batch_code, 0, 1)
@@ -7024,6 +7186,11 @@ class MainWindow(QMainWindow):
         ss_h.setSpacing(6)
         ss_h.addWidget(self.cb_sale_status, 1)
         ss_h.addWidget(self.cb_sale_subtype, 1)
+        self.btn_sale_settlement_dlg = QPushButton("💳 جزئیات")
+        self.btn_sale_settlement_dlg.setObjectName("btnSecondary")
+        self.btn_sale_settlement_dlg.setToolTip("باز کردن پنجره تنظیم تسویه، چک‌ها، اقساط و پرداخت ترکیبی")
+        self.btn_sale_settlement_dlg.clicked.connect(lambda: self._open_settlement_dialog("sale"))
+        ss_h.addWidget(self.btn_sale_settlement_dlg)
 
         grid.addWidget(QLabel("شناسه فاکتور فروش:"), 0, 0)
         grid.addWidget(self.ed_sale_inv, 0, 1)
@@ -8752,6 +8919,11 @@ class MainWindow(QMainWindow):
         pf_st_h.setSpacing(6)
         pf_st_h.addWidget(self.cb_pf_status, 1)
         pf_st_h.addWidget(self.cb_pf_subtype, 1)
+        self.btn_pf_settlement_dlg = QPushButton("💳 جزئیات")
+        self.btn_pf_settlement_dlg.setObjectName("btnSecondary")
+        self.btn_pf_settlement_dlg.setToolTip("باز کردن پنجره تنظیم تسویه، چک‌ها، اقساط و پرداخت ترکیبی")
+        self.btn_pf_settlement_dlg.clicked.connect(lambda: self._open_settlement_dialog("pf"))
+        pf_st_h.addWidget(self.btn_pf_settlement_dlg)
 
         self.pr_pf_paid = PriceInput(self.db)
         self.pr_pf_paid.valueChanged.connect(self._update_pf_installment_preview)
@@ -10166,6 +10338,11 @@ class MainWindow(QMainWindow):
         srv_st_h.setSpacing(6)
         srv_st_h.addWidget(self.cb_srv_status, 1)
         srv_st_h.addWidget(self.cb_srv_subtype, 1)
+        self.btn_srv_settlement_dlg = QPushButton("💳 جزئیات")
+        self.btn_srv_settlement_dlg.setObjectName("btnSecondary")
+        self.btn_srv_settlement_dlg.setToolTip("باز کردن پنجره تنظیم تسویه، چک‌ها، اقساط و پرداخت ترکیبی")
+        self.btn_srv_settlement_dlg.clicked.connect(lambda: self._open_settlement_dialog("srv"))
+        srv_st_h.addWidget(self.btn_srv_settlement_dlg)
 
         grid_rec.addWidget(QLabel("شناسه فاکتور خدمت:"), 0, 0)
         grid_rec.addWidget(self.ed_srv_inv, 0, 1)

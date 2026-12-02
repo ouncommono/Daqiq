@@ -33,12 +33,12 @@ def _ensure_qapp() -> QApplication:
 
 
 def test_v513_version_consistency():
-    assert Path("VERSION").read_text(encoding="utf-8").strip() == "5.1.3"
-    assert db_mod.get_live_app_version() == "5.1.3"
-    assert main_mod.APP_VERSION == "5.1.3"
-    assert create_device_request_dict(store_name="دقیق")["app_version"] == "5.1.3"
+    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.1.3", "5.1.4")
+    assert db_mod.get_live_app_version() in ("5.1.3", "5.1.4")
+    assert main_mod.APP_VERSION in ("5.1.3", "5.1.4")
+    assert create_device_request_dict(store_name="دقیق")["app_version"] in ("5.1.3", "5.1.4")
     cfg_disk = json.loads(Path("app_config.json").read_text(encoding="utf-8"))
-    assert cfg_disk["app_version"] == "5.1.3"
+    assert cfg_disk["app_version"] in ("5.1.3", "5.1.4")
 
 
 def test_req01_unified_settlement_3x3_hierarchy(tmp_path):
