@@ -15,21 +15,12 @@ import sys
 from pathlib import Path
 
 
-def _to_pe_version_4part(version: str) -> str:
-    """Normalize SemVer (e.g. '5.1.2' or '5.1.2.0') into a Windows 4-part PE version."""
-    import re
-    nums = [int(x) for x in re.findall(r"\d+", str(version or ""))[:4]]
-    while len(nums) < 4:
-        nums.append(0)
-    return ".".join(str(n) for n in nums[:4])
-
-
 def get_version(repo_root: Path) -> str:
     """Read version string from central VERSION file."""
     v_path = repo_root / "VERSION"
     if v_path.is_file():
         return v_path.read_text(encoding="utf-8").strip()
-    return "5.1.2"
+    return "5.1.1"
 
 
 def compute_sha256(file_path: Path) -> str:
@@ -90,8 +81,8 @@ def build(mode: str, repo_root: Path, skip_shards: bool = False) -> int:
         f"--windows-icon-from-ico={repo_root / 'assets' / 'daqiq_logo.ico'}",
         f"--company-name=ouncommono",
         f"--product-name=Daqiq",
-        f"--file-version={_to_pe_version_4part(version)}",
-        f"--product-version={_to_pe_version_4part(version)}",
+        f"--file-version={version}.0",
+        f"--product-version={version}.0",
         f"--include-data-files={repo_root / 'assets' / 'daqiq_logo.ico'}=assets/daqiq_logo.ico",
         f"--include-data-files={repo_root / 'assets' / 'daqiq_logo.png'}=assets/daqiq_logo.png",
         f"--include-data-files={repo_root / 'assets' / 'daqiq_logo.svg'}=assets/daqiq_logo.svg",
@@ -226,8 +217,8 @@ def build_troubleshooter(mode: str, repo_root: Path, version: str) -> int:
         f"--include-data-files={repo_root / 'assets' / 'daqiq_troubleshooter.ico'}=assets/daqiq_troubleshooter.ico",
         "--company-name=ouncommono",
         "--product-name=Daqiq-Troubleshooter",
-        f"--file-version={_to_pe_version_4part(version)}",
-        f"--product-version={_to_pe_version_4part(version)}",
+        f"--file-version={version}.0",
+        f"--product-version={version}.0",
         f"--output-dir={ts_dist_dir}",
     ]
     if shutil.which("cl"):

@@ -786,31 +786,19 @@ class PriceInput(QLineEdit):
 
     def focusInEvent(self, event):
         super().focusInEvent(event)
-        if event.reason() != Qt.MouseFocusReason:
-            self.selectAll()
+        self.selectAll()
 
     def mousePressEvent(self, event):
         super().mousePressEvent(event)
+        self.selectAll()
 
     def _on_edited(self, txt):
         self._raw_typed = True
-        cursor_pos = self.cursorPosition()
-        digits_before = sum(1 for ch in normalize_digits(txt[:cursor_pos]) if ch.isdigit())
         clean = "".join(ch for ch in normalize_digits(txt) if ch.isdigit())
         was_blocked = self.signalsBlocked()
         self.blockSignals(True)
         if clean:
-            formatted = f"{int(clean):,}"
-            self.setText(formatted)
-            new_pos = 0
-            seen_digits = 0
-            for idx_c, ch in enumerate(formatted):
-                if seen_digits >= digits_before:
-                    break
-                if ch.isdigit():
-                    seen_digits += 1
-                new_pos = idx_c + 1
-            self.setCursorPosition(new_pos)
+            self.setText(f"{int(clean):,}")
         else:
             self.setText("")
         self.blockSignals(was_blocked)
@@ -1009,10 +997,7 @@ class QuantitySelector(QComboBox):
     def _on_change(self, txt):
         clean = "".join(ch for ch in normalize_digits(txt) if ch.isdigit())
         if clean != txt and clean:
-            was_blocked = self.signalsBlocked()
-            self.blockSignals(True)
             self.setCurrentText(clean)
-            self.blockSignals(was_blocked)
         self.qtyChanged.emit(self.get_qty())
 
     def get_qty(self) -> int:

@@ -146,7 +146,7 @@ def _load_app_version() -> str:
                         return ver
             except Exception:
                 pass
-    return "5.1.2"
+    return "5.1.1"
 
 APP_VERSION = _load_app_version()
 
@@ -968,13 +968,7 @@ class ColorSelectionButton(QPushButton):
             self._refresh_label()
 
 
-def _ask_yes_no(
-    parent,
-    title: str,
-    message: str,
-    confirm_text: str = "بله",
-    cancel_text: str = "خیر",
-) -> bool:
+def _ask_yes_no(parent, title: str, message: str) -> bool:
     """Persian, RTL, theme-aware confirmation dialog with crisp centered action buttons."""
     dialog = QDialog(parent)
     dialog.setWindowTitle(str(title or "تأیید عملیات"))
@@ -1003,11 +997,11 @@ def _ask_yes_no(
 
     btn_row = QHBoxLayout()
     btn_row.setSpacing(10)
-    yes_button = QPushButton(str(confirm_text or "بله"))
+    yes_button = QPushButton("بله")
     yes_button.setObjectName("btnSuccess")
     yes_button.setMinimumWidth(96)
     yes_button.setCursor(Qt.PointingHandCursor)
-    no_button = QPushButton(str(cancel_text or "خیر"))
+    no_button = QPushButton("خیر")
     no_button.setObjectName("btnSecondary")
     no_button.setMinimumWidth(96)
     no_button.setCursor(Qt.PointingHandCursor)
@@ -1057,18 +1051,15 @@ def _report_sort_key(rows_data, headers, mode):
         except (TypeError, ValueError):
             return 0.0
 
-    is_desc = mode.endswith("_desc") or mode == "activity_desc"
-    missing_chrono = (-1, 0, 0, 0, 0, 0) if is_desc else (1, 0, 0, 0, 0, 0)
-
     def _chrono_key(val):
         parsed = datetime_format.chronological_sort_key(val)
-        return parsed if parsed is not None else missing_chrono
+        return parsed if parsed is not None else (1, 0, 0, 0, 0)
 
     if mode in ("activity_desc", "activity_asc"):
         return lambda row: _chrono_key(row[0])
     if mode.startswith("transaction_"):
         date_idx = find_column((
-            "تاریخ و ساعت", "تاریخ و ساعت فروش", "تاریخ فروش", "تاریخ خرید", "تاریخ سررسید", "تاریخ",
+            "تاریخ و ساعت", "تاریخ و ساعت فروش", "تاریخ خرید", "تاریخ",
         ))
         time_idx = find_column(("ساعت خرید",))
         if date_idx is not None and time_idx is not None:
@@ -2585,12 +2576,6 @@ class MainWindow(QMainWindow):
         finally:
             self.setUpdatesEnabled(True)
         self._refresh_dashboard_card_styles()
-        for pop_dlg in list(getattr(self, "_cart_popups", {}).values()):
-            try:
-                if _qt_is_valid(pop_dlg) and pop_dlg.isVisible():
-                    apply_dialog_theme(pop_dlg, parent=self)
-            except RuntimeError:
-                pass
         self._refresh_visual_layout()
 
     def _toggle_table_autosize(self):
@@ -3302,16 +3287,13 @@ class MainWindow(QMainWindow):
         self._sync_timer.start(4000)
 
     def _has_unsaved_active_form_edits(self) -> bool:
-        """Return True if the user currently has a record open for editing, a modal dialog, or unsaved form input."""
-        if QApplication.activeModalWidget() is not None:
-            return True
+        """Return True if the user currently has a record open for editing or unsaved form input."""
         if any(
             getattr(self, attr, None) is not None
             for attr in (
                 "selected_product_id",
                 "selected_batch_id",
                 "selected_sale_id",
-                "selected_proforma_id",
                 "selected_srv_rec_id",
                 "selected_upgrade_id",
                 "selected_supplier_id",
@@ -3323,7 +3305,7 @@ class MainWindow(QMainWindow):
             w = getattr(self, attr, None)
             if w is not None and w.isModified():
                 return True
-        for cart_attr in ("_batch_cart_items", "_sale_cart_items", "_pf_cart_items", "_srv_cart_items"):
+        for cart_attr in ("_batch_cart_items", "_sale_cart_items", "_srv_cart_items"):
             if getattr(self, cart_attr, None):
                 return True
         return False
@@ -3995,7 +3977,7 @@ class MainWindow(QMainWindow):
 
         if effective_kind == "sales":
             records = []
-            if effective_kind == "sales":
+            if key == "sales":
                 sale_ids = []
                 for row_vals in matrix:
                     try:
@@ -4025,7 +4007,7 @@ class MainWindow(QMainWindow):
                                 LEFT JOIN employees e ON s.seller_employee_id = e.id
                                 LEFT JOIN invoice_headers ih ON ih.invoice_kind='sale' AND ih.invoice_number=s.invoice_number
                                 WHERE s.invoice_number IN ({inv_marks})
-                                ORDER BY COALESCE(s.updated_at, s.created_at) DESC, s.id ASC
+                                ORDER BY s.id ASC
                                 """,
                                 inv_nums,
                             ).fetchall()
@@ -4130,7 +4112,7 @@ class MainWindow(QMainWindow):
 
         if effective_kind == "batches":
             records = []
-            if effective_kind == "batches":
+            if key == "batches":
                 batch_ids = []
                 for row_vals in matrix:
                     try:
@@ -4141,8 +4123,7 @@ class MainWindow(QMainWindow):
                     placeholders = ",".join("?" for _ in batch_ids)
                     with self.db.get_connection() as conn:
                         inv_rows = conn.execute(
-                            f"""SELECT DISTINCT TRIM(COALESCE(NULLIF(TRIM(purchase_invoice_code), ''), invoice_number, '')) AS inv
-                                FROM batches WHERE id IN ({placeholders})""",
+                            f"SELECT DISTINCT TRIM(COALESCE(invoice_number, '')) AS inv FROM batches WHERE id IN ({placeholders})",
                             batch_ids,
                         ).fetchall()
                         inv_codes = [str(ir["inv"] or "").strip() for ir in inv_rows if str(ir["inv"] or "").strip()]
@@ -4162,9 +4143,8 @@ class MainWindow(QMainWindow):
                                 LEFT JOIN invoice_headers ih
                                   ON ih.invoice_kind='batch'
                                  AND ih.invoice_number=COALESCE(NULLIF(TRIM(b.purchase_invoice_code),''), NULLIF(TRIM(b.invoice_number),''), b.batch_code)
-                                WHERE b.id IN ({placeholders})
-                                   OR TRIM(COALESCE(NULLIF(TRIM(b.purchase_invoice_code), ''), b.invoice_number, '')) IN ({inv_ph})
-                                ORDER BY COALESCE(b.updated_at, b.created_at) DESC, b.id ASC
+                                WHERE b.id IN ({placeholders}) OR TRIM(COALESCE(b.invoice_number, '')) IN ({inv_ph})
+                                ORDER BY b.invoice_number ASC, b.id ASC
                                 """,
                                 list(batch_ids) + inv_codes,
                             ).fetchall()
@@ -4272,15 +4252,13 @@ class MainWindow(QMainWindow):
             records = []
             if effective_kind == "upgrades":
                 for row_vals in matrix:
-                    part_cost = _to_int_s(_pick_s(row_vals, ("بهای واحد قطعه",), "0"))
-                    wage_unit = _to_int_s(_pick_s(row_vals, ("هزینه اضافه‌شده به هر واحد", "اجرت ارتقا", "اجرت واحد"), "0"))
                     records.append({
                         "upgrade_date": _pick_s(row_vals, ("تاریخ ارتقا",)),
-                        "target_batch_code": _pick_s(row_vals, ("کد محموله کالا", "کد محموله هدف", "محموله هدف")),
-                        "target_qty": _to_int_s(_pick_s(row_vals, ("تعداد کالا", "تعداد هدف"), "1")) or 1,
+                        "target_batch_code": _pick_s(row_vals, ("کد محموله هدف", "محموله هدف")),
+                        "target_qty": _to_int_s(_pick_s(row_vals, ("تعداد هدف",), "1")) or 1,
                         "part_desc": _pick_s(row_vals, ("قطعه مصرفی", "محموله/شرح قطعه", "شرح قطعه")),
-                        "added_cost_unit": wage_unit + part_cost if part_cost and "اجرت واحد" in col_idx else wage_unit,
-                        "technician_name": _pick_s(row_vals, ("مسئول ارتقا", "مسئول / تکنسین", "تکنسین / کاربر")),
+                        "added_cost_unit": _to_int_s(_pick_s(row_vals, ("هزینه اضافه‌شده به هر واحد", "اجرت ارتقا"))),
+                        "technician_name": _pick_s(row_vals, ("مسئول / تکنسین", "تکنسین / کاربر")),
                         "new_specs": _pick_s(row_vals, ("مشخصات جدید",)),
                         "notes": _pick_s(row_vals, ("توضیحات",)),
                     })
@@ -4289,7 +4267,7 @@ class MainWindow(QMainWindow):
                     return render_spec_to_html(_spec, is_a5=is_a5)
                 _render_upg.spec = spec
                 return spec.title, _render_upg
-            if effective_kind == "service_records":
+            if key == "service_records":
                 srv_ids = []
                 for row_vals in matrix:
                     try:
@@ -4308,34 +4286,32 @@ class MainWindow(QMainWindow):
                             inv_ph = ",".join("?" for _ in inv_codes)
                             srv_db_rows = conn.execute(
                                 f"""
-                                SELECT sr.*, e.name AS emp_name, tech.name AS tech_name,
+                                SELECT sr.*, e.name AS emp_name,
                                        ih.extra_cost_total AS hdr_extra_cost_total,
                                        ih.extra_cost_mode AS hdr_extra_cost_mode,
                                        ih.total_amount AS hdr_total_amount,
                                        ih.paid_amount AS hdr_paid_amount
                                 FROM service_records sr
                                 LEFT JOIN employees e ON sr.seller_employee_id = e.id
-                                LEFT JOIN employees tech ON sr.technician_employee_id = tech.id
                                 LEFT JOIN invoice_headers ih ON ih.invoice_kind='service' AND ih.invoice_number=sr.invoice_number
                                 WHERE sr.id IN ({placeholders}) OR TRIM(COALESCE(sr.invoice_number, '')) IN ({inv_ph})
-                                ORDER BY COALESCE(sr.updated_at, sr.created_at) DESC, sr.id ASC
+                                ORDER BY sr.invoice_number ASC, sr.id ASC
                                 """,
                                 list(srv_ids) + inv_codes,
                             ).fetchall()
                         else:
                             srv_db_rows = conn.execute(
                                 f"""
-                                SELECT sr.*, e.name AS emp_name, tech.name AS tech_name,
+                                SELECT sr.*, e.name AS emp_name,
                                        ih.extra_cost_total AS hdr_extra_cost_total,
                                        ih.extra_cost_mode AS hdr_extra_cost_mode,
                                        ih.total_amount AS hdr_total_amount,
                                        ih.paid_amount AS hdr_paid_amount
                                 FROM service_records sr
                                 LEFT JOIN employees e ON sr.seller_employee_id = e.id
-                                LEFT JOIN employees tech ON sr.technician_employee_id = tech.id
                                 LEFT JOIN invoice_headers ih ON ih.invoice_kind='service' AND ih.invoice_number=sr.invoice_number
                                 WHERE sr.id IN ({placeholders})
-                                ORDER BY COALESCE(sr.updated_at, sr.created_at) DESC, sr.id ASC
+                                ORDER BY sr.id ASC
                                 """,
                                 srv_ids,
                             ).fetchall()
@@ -4347,7 +4323,7 @@ class MainWindow(QMainWindow):
                             "service_name": sr["service_name"],
                             "customer_name": sr["customer_name"] or "-",
                             "customer_phone": sr["customer_phone"] if "customer_phone" in sr.keys() else "",
-                            "technician_name": (sr["tech_name"] if "tech_name" in sr.keys() else None) or sr["emp_name"] or "-",
+                            "technician_name": sr["emp_name"] or "-",
                             "service_fee": sr["service_fee"],
                             "paid_amount": sr["paid_amount"],
                             "hdr_extra_cost_total": sr["hdr_extra_cost_total"] if "hdr_extra_cost_total" in sr.keys() else None,
@@ -5397,7 +5373,6 @@ class MainWindow(QMainWindow):
                 popups.pop(popup_key, None)
 
         dlg = QDialog(self)
-        dlg.setAttribute(Qt.WA_DeleteOnClose, True)
         dlg.setModal(False)
         dlg.setWindowTitle(title)
         dlg.setLayoutDirection(Qt.RightToLeft)
@@ -5418,9 +5393,8 @@ class MainWindow(QMainWindow):
         apply_dialog_theme(dlg, parent=self)
 
         def _cleanup_popup(*_):
-            if _qt_is_valid(cart_box) and _qt_is_valid(prev_parent):
-                cart_box.setParent(prev_parent)
-                cart_box.setVisible(False)
+            cart_box.setParent(prev_parent)
+            cart_box.setVisible(False)
             popups.pop(popup_key, None)
 
         dlg.finished.connect(_cleanup_popup)
@@ -9666,7 +9640,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "امکان تبدیل وجود ندارد", "فقط پیش‌فاکتورهای «باز» قابل تبدیل هستند.")
             return
         tot_bill = int(detail.get("total_amount") or 0)
-        if not _ask_yes_no(
+        if not self._ask_yes_no(
             self,
             "تأیید تبدیل پیش‌فاکتور",
             (
@@ -10852,9 +10826,6 @@ class MainWindow(QMainWindow):
                     self.db.update_service_invoice(inv_no, cart, **ukwargs)
                 else:
                     return
-            except (ValueError, PermissionError, RuntimeError) as exc:
-                QMessageBox.critical(self, "خطا در ویرایش فاکتور خدمت", str(exc))
-                return
             self._reset_service_after_submit()
             self.refresh_all_data()
             return
@@ -10896,9 +10867,6 @@ class MainWindow(QMainWindow):
                 )
             else:
                 return
-        except (ValueError, PermissionError, RuntimeError) as exc:
-            QMessageBox.critical(self, "خطا در ویرایش خدمت", str(exc))
-            return
         self.refresh_all_data()
 
     def _delete_selected_service_record(self):
@@ -12845,7 +12813,7 @@ class MainWindow(QMainWindow):
                     SELECT 'خرید محموله' as t_type,
                            COALESCE(NULLIF(TRIM(b.purchase_invoice_code), ''), b.batch_code) as ref,
                            b.purchase_date as dt,
-                           COALESCE(b.created_at, b.updated_at) AS _activity_at,
+                           COALESCE(b.updated_at, b.created_at) AS _activity_at,
                            p.code, p.category, p.sub_category, (p.brand || ' ' || p.model) as title,
                            COALESCE(NULLIF(b.final_specs,''), NULLIF(b.initial_specs,''), '') as specs,
                            e.id as emp_id, e.name as emp_name, COALESCE(sup.name,b.supplier_name_snapshot) as party,
@@ -12965,7 +12933,7 @@ class MainWindow(QMainWindow):
                            s.actual_unit_price, s.unit_cost_price, s.unit_discount, s.total_discount,
                            s.price_Markup_unit, s.unit_profit, s.total_profit, s.total_amount,
                            COALESCE(s.extra_cost_share, 0) AS extra_cost_share,
-                           s.paid_amount, s.settlement_status, s.payment_type, s.settlement_subtype, s.check_due_date, s.check_status,
+                           s.paid_amount, s.settlement_status, s.settlement_subtype, s.check_due_date, s.check_status,
                            s.sale_datetime, s.warranty_company,
                            s.warranty_start, s.warranty_months, s.warranty_days, s.warranty_end,
                            s.serial_number, s.specifications, s.colors_json, s.notes,
@@ -13130,7 +13098,7 @@ class MainWindow(QMainWindow):
                            b.invoice_number, b.purchase_date, b.initial_qty, b.sold_qty, b.returned_qty,
                            b.remaining_qty, b.unit_purchase_price, b.extra_cost_total, b.upgrade_cost_unit,
                            b.unit_cost_price, b.suggested_sell_price, b.profit_pct, b.paid_amount,
-                           b.settlement_status, b.payment_type, b.settlement_subtype, b.check_due_date, b.check_status,
+                           b.settlement_status, b.settlement_subtype, b.check_due_date, b.check_status,
                            b.serial_numbers, b.colors_json, b.initial_specs,
                            b.final_specs, b.supplier_name_snapshot, b.notes, b.created_at, b.updated_at,
                            p.code, p.category, p.sub_category, p.brand, p.model,
@@ -13391,7 +13359,7 @@ class MainWindow(QMainWindow):
                 emps = self._execute_scoped_query(
                     conn,
                     "SELECT id, name, role, phone, is_active, permissions, password, created_at, updated_at "
-                    "FROM employees ORDER BY COALESCE(updated_at, created_at) DESC, id DESC",
+                    "FROM employees ORDER BY updated_at DESC, id DESC",
                     "id",
                 ).fetchall()
                 for e in emps:
@@ -13548,7 +13516,7 @@ class MainWindow(QMainWindow):
                            sr.customer_name, sr.historical_tariff, sr.service_fee, sr.side_cost,
                            COALESCE(sr.extra_cost_share, 0) AS extra_cost_share,
                            sr.paid_amount, sr.net_profit, sr.settlement_status, sr.service_datetime,
-                           sr.description, sr.payment_type, sr.settlement_subtype, sr.check_due_date, sr.check_status,
+                           sr.description, sr.settlement_subtype, sr.check_due_date, sr.check_status,
                            sr.created_at, sr.updated_at,
                            COALESCE(sc.code, sr.invoice_number, '-') AS srv_code,
                            e.name as seller_name, tech.name as tech_name
@@ -13618,7 +13586,10 @@ class MainWindow(QMainWindow):
 
             # ۱۳. گزارش اقساط و بدهی مشتریان
             elif rep_type.startswith("۱۳."):
-                headers = list(REPORT_AVAILABLE_COLUMNS["۱۳. گزارش اقساط و بدهی مشتریان"])
+                headers = [
+                    "شناسه قسط", "نام مشتری", "تلفن مشتری", "شماره فاکتور", "شماره قسط",
+                    "تاریخ سررسید", "مبلغ قسط (تومان)", "پرداخت‌شده (تومان)", "مانده قسط (تومان)", "وضعیت", "قسط اول هنگام خرید",
+                ]
                 q = conn.execute("""
                     SELECT ip.id, c.name AS cust_name, c.phone AS cust_phone,
                            COALESCE(s.invoice_number, sr.invoice_number, '-') AS invoice_number,
@@ -13670,7 +13641,12 @@ class MainWindow(QMainWindow):
 
             # ۱۴. گزارش عملکرد بازه‌ای کاربران
             elif rep_type.startswith("۱۴."):
-                headers = list(REPORT_AVAILABLE_COLUMNS["۱۴. گزارش عملکرد بازه‌ای کاربران"])
+                headers = [
+                    "شناسه", "نام کاربر", "نقش", "تعداد فاکتور فروش", "تعداد اقلام فروش",
+                    "جمع فروش (تومان)", "تخفیف کل (تومان)", "سود فروش (تومان)", "تعداد خدمات",
+                    "درآمد خدمات (تومان)", "سود خدمات (تومان)", "تعداد ارتقا", "درآمد ارتقا (تومان)",
+                    "اقساط وصول‌شده (تومان)", "مجموع سودآوری (تومان)",
+                ]
                 perf_rows = self.db.get_employee_performance_report(
                     date_from=d_from,
                     date_to=d_to,
@@ -13685,7 +13661,7 @@ class MainWindow(QMainWindow):
                     tot_rev_u += int(pr["sale_revenue"])
                     tot_prof_u += int(pr["total_profit"])
                     rows_data.append([
-                        "",
+                        pr["name"],
                         pr["employee_id"],
                         pr["name"],
                         pr["role"],
@@ -13808,7 +13784,7 @@ class MainWindow(QMainWindow):
                         SELECT s.id as sale_id, s.invoice_number, s.sale_datetime, s.qty,
                                s.suggested_unit_price, s.actual_unit_price, s.unit_cost_price,
                                s.unit_discount, s.total_discount, s.price_Markup_unit,
-                               s.unit_profit, s.total_profit, s.total_amount, COALESCE(s.extra_cost_share, 0) AS extra_cost_share, s.paid_amount,
+                               s.unit_profit, s.total_profit, s.total_amount, s.paid_amount,
                                s.settlement_status, s.payment_type, s.settlement_subtype, s.check_due_date, s.check_status,
                                s.warranty_company, s.warranty_end,
                                s.serial_number, s.customer_name, s.customer_phone,
@@ -13821,20 +13797,18 @@ class MainWindow(QMainWindow):
                                b.remaining_qty as batch_remaining_qty, b.unit_purchase_price,
                                b.extra_cost_total, b.upgrade_cost_unit, b.unit_cost_price as batch_unit_cost,
                                b.suggested_sell_price as batch_suggested_sell, b.profit_pct as batch_profit_pct,
-                               b.paid_amount as batch_paid, b.settlement_status as batch_settlement, b.payment_type as batch_payment_type,
+                               b.paid_amount as batch_paid, b.settlement_status as batch_settlement,
                                b.settlement_subtype as batch_subtype, b.check_due_date as batch_chk_due,
                                b.check_status as batch_chk_status,
                                b.serial_numbers as batch_serials, b.colors_json as batch_colors_json,
                                b.initial_specs as batch_initial_specs,
                                COALESCE(sup.name, b.supplier_name_snapshot) as sup_name,
-                               e.name as emp_name,
-                               buyer.name as buyer_name
+                               e.name as emp_name
                         FROM sales s
                         JOIN products p ON s.product_id=p.id
                         JOIN batches b ON s.batch_id=b.id
                         LEFT JOIN suppliers sup ON b.supplier_id=sup.id
                         LEFT JOIN employees e ON s.seller_employee_id=e.id
-                        LEFT JOIN employees buyer ON b.buyer_employee_id=buyer.id
                         ORDER BY s.updated_at DESC, s.id DESC
                     """).fetchall()
 
@@ -13871,7 +13845,7 @@ class MainWindow(QMainWindow):
                             "کد محموله": pinv_disp,
                             "شناسه فاکتور تأمین‌کننده": r["batch_inv"] or "-",
                             "تأمین‌کننده": r["sup_name"] or "-",
-                            "مسئول خرید": r["buyer_name"] or "-",
+                            "مسئول خرید": r["emp_name"] or "-",
                             "شماره فاکتور خرید": r["batch_inv"] or "-",
                             "تاریخ خرید": r["purchase_date"] or "-",
                             "ساعت خرید": (
@@ -13915,7 +13889,7 @@ class MainWindow(QMainWindow):
                             "بهای تمام‌شده واحد فروش": f"{r['unit_cost_price']:,}",
                             "سود هر واحد": f"{r['unit_profit']:,}",
                             "سود کل فروش": f"{r['total_profit']:,}",
-                            "مبلغ کل فاکتور": f"{(int(r['total_amount'] or 0) + int(r['extra_cost_share'] or 0)):,}",
+                            "مبلغ کل فاکتور": f"{r['total_amount']:,}",
                             "دریافتی فروش": f"{r['paid_amount']:,}",
                             "مانده حساب فروش": f"{receivable_balance(r['total_amount'], r['paid_amount'], r['settlement_status']):,}",
                             "وضعیت تسویه فروش": r["settlement_status"],
@@ -17967,6 +17941,12 @@ class MainWindow(QMainWindow):
         try:
             os.makedirs(os.path.dirname(target_path) or ".", exist_ok=True)
             if create_if_missing:
+                if old_db:
+                    try:
+                        old_db.sync_database()
+                        old_db.close()
+                    except Exception:
+                        pass
                 new_db = create_and_initialize_database(target_path)
             else:
                 probe_db = DatabaseManager(target_path)
@@ -17987,25 +17967,13 @@ class MainWindow(QMainWindow):
                         probe_db.close()
                         return
                 probe_db.close()
+                if old_db:
+                    try:
+                        old_db.sync_database()
+                        old_db.close()
+                    except Exception:
+                        pass
                 new_db = DatabaseManager(target_path, password=pwd)
-
-            selected_employee, accepted = _resolve_startup_employee(new_db, self)
-            if not accepted:
-                try:
-                    new_db.close()
-                except Exception:
-                    pass
-                self.active_employee = previous_employee
-                self._refresh_multi_db_combo()
-                self._restart_backup_timer()
-                return
-
-            if old_db:
-                try:
-                    old_db.sync_database()
-                    old_db.close()
-                except Exception:
-                    pass
 
             new_db.cfg["db_path"] = target_path
             new_db.cfg["backup_dir"] = os.path.dirname(target_path) or "."
@@ -18024,27 +17992,12 @@ class MainWindow(QMainWindow):
             self._refresh_multi_db_combo()
             return
 
-        for pop_dlg in list(getattr(self, "_cart_popups", {}).values()):
-            try:
-                if _qt_is_valid(pop_dlg):
-                    pop_dlg.close()
-            except RuntimeError:
-                pass
-        for cart_attr in ("_batch_cart_items", "_sale_cart_items", "_pf_cart_items", "_srv_cart_items"):
-            if hasattr(self, cart_attr):
-                setattr(self, cart_attr, [])
-        for sel_attr in (
-            "selected_product_id",
-            "selected_batch_id",
-            "selected_sale_id",
-            "selected_proforma_id",
-            "selected_srv_rec_id",
-            "selected_upgrade_id",
-            "selected_supplier_id",
-            "selected_customer_id",
-        ):
-            if hasattr(self, sel_attr):
-                setattr(self, sel_attr, None)
+        selected_employee, accepted = _resolve_startup_employee(self.db, self)
+        if not accepted:
+            self.active_employee = previous_employee
+            self._refresh_multi_db_combo()
+            self._restart_backup_timer()
+            return
 
         self.active_employee = selected_employee
         shop_name = (self.db.get_setting("shop_name", "فروشگاه من") or "فروشگاه من").strip()
@@ -18061,16 +18014,6 @@ class MainWindow(QMainWindow):
 
         self.catalog_config = self._effective_product_catalog_config()
         self._apply_product_catalog_config()
-        if hasattr(self, "_apply_employee_permissions"):
-            self._apply_employee_permissions(select_first_unlocked=True)
-        if hasattr(self, "_update_active_user_badge"):
-            self._update_active_user_badge()
-        if hasattr(self, "_sync_all_default_operators"):
-            self._sync_all_default_operators()
-        if hasattr(self, "_sync_date_widgets_calendar"):
-            self._sync_date_widgets_calendar()
-        if hasattr(self, "_refresh_db_password_status"):
-            self._refresh_db_password_status()
         self._refresh_multi_db_combo()
         self._restart_backup_timer()
         self.refresh_all_data()
@@ -19182,7 +19125,7 @@ class MainWindow(QMainWindow):
             rows = self._execute_scoped_query(
                 conn,
                 "SELECT id, name, role, phone, is_active, permissions, password, created_at, updated_at, last_login_at "
-                "FROM employees ORDER BY COALESCE(updated_at, created_at) DESC, id DESC",
+                "FROM employees ORDER BY updated_at DESC, id DESC",
                 "id",
             ).fetchall()
         data = [
