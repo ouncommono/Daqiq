@@ -256,7 +256,7 @@ def build_sales_invoice_spec(
         line_total = int(item.get("total_amount") or 0)
         paid = int(item.get("paid_amount") or 0)
         inv_key = str(item.get("invoice_number") or f"__row_{idx}")
-        if item.get("hdr_extra_cost_total") is not None and inv_key not in inv_extra_seen:
+        if str(item.get("hdr_extra_cost_mode") or "separate") != "proportional" and item.get("hdr_extra_cost_total") is not None and inv_key not in inv_extra_seen:
             inv_extra_seen[inv_key] = int(item.get("hdr_extra_cost_total") or 0)
         if item.get("hdr_paid_amount") is not None and inv_key not in inv_paid_seen:
             inv_paid_seen[inv_key] = int(item.get("hdr_paid_amount") or 0)
@@ -780,7 +780,7 @@ def build_section_table_spec(
                 to_persian_digits(idx),
                 _get(r, "نام تأمین‌کننده"),
                 to_persian_digits(_get(r, "تلفن تماس")),
-                to_persian_digits(_get(r, "تعداد محموله‌های خرید", default="۰")),
+                to_persian_digits(_get(r, "تعداد فاکتورهای خرید", "تعداد محموله‌های خرید", default="۰")),
                 to_persian_digits(_get(r, "مجموع مبلغ خرید (تومان)", default="۰")),
                 to_persian_digits(_get(r, "مجموع پرداخت‌شده (تومان)", default="۰")),
                 _fmt_int_fa(debt),
@@ -813,7 +813,7 @@ def build_section_table_spec(
                 to_persian_digits(_get(r, "جمع کل خرید (تومان)", "جمع کل خرید", default="۰")),
                 to_persian_digits(_get(r, "مجموع پرداختی (تومان)", "مجموع پرداختی", default="۰")),
                 _fmt_int_fa(debt),
-                to_persian_digits(_get(r, "اقساط سررسید گذشته", default="۰")),
+                to_persian_digits(_get(r, "اقساط معوق", "اقساط سررسید گذشته", default="۰")),
             ])
         return PrintDocumentSpec(
             section_key="customers",
@@ -835,7 +835,7 @@ def build_section_table_spec(
             rows.append([
                 to_persian_digits(idx),
                 _get(r, "نام کاربر", "نام و نام خانوادگی"),
-                _get(r, "نقش / سمت", "سمت"),
+                _get(r, "نقش", "نقش / سمت", "سمت"),
                 to_persian_digits(_get(r, "تلفن تماس")),
                 _get(r, "سطح دسترسی"),
                 _get(r, "وضعیت فعالیت"),
@@ -854,7 +854,7 @@ def build_section_table_spec(
         )
 
     if section_key == "service_catalog":
-        headers = ["ردیف", "کد خدمت", "نوع خدمت", "عنوان خدمت", "هزینه خدمت (تومان)"]
+        headers = ["ردیف", "کد خدمت", "نوع خدمت", "عنوان خدمت", "هزینه خدمت (تومان)", "هزینه جانبی پیش‌فرض"]
         rows = []
         for idx, r in enumerate(raw_rows, 1):
             rows.append([
@@ -863,6 +863,7 @@ def build_section_table_spec(
                 _get(r, "نوع خدمت"),
                 _get(r, "عنوان خدمت"),
                 to_persian_digits(_get(r, "هزینه خدمت (تومان)", default="۰")),
+                to_persian_digits(_get(r, "هزینه جانبی پیش‌فرض", default="۰")),
             ])
         return PrintDocumentSpec(
             section_key=section_key,
@@ -873,7 +874,7 @@ def build_section_table_spec(
             headers=headers,
             rows=rows,
             right_align_cols={2, 3},
-            col_widths_pct=[8, 13, 20, 41, 18],
+            col_widths_pct=[7, 12, 18, 33, 15, 15],
         )
 
     if section_key == "employee_performance":
@@ -1913,7 +1914,11 @@ class PrintPreviewDialog(QDialog):
         if spec is None:
             QMessageBox.warning(self, "خروجی Word", "قالب داده‌های این سند برای تبدیل به Word آماده نیست.")
             return
-        suggested_name = default_print_filename(f"Daqiq_{spec.section_key or 'Doc'}", "docx")
+        suggested_name = default_print_filename(
+            f"Daqiq_{spec.section_key or 'Doc'}",
+            "docx",
+            calendar_mode=spec.calendar_mode or "jalali",
+        )
         path, _ = QFileDialog.getSaveFileName(
             self, "ذخیره فایل قابل ویرایش Word", suggested_name, "Word Document (*.docx)"
         )
@@ -1930,7 +1935,12 @@ class PrintPreviewDialog(QDialog):
     def _save_pdf(self) -> None:
         spec = self.current_spec()
         sec_key = spec.section_key if spec is not None else "Print"
-        suggested_name = default_print_filename(f"Daqiq_{sec_key or 'Print'}", "pdf")
+        cal_mode = spec.calendar_mode if spec is not None else "jalali"
+        suggested_name = default_print_filename(
+            f"Daqiq_{sec_key or 'Print'}",
+            "pdf",
+            calendar_mode=cal_mode or "jalali",
+        )
         path, _ = QFileDialog.getSaveFileName(
             self, "ذخیره فایل PDF", suggested_name, "PDF Files (*.pdf)"
         )

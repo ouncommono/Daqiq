@@ -1106,6 +1106,7 @@ class LicenseDialog(QDialog):
             lic_type_map = {
                 "perpetual": "دائمی (مادام‌العمر)",
                 "subscription": "اشتراکی زمان‌دار",
+                "timed": "مدت‌دار",
                 "trial": "آزمایشی",
             }
             lic_type_fa = lic_type_map.get(payload.license_type, payload.license_type)

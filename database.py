@@ -166,7 +166,7 @@ def get_live_app_version() -> str:
                     return text
         except OSError:
             pass
-    return "5.1.1"
+    return "5.1.2"
 
 SQLITE_INTEGER_MIN = -(1 << 63)
 SQLITE_INTEGER_MAX = (1 << 63) - 1
@@ -719,9 +719,9 @@ def reconcile_app_config(raw_cfg=None):
         cfg["default_min_inventory"] = 1
     try:
         profit_raw = cfg.get("default_profit_pct", 20)
-        cfg["default_profit_pct"] = max(0, int(float(20 if profit_raw is None else profit_raw)))
+        cfg["default_profit_pct"] = max(0.0, round(float(20 if profit_raw is None else profit_raw), 2))
     except (TypeError, ValueError):
-        cfg["default_profit_pct"] = 20
+        cfg["default_profit_pct"] = 20.0
 
     if not isinstance(cfg.get("auto_backup_last_success_by_db"), dict):
         cfg["auto_backup_last_success_by_db"] = {}
@@ -2043,6 +2043,11 @@ class DatabaseManager:
                 "CREATE INDEX IF NOT EXISTS idx_proforma_num ON proforma_invoices(proforma_number)",
                 "CREATE INDEX IF NOT EXISTS idx_proforma_status_dt ON proforma_invoices(status, proforma_datetime DESC, id DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_proforma_items_pf ON proforma_items(proforma_id, line_no)",
+                "CREATE INDEX IF NOT EXISTS idx_proforma_items_prod ON proforma_items(product_id)",
+                "CREATE INDEX IF NOT EXISTS idx_proforma_items_batch ON proforma_items(batch_id)",
+                "CREATE INDEX IF NOT EXISTS idx_service_records_cust_dt ON service_records(customer_id, service_datetime DESC, id DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_service_records_cust_phone ON service_records(customer_phone)",
+                "CREATE INDEX IF NOT EXISTS idx_audit_logs_activity ON audit_logs(COALESCE(updated_at, created_at) DESC, id DESC)",
             ):
                 conn.execute(index_sql)
 
@@ -4832,6 +4837,11 @@ class DatabaseManager:
         customer_phone = str(customer_phone or "").strip()
         notes = str(notes or "").strip()
         sale_datetime = str(sale_datetime or "").strip()
+        if not sale_datetime:
+            sale_datetime = datetime_format.get_now_datetime(
+                self.cfg.get("calendar_type", "jalali"),
+                self.cfg.get("time_format", "24h"),
+            )
         clean_subtype = str(settlement_subtype or "").strip()
         resolved_payment_type = str(payment_type or "cash").strip().lower()
         if clean_subtype == "تسویه چکی" and not installment_plan:
@@ -5662,6 +5672,7 @@ class DatabaseManager:
             if diff_qty and stock_update.rowcount != 1:
                 raise ValueError("تغییر تعداد فروش با موجودی محموله سازگار نیست.")
 
+            self._sync_invoice_header_after_delete_tx(conn, "sale", old_sale["invoice_number"])
             self.log_audit(
                 conn,
                 "ویرایش فروش",
@@ -5877,6 +5888,11 @@ class DatabaseManager:
         customer_name = str(customer_name or "").strip()
         customer_phone = str(customer_phone or "").strip()
         service_datetime = str(service_datetime or "").strip()
+        if not service_datetime:
+            service_datetime = datetime_format.get_now_datetime(
+                self.cfg.get("calendar_type", "jalali"),
+                self.cfg.get("time_format", "24h"),
+            )
         clean_subtype = str(settlement_subtype or "").strip()
         resolved_payment_type = str(payment_type or "cash").strip().lower()
         if installment_plan:
@@ -6457,6 +6473,12 @@ class DatabaseManager:
                     record_id,
                 ),
             )
+            inv_row = conn.execute(
+                "SELECT invoice_number FROM service_records WHERE id=?",
+                (record_id,),
+            ).fetchone()
+            if inv_row and inv_row["invoice_number"]:
+                self._sync_invoice_header_after_delete_tx(conn, "service", inv_row["invoice_number"])
 
         self.run_write_transaction(_tx)
 
@@ -7741,7 +7763,16 @@ class DatabaseManager:
                 c_params_srv := c_params_s,
             ).fetchall()
             merged_tx = [dict(r) for r in sales_rows] + [dict(r) for r in srv_rows]
-            merged_tx.sort(key=lambda r: (str(r.get("tx_datetime") or ""), int(r.get("id") or 0)), reverse=True)
+            active_cal = self.cfg.get("calendar_type", "jalali")
+            merged_tx.sort(
+                key=lambda r: (
+                    datetime_format.chronological_sort_key(
+                        r.get("tx_datetime"), fallback_cal=active_cal
+                    ) or (0, 0, 0, 0, 0, 0),
+                    int(r.get("id") or 0),
+                ),
+                reverse=True,
+            )
             c_clause_ip = "WHERE pl.customer_id=?" if cid is not None else ""
             installments_rows = conn.execute(
                 f"""

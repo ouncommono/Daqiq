@@ -300,11 +300,11 @@ def get_calendar_month_days(year: int, month: int, cal_type: str) -> int:
 # Core Time Parsing & Conversion
 # ---------------------------------------------------------------------------
 
-def parse_time_parts(time_str: str) -> Optional[Tuple[int, int, int]]:
+def parse_time_parts_precise(time_str: str) -> Optional[Tuple[int, int, int, int]]:
     """
-    Parse time string into 24-hour (hour, minute, second).
+    Parse time string into 24-hour (hour, minute, second, microsecond).
     Supports:
-      - 24h: '14:30:00', '14:30', '09:15:20'
+      - 24h: '14:30:00', '14:30:00.123', '14:30', '09:15:20'
       - 12h English: '02:30:00 PM', '02:30:00 AM', '2:30 PM'
       - 12h legacy Persian: '02:30:00 ب.ظ', '02:30:00 ق.ظ'
     """
@@ -313,6 +313,12 @@ def parse_time_parts(time_str: str) -> Optional[Tuple[int, int, int]]:
     raw = _BIDI_RE.sub("", normalize_digits(str(time_str))).strip()
     is_pm = bool(re.search(r"(?:ب\.?\s*ظ|\bpm\b)", raw, re.IGNORECASE))
     is_am = bool(re.search(r"(?:ق\.?\s*ظ|\bam\b)", raw, re.IGNORECASE))
+
+    us = 0
+    frac_m = re.search(r"[.,](\d{1,6})\b", raw)
+    if frac_m:
+        us = int(frac_m.group(1).ljust(6, "0")[:6])
+        raw = raw[:frac_m.start()] + raw[frac_m.end():]
 
     clean_digits = re.sub(r"[^\d:]", "", raw)
     time_parts = [p for p in clean_digits.split(":") if p != ""]
@@ -338,9 +344,17 @@ def parse_time_parts(time_str: str) -> Optional[Tuple[int, int, int]]:
             if not (0 <= h < 24):
                 return None
 
-        return h, m, s
+        return h, m, s, us
     except (ValueError, TypeError):
         return None
+
+
+def parse_time_parts(time_str: str) -> Optional[Tuple[int, int, int]]:
+    """Parse time string into 24-hour (hour, minute, second)."""
+    res = parse_time_parts_precise(time_str)
+    if res is None:
+        return None
+    return res[0], res[1], res[2]
 
 
 def format_time_24h(h: int, m: int, s: int) -> str:
@@ -468,12 +482,12 @@ def format_timestamp_for_display(
 def chronological_sort_key(
     value: Optional[str],
     fallback_cal: str = CALENDAR_JALALI,
-) -> Optional[Tuple[int, int, int, int, int]]:
-    """Build a chronological sort tuple ``(0, date_ordinal, hour24, min, sec)``.
+) -> Optional[Tuple[int, int, int, int, int, int]]:
+    """Build a chronological sort tuple ``(0, date_ordinal, hour24, min, sec, usec)``.
 
-    Normalizes 12h AM/PM, 24h, ISO timestamps, and multi-calendar dates into a single
-    monotonically ordered comparison key so ``09:00:00 AM`` always precedes ``02:30:00 PM``
-    and mixed-calendar entries order identically by true timeline.
+    Normalizes 12h AM/PM, 24h, ISO timestamps with milliseconds, and multi-calendar dates
+    into a single monotonically ordered comparison key so ``09:00:00 AM`` always precedes
+    ``02:30:00 PM`` and mixed-calendar entries order identically by true timeline.
     Returns ``None`` if *value* is not a recognized date or time string.
     """
     raw = _BIDI_RE.sub("", normalize_digits(str(value or ""))).strip()
@@ -494,9 +508,9 @@ def chronological_sort_key(
             else (int(m_date.group(1)) * 400 + int(m_date.group(2)) * 32 + int(m_date.group(3)))
         )
         tail = m_date.group(4).strip()
-        t_parts = parse_time_parts(tail) if tail else None
-        h, m, s = t_parts if t_parts is not None else (0, 0, 0)
-        return (0, ordinal, h, m, s)
+        t_parts = parse_time_parts_precise(tail) if tail else None
+        h, m, s, us = t_parts if t_parts is not None else (0, 0, 0, 0)
+        return (0, ordinal, h, m, s, us)
 
     # Case 2: DD/MM/YYYY format
     m_dmy = re.match(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{4})(.*)$", normalized)
@@ -505,16 +519,16 @@ def chronological_sort_key(
         g_date = parse_date_to_gregorian(f"{y:04d}/{mth:02d}/{d:02d}", fallback_cal=fallback_cal)
         ordinal = g_date.toordinal() if g_date is not None else (y * 400 + mth * 32 + d)
         tail = m_dmy.group(4).strip()
-        t_parts = parse_time_parts(tail) if tail else None
-        h, m, s = t_parts if t_parts is not None else (0, 0, 0)
-        return (0, ordinal, h, m, s)
+        t_parts = parse_time_parts_precise(tail) if tail else None
+        h, m, s, us = t_parts if t_parts is not None else (0, 0, 0, 0)
+        return (0, ordinal, h, m, s, us)
 
     # Case 3: Pure time string (e.g. '09:15:00 AM' vs '02:30:00 PM')
-    if re.match(r"^\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm|ق\.?\s*ظ|ب\.?\s*ظ))?$", normalized, re.IGNORECASE):
-        t_parts = parse_time_parts(normalized)
+    if re.match(r"^\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d{1,6})?)?(?:\s*(?:am|pm|ق\.?\s*ظ|ب\.?\s*ظ))?$", normalized, re.IGNORECASE):
+        t_parts = parse_time_parts_precise(normalized)
         if t_parts is not None:
-            h, m, s = t_parts
-            return (0, 0, h, m, s)
+            h, m, s, us = t_parts
+            return (0, 0, h, m, s, us)
 
     return None
 
@@ -564,6 +578,13 @@ _DATE_ONLY_COLUMNS = {
 
 _TIME_ONLY_COLUMNS = set()
 
+_SYSTEM_AUDIT_COLUMNS = {
+    "created_at",
+    "updated_at",
+    "last_modified_at",
+    "last_login_at",
+}
+
 _DATETIME_COLUMNS = {
     "purchase_date",
     "sale_datetime",
@@ -571,9 +592,6 @@ _DATETIME_COLUMNS = {
     "proforma_datetime",
     "invoice_datetime",
     "action_time",
-    "created_at",
-    "updated_at",
-    "last_login_at",
 }
 
 # Retained for backward-compatible inspection/tests
@@ -649,6 +667,8 @@ def discover_datetime_columns(conn) -> Dict[str, Dict[str, Any]]:
 
         for col in col_names:
             low = col.lower()
+            if low in _SYSTEM_AUDIT_COLUMNS:
+                continue
             if low in _DATETIME_COLUMNS or low.endswith("_datetime") or low.endswith("_at"):
                 datetime_cols.append(col)
             elif low in _TIME_ONLY_COLUMNS or (low.endswith("_time") and low != "action_time"):
