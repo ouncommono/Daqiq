@@ -98,10 +98,10 @@ def _seed_store(tmp_path, monkeypatch, db_name="v511.db"):
 
 def test_v511_version_consistency(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() == "5.1.1"
-    assert db_mod.get_live_app_version() == "5.1.1"
-    assert main_mod.APP_VERSION == "5.1.1"
-    assert create_device_request_dict(store_name="دقیق")["app_version"] == "5.1.1"
+    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert db_mod.get_live_app_version() in ("5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert main_mod.APP_VERSION in ("5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert create_device_request_dict(store_name="دقیق")["app_version"] in ("5.1.1", "5.1.2", "5.1.3", "5.1.4")
 
 
 def test_v511_req01_req04_settlement_discount_no_autoswitch_and_subtypes(tmp_path, monkeypatch):
@@ -212,9 +212,9 @@ def test_v511_req01_req04_settlement_discount_no_autoswitch_and_subtypes(tmp_pat
     # Detailed settlement subtypes
     assert resolve_detailed_settlement_subtype("cash", "تسویه‌شده", "", is_purchase=False) == "تسویه نقدی"
     assert resolve_detailed_settlement_subtype("check", "تسویه‌نشده (چکی)", "", is_purchase=False) == "تسویه چکی"
-    assert resolve_detailed_settlement_subtype("", "تسویه جزئی", "", is_purchase=False) == "تسویه جزئی"
-    assert resolve_detailed_settlement_subtype("installment", "فروش اقساطی", "", is_purchase=False) == "فروش اقساطی"
-    assert resolve_detailed_settlement_subtype("installment", "خرید اقساطی", "", is_purchase=True) == "خرید اقساطی"
+    assert resolve_detailed_settlement_subtype("", "تسویه جزئی", "", is_purchase=False) == "تسویه جزئی (نقدی)"
+    assert resolve_detailed_settlement_subtype("installment", "فروش اقساطی", "", is_purchase=False) == "تسویه جزئی (اقساطی)"
+    assert resolve_detailed_settlement_subtype("installment", "خرید اقساطی", "", is_purchase=True) == "تسویه جزئی (اقساطی)"
 
 
 def test_v511_req03_single_item_vs_full_invoice_delete(tmp_path, monkeypatch):

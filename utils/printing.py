@@ -192,6 +192,7 @@ class PrintDocumentSpec:
     signatures: Optional[Tuple[str, str]] = None
     chart_png_bytes: Optional[bytes] = None
     customer_privacy_strict: bool = False
+    calendar_mode: str = "jalali"
 
 
 # ---------------------------------------------------------------------------
@@ -256,7 +257,7 @@ def build_sales_invoice_spec(
         line_total = int(item.get("total_amount") or 0)
         paid = int(item.get("paid_amount") or 0)
         inv_key = str(item.get("invoice_number") or f"__row_{idx}")
-        if item.get("hdr_extra_cost_total") is not None and inv_key not in inv_extra_seen:
+        if str(item.get("hdr_extra_cost_mode") or "separate") != "proportional" and item.get("hdr_extra_cost_total") is not None and inv_key not in inv_extra_seen:
             inv_extra_seen[inv_key] = int(item.get("hdr_extra_cost_total") or 0)
         if item.get("hdr_paid_amount") is not None and inv_key not in inv_paid_seen:
             inv_paid_seen[inv_key] = int(item.get("hdr_paid_amount") or 0)
@@ -319,18 +320,20 @@ def build_sales_invoice_spec(
     if pay_adj != 0:
         lbl_adj = "تخفیف تسویه" if pay_adj < 0 else "تشدید تسویه"
         summary.append((lbl_adj, f"{_fmt_int_fa(abs(pay_adj))} تومان"))
-    if any_installment:
-        summary.append(("نحوه پرداخت", sub_lbl or "فروش اقساطی"))
-        summary.append(("مبلغ پرداخت‌شده / پیش‌پرداخت", f"{_fmt_int_fa(grand_paid)} تومان"))
-        summary.append(("مانده حساب", f"{_fmt_int_fa(remaining)} تومان"))
-    elif is_chk:
-        chk_parts = ["تسویه چکی"]
+    if is_chk:
+        chk_parts = [sub_lbl or ("تسویه جزئی (چکی)" if remaining > 0 else "تسویه چکی")]
         if chk_due:
             chk_parts.append(f"سررسید: {to_persian_digits(chk_due)}")
         if chk_st_fa:
             chk_parts.append(chk_st_fa)
         summary.append(("نحوه پرداخت", " — ".join(chk_parts)))
         summary.append(("مبلغ پرداخت‌شده", f"{_fmt_int_fa(grand_paid)} تومان"))
+        if remaining > 0:
+            summary.append(("مانده حساب", f"{_fmt_int_fa(remaining)} تومان"))
+    elif any_installment:
+        summary.append(("نحوه پرداخت", sub_lbl or "تسویه جزئی (اقساطی)"))
+        summary.append(("مبلغ پرداخت‌شده / پیش‌پرداخت", f"{_fmt_int_fa(grand_paid)} تومان"))
+        summary.append(("مانده حساب", f"{_fmt_int_fa(remaining)} تومان"))
     elif remaining > 0 and st_lbl != "تسویه‌شده":
         summary.append(("وضعیت پرداخت", sub_lbl or st_lbl))
         summary.append(("مبلغ پرداخت‌شده", f"{_fmt_int_fa(grand_paid)} تومان"))
@@ -780,7 +783,7 @@ def build_section_table_spec(
                 to_persian_digits(idx),
                 _get(r, "نام تأمین‌کننده"),
                 to_persian_digits(_get(r, "تلفن تماس")),
-                to_persian_digits(_get(r, "تعداد محموله‌های خرید", default="۰")),
+                to_persian_digits(_get(r, "تعداد فاکتورهای خرید", "تعداد محموله‌های خرید", default="۰")),
                 to_persian_digits(_get(r, "مجموع مبلغ خرید (تومان)", default="۰")),
                 to_persian_digits(_get(r, "مجموع پرداخت‌شده (تومان)", default="۰")),
                 _fmt_int_fa(debt),
@@ -813,7 +816,7 @@ def build_section_table_spec(
                 to_persian_digits(_get(r, "جمع کل خرید (تومان)", "جمع کل خرید", default="۰")),
                 to_persian_digits(_get(r, "مجموع پرداختی (تومان)", "مجموع پرداختی", default="۰")),
                 _fmt_int_fa(debt),
-                to_persian_digits(_get(r, "اقساط سررسید گذشته", default="۰")),
+                to_persian_digits(_get(r, "اقساط معوق", "اقساط سررسید گذشته", default="۰")),
             ])
         return PrintDocumentSpec(
             section_key="customers",
@@ -835,7 +838,7 @@ def build_section_table_spec(
             rows.append([
                 to_persian_digits(idx),
                 _get(r, "نام کاربر", "نام و نام خانوادگی"),
-                _get(r, "نقش / سمت", "سمت"),
+                _get(r, "نقش", "نقش / سمت", "سمت"),
                 to_persian_digits(_get(r, "تلفن تماس")),
                 _get(r, "سطح دسترسی"),
                 _get(r, "وضعیت فعالیت"),
@@ -854,7 +857,7 @@ def build_section_table_spec(
         )
 
     if section_key == "service_catalog":
-        headers = ["ردیف", "کد خدمت", "نوع خدمت", "عنوان خدمت", "هزینه خدمت (تومان)"]
+        headers = ["ردیف", "کد خدمت", "نوع خدمت", "عنوان خدمت", "هزینه خدمت (تومان)", "هزینه جانبی پیش‌فرض"]
         rows = []
         for idx, r in enumerate(raw_rows, 1):
             rows.append([
@@ -863,6 +866,7 @@ def build_section_table_spec(
                 _get(r, "نوع خدمت"),
                 _get(r, "عنوان خدمت"),
                 to_persian_digits(_get(r, "هزینه خدمت (تومان)", default="۰")),
+                to_persian_digits(_get(r, "هزینه جانبی پیش‌فرض", default="۰")),
             ])
         return PrintDocumentSpec(
             section_key=section_key,
@@ -873,7 +877,7 @@ def build_section_table_spec(
             headers=headers,
             rows=rows,
             right_align_cols={2, 3},
-            col_widths_pct=[8, 13, 20, 41, 18],
+            col_widths_pct=[7, 12, 18, 33, 15, 15],
         )
 
     if section_key == "employee_performance":
@@ -1576,6 +1580,15 @@ def export_spec_to_docx(
     is_land = str(orientation or "").strip().lower() == "landscape"
     body_pt = 9.0 if is_a5 else 10.0
     head_pt = 12.0 if is_a5 else 14.0
+    meta_pt = 8.2 if is_a5 else 9.0
+
+    def _add_gap(pt_after: float = 4.0) -> None:
+        gp = doc.add_paragraph()
+        gp.paragraph_format.space_before = Pt(0)
+        gp.paragraph_format.space_after = Pt(pt_after)
+        gp.paragraph_format.line_spacing = 1.0
+        gr = gp.add_run("")
+        gr.font.size = Pt(1)
 
     doc = Document()
     sec = doc.sections[0]
@@ -1591,9 +1604,24 @@ def export_spec_to_docx(
 
     usable_w_mm = max(80.0, float(w_mm) - 18.0)
 
-    # Header band (logical RTL column order with <w:bidiVisual/>: 28% shop, 44% title, 28% date)
+    # Header band matching PDF (.header-box: outer 1.5px border, no inner cell borders; .doc-title: boxed #EFEFEF)
     hdr_tbl = doc.add_table(rows=1, cols=3)
     _set_table_rtl_and_borders(hdr_tbl)
+    hdr_tblPr = hdr_tbl._tbl.tblPr
+    for old_brd in hdr_tblPr.findall(qn("w:tblBorders")):
+        hdr_tblPr.remove(old_brd)
+    hdr_tblPr.append(
+        parse_xml(
+            f'<w:tblBorders {nsdecls("w")}>'
+            '<w:top w:val="single" w:sz="12" w:space="0" w:color="000000"/>'
+            '<w:bottom w:val="single" w:sz="12" w:space="0" w:color="000000"/>'
+            '<w:left w:val="single" w:sz="12" w:space="0" w:color="000000"/>'
+            '<w:right w:val="single" w:sz="12" w:space="0" w:color="000000"/>'
+            '<w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+            '<w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+            "</w:tblBorders>"
+        )
+    )
     _apply_table_col_grid(hdr_tbl, usable_w_mm, [28.0, 44.0, 28.0])
     c0, c1, c2 = hdr_tbl.rows[0].cells
     _set_cell_pct_width(c0, 28.0)
@@ -1613,9 +1641,20 @@ def export_spec_to_docx(
         p0_sub = c0.add_paragraph()
         _set_paragraph_rtl(p0_sub)
         p0_sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        _write_docx_runs_with_date_isolation(p0_sub, f"تلفن: {spec.shop_phone}", font_name="B Nazanin", size_pt=body_pt - 0.5, bold=True)
+        _write_docx_runs_with_date_isolation(p0_sub, f"تلفن: {spec.shop_phone}", font_name="B Nazanin", size_pt=meta_pt, bold=True)
 
     _shade_cell(c1, "EFEFEF")
+    c1_tcPr = c1._tc.get_or_add_tcPr()
+    c1_tcPr.append(
+        parse_xml(
+            f'<w:tcBorders {nsdecls("w")}>'
+            '<w:top w:val="single" w:sz="12" w:space="0" w:color="000000"/>'
+            '<w:bottom w:val="single" w:sz="12" w:space="0" w:color="000000"/>'
+            '<w:left w:val="single" w:sz="12" w:space="0" w:color="000000"/>'
+            '<w:right w:val="single" w:sz="12" w:space="0" w:color="000000"/>'
+            "</w:tcBorders>"
+        )
+    )
     p1 = c1.paragraphs[0]
     _set_paragraph_rtl(p1)
     p1.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -1624,10 +1663,11 @@ def export_spec_to_docx(
     p2 = c2.paragraphs[0]
     _set_paragraph_rtl(p2)
     p2.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    _write_docx_runs_with_date_isolation(p2, f"تاریخ چاپ: {spec.print_time or '-'}", font_name="B Nazanin", size_pt=body_pt - 0.5, bold=True)
+    _write_docx_runs_with_date_isolation(p2, f"تاریخ چاپ: {spec.print_time or '-'}", font_name="B Nazanin", size_pt=meta_pt, bold=True)
 
     # Metadata strip
     if spec.meta_pairs:
+        _add_gap(4.0)
         m_tbl = doc.add_table(rows=1, cols=len(spec.meta_pairs))
         _set_table_rtl_and_borders(m_tbl)
         meta_pct = 100.0 / max(1, len(spec.meta_pairs))
@@ -1641,7 +1681,7 @@ def export_spec_to_docx(
             p = cell.paragraphs[0]
             _set_paragraph_rtl(p)
             p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            _write_docx_runs_with_date_isolation(p, f"{mk}: {mv}", font_name="B Nazanin", size_pt=body_pt - 0.5, bold=True)
+            _write_docx_runs_with_date_isolation(p, f"{mk}: {mv}", font_name="B Nazanin", size_pt=meta_pt, bold=True)
 
     # Chart snapshot if present
     if spec.chart_png_bytes:
@@ -1652,6 +1692,7 @@ def export_spec_to_docx(
 
     # Data table with w:tblHeader (repeating header across pages), w:cantSplit, centered cells & col_widths_pct
     if spec.headers:
+        _add_gap(4.0)
         tbl = doc.add_table(rows=1 + len(spec.rows), cols=len(spec.headers))
         _set_table_rtl_and_borders(tbl)
         equal_pct = 100.0 / max(1, len(spec.headers))
@@ -1690,7 +1731,7 @@ def export_spec_to_docx(
                 _set_cell_pct_width(cell, pct)
                 cell.width = Mm(usable_w_mm * pct / 100.0)
                 if r_idx % 2 == 0:
-                    _shade_cell(cell, "F3F4F6")
+                    _shade_cell(cell, "FAFAFA")
                 p = cell.paragraphs[0]
                 _set_paragraph_rtl(p)
                 p.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -1727,10 +1768,18 @@ def export_spec_to_docx(
             _write_docx_runs_with_date_isolation(vp, sv, font_name="B Nazanin", size_pt=body_pt, bold=True)
 
     if spec.notes:
-        np = doc.add_paragraph()
+        _add_gap(4.0)
+        n_tbl = doc.add_table(rows=1, cols=1)
+        _set_table_rtl_and_borders(n_tbl)
+        _apply_table_col_grid(n_tbl, usable_w_mm, [100.0])
+        nc = n_tbl.rows[0].cells[0]
+        _set_cell_pct_width(nc, 100.0)
+        nc.width = Mm(usable_w_mm)
+        _shade_cell(nc, "FAFAFA")
+        np = nc.paragraphs[0]
         _set_paragraph_rtl(np)
         np.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-        _write_docx_runs_with_date_isolation(np, f"توضیحات: {spec.notes}", font_name="B Nazanin", size_pt=body_pt - 0.5, bold=True)
+        _write_docx_runs_with_date_isolation(np, f"توضیحات: {spec.notes}", font_name="B Nazanin", size_pt=meta_pt, bold=True)
 
     if spec.signatures:
         sig_p = doc.add_paragraph()
@@ -1873,6 +1922,7 @@ class PrintPreviewDialog(QDialog):
         self.preview = QPrintPreviewWidget(self.printer, self)
         self.preview.paintRequested.connect(self._on_paint_requested)
         root.addWidget(self.preview, 1)
+        self.preview.fitToWidth()
 
     def current_spec(self) -> Optional[PrintDocumentSpec]:
         attached = getattr(self._spec_or_builder, "spec", None)
@@ -1905,6 +1955,7 @@ class PrintPreviewDialog(QDialog):
         orient = str(self.cb_orientation.currentData() or "portrait")
         configure_printer(self.printer, paper_size=paper, orientation=orient)
         self.preview.updatePreview()
+        self.preview.fitToWidth()
 
     def _save_docx(self) -> None:
         if callable(self._word_export_guard) and not self._word_export_guard():
@@ -1913,7 +1964,11 @@ class PrintPreviewDialog(QDialog):
         if spec is None:
             QMessageBox.warning(self, "خروجی Word", "قالب داده‌های این سند برای تبدیل به Word آماده نیست.")
             return
-        suggested_name = default_print_filename(f"Daqiq_{spec.section_key or 'Doc'}", "docx")
+        suggested_name = default_print_filename(
+            f"Daqiq_{spec.section_key or 'Doc'}",
+            "docx",
+            calendar_mode=spec.calendar_mode or "jalali",
+        )
         path, _ = QFileDialog.getSaveFileName(
             self, "ذخیره فایل قابل ویرایش Word", suggested_name, "Word Document (*.docx)"
         )
@@ -1930,7 +1985,12 @@ class PrintPreviewDialog(QDialog):
     def _save_pdf(self) -> None:
         spec = self.current_spec()
         sec_key = spec.section_key if spec is not None else "Print"
-        suggested_name = default_print_filename(f"Daqiq_{sec_key or 'Print'}", "pdf")
+        cal_mode = spec.calendar_mode if spec is not None else "jalali"
+        suggested_name = default_print_filename(
+            f"Daqiq_{sec_key or 'Print'}",
+            "pdf",
+            calendar_mode=cal_mode or "jalali",
+        )
         path, _ = QFileDialog.getSaveFileName(
             self, "ذخیره فایل PDF", suggested_name, "PDF Files (*.pdf)"
         )

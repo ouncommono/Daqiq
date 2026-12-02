@@ -17,6 +17,7 @@ import hashlib
 import random
 from decimal import Decimal, ROUND_HALF_EVEN
 from utils import datetime_format
+from utils.datetime_format import chronological_sort_key
 
 APP_VERSION = "4.8.4"
 # SQLite database schema version written into PRAGMA user_version and settings.schema_version.
@@ -166,7 +167,7 @@ def get_live_app_version() -> str:
                     return text
         except OSError:
             pass
-    return "5.1.1"
+    return "5.1.4"
 
 SQLITE_INTEGER_MIN = -(1 << 63)
 SQLITE_INTEGER_MAX = (1 << 63) - 1
@@ -719,9 +720,9 @@ def reconcile_app_config(raw_cfg=None):
         cfg["default_min_inventory"] = 1
     try:
         profit_raw = cfg.get("default_profit_pct", 20)
-        cfg["default_profit_pct"] = max(0, int(float(20 if profit_raw is None else profit_raw)))
+        cfg["default_profit_pct"] = max(0.0, round(float(20 if profit_raw is None else profit_raw), 2))
     except (TypeError, ValueError):
-        cfg["default_profit_pct"] = 20
+        cfg["default_profit_pct"] = 20.0
 
     if not isinstance(cfg.get("auto_backup_last_success_by_db"), dict):
         cfg["auto_backup_last_success_by_db"] = {}
@@ -879,6 +880,33 @@ def allocate_extra_cost(total_extra: int, weights, mode: str = "proportional") -
     return shares
 
 
+def normalize_settlement_status_label(
+    status: str,
+    payment_type: str = "",
+    paid_amount: int = 0,
+    total_amount: int = 0,
+) -> str:
+    """Normalize Persian settlement status into one of: تسویه‌شده | تسویه جزئی | تسویه‌نشده."""
+    raw = str(status or "").strip()
+    compact = raw.replace(" ", "").replace("\u200c", "")
+    tot = int(total_amount or 0)
+    paid = int(paid_amount or 0)
+    if compact in ("تسویهنشده",):
+        return "تسویه‌نشده"
+    if tot > 0:
+        if paid >= tot:
+            return "تسویه‌شده"
+        if 0 < paid < tot:
+            return "تسویه جزئی"
+        if paid <= 0 and compact in ("تسویهنشده",):
+            return "تسویه‌نشده"
+    if compact in ("تسویهشده", "تسویهکامل"):
+        return "تسویه‌شده"
+    if compact in ("تسویهجزئی", "فروشاقساطی", "خریداقساطی"):
+        return "تسویه جزئی"
+    return raw or "تسویه‌شده"
+
+
 def resolve_detailed_settlement_subtype(
     payment_type: str,
     settlement_status: str,
@@ -886,24 +914,42 @@ def resolve_detailed_settlement_subtype(
     *,
     is_purchase: bool = False,
 ) -> str:
-    """Return canonical Persian settlement label for reports and storage."""
+    """Return canonical Persian settlement label for reports, storage, and print."""
     ptype = str(payment_type or "").strip().lower()
-    st = str(settlement_status or "").strip()
+    st_raw = str(settlement_status or "").strip()
+    st = normalize_settlement_status_label(st_raw)
     sub = str(settlement_subtype or "").strip()
-    if (
-        ptype == "installment"
-        or st in ("فروش اقساطی", "خرید اقساطی")
-        or sub in ("فروش اقساطی", "خرید اقساطی", "پرداخت اقساطی")
-    ):
-        return "خرید اقساطی" if (is_purchase or st == "خرید اقساطی" or sub == "خرید اقساطی") else "فروش اقساطی"
-    if ptype == "check" or sub == "تسویه چکی":
-        return "تسویه چکی"
-    if st == "تسویه جزئی" or sub == "تسویه جزئی":
-        return "تسویه جزئی"
-    if st in ("تسویه‌نشده", "تسویه نشده"):
+
+    if ptype in ("نقدی", "cash"):
+        ptype = "cash"
+    elif ptype in ("چکی", "check"):
+        ptype = "check"
+    elif ptype in ("اقساطی", "installment"):
+        ptype = "installment"
+    elif ptype == "partial" or not ptype:
+        if "اقساط" in sub or "اقساط" in st_raw:
+            ptype = "installment"
+        elif "چک" in sub:
+            ptype = "check"
+        else:
+            ptype = "cash"
+
+    if st == "تسویه جزئی":
+        if ptype == "installment":
+            return "تسویه جزئی (اقساطی)"
+        if ptype == "check":
+            return "تسویه جزئی (چکی)"
+        return "تسویه جزئی (نقدی)"
+    if st == "تسویه‌نشده":
+        if ptype == "installment":
+            return "تسویه‌نشده (اقساطی)"
+        if ptype == "check":
+            return "تسویه‌نشده (چکی)"
         return "تسویه‌نشده"
-    if ptype == "partial":
-        return "تسویه جزئی"
+    if ptype == "installment":
+        return "تسویه اقساطی"
+    if ptype == "check":
+        return "تسویه چکی"
     return "تسویه نقدی"
 
 
@@ -2043,6 +2089,11 @@ class DatabaseManager:
                 "CREATE INDEX IF NOT EXISTS idx_proforma_num ON proforma_invoices(proforma_number)",
                 "CREATE INDEX IF NOT EXISTS idx_proforma_status_dt ON proforma_invoices(status, proforma_datetime DESC, id DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_proforma_items_pf ON proforma_items(proforma_id, line_no)",
+                "CREATE INDEX IF NOT EXISTS idx_proforma_items_prod ON proforma_items(product_id)",
+                "CREATE INDEX IF NOT EXISTS idx_proforma_items_batch ON proforma_items(batch_id)",
+                "CREATE INDEX IF NOT EXISTS idx_service_records_cust_dt ON service_records(customer_id, service_datetime DESC, id DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_service_records_cust_phone ON service_records(customer_phone)",
+                "CREATE INDEX IF NOT EXISTS idx_audit_logs_activity ON audit_logs(COALESCE(updated_at, created_at) DESC, id DESC)",
             ):
                 conn.execute(index_sql)
 
@@ -3211,7 +3262,8 @@ class DatabaseManager:
             if hdr_extra > 0:
                 shares = allocate_extra_cost(hdr_extra, [int(r["unit_purchase_price"]) * int(r["initial_qty"]) for r in rows], hdr_mode)
                 for r, sh in zip(rows, shares):
-                    u_c = int(r["unit_purchase_price"]) + round_integer_division(sh, int(r["initial_qty"]))
+                    upg_u = int(r["upgrade_cost_unit"] or 0) if "upgrade_cost_unit" in r.keys() else 0
+                    u_c = int(r["unit_purchase_price"]) + round_integer_division(sh, int(r["initial_qty"])) + upg_u
                     conn.execute("UPDATE batches SET extra_cost_total=?, unit_cost_price=? WHERE id=?", (sh, u_c, int(r["id"])))
             conn.execute(
                 "UPDATE invoice_headers SET total_amount=?, paid_amount=?, item_count=? WHERE invoice_kind='batch' AND invoice_number=?",
@@ -3877,24 +3929,31 @@ class DatabaseManager:
         if resolved_payment_type == "check" and not clean_chk_due:
             raise ValueError("برای تسویه چکی، تاریخ سررسید چک باید مشخص شود.")
 
-        if resolved_payment_type == "check":
-            total_paid_val = total_invoice_bill
-            inv_status = "تسویه‌شده"
-        elif installment_plan:
+        req_status = normalize_settlement_status_label(settlement_status) if settlement_status is not None else None
+        if installment_plan:
             total_paid_val = self._batch_integer(paid_amount, "پیش‌پرداخت")
             if total_paid_val > total_invoice_bill:
                 raise ValueError("پیش‌پرداخت نمی‌تواند از مبلغ کل فاکتور خرید بیشتر باشد.")
-            if total_invoice_bill - total_paid_val <= 0:
+            if total_invoice_bill - total_paid_val <= 0 and req_status != "تسویه‌شده":
                 raise ValueError("برای خرید اقساطی باید مبلغی پس از پیش‌پرداخت باقی بماند.")
-            inv_status = "خرید اقساطی"
-        elif str(settlement_status or "").strip() == "تسویه‌شده":
+            inv_status = "تسویه‌شده" if (req_status == "تسویه‌شده" or total_paid_val >= total_invoice_bill) else "تسویه جزئی"
+        elif req_status == "تسویه‌شده":
             inv_status = "تسویه‌شده"
             p_raw = self._batch_integer(paid_amount, "مبلغ پرداخت‌شده")
             total_paid_val = p_raw if p_raw > 0 else total_invoice_bill
+        elif req_status == "تسویه جزئی":
+            inv_status = "تسویه جزئی"
+            total_paid_val = min(total_invoice_bill, self._batch_integer(paid_amount, "مبلغ پرداخت‌شده"))
+        elif req_status == "تسویه‌نشده":
+            inv_status = "تسویه‌نشده"
+            total_paid_val = 0
+        elif resolved_payment_type == "check":
+            total_paid_val = total_invoice_bill
+            inv_status = "تسویه‌شده"
         else:
             total_paid_val, inv_status = self._purchase_settlement(total_invoice_bill, paid_amount)
-            if inv_status != "تسویه‌شده" and resolved_payment_type == "cash":
-                resolved_payment_type = "partial"
+        if resolved_payment_type == "partial":
+            resolved_payment_type = "cash"
         clean_subtype = resolve_detailed_settlement_subtype(
             resolved_payment_type, inv_status, clean_subtype, is_purchase=True
         )
@@ -3995,7 +4054,7 @@ class DatabaseManager:
 
             first_batch_id = inserted_batches[0]["id"]
             first_inst_paid_amt = 0
-            if installment_plan:
+            if installment_plan and (total_invoice_bill - total_paid_val > 0):
                 plan_res = self._create_supplier_installment_plan_tx(
                     conn=conn,
                     purchase_invoice_code=p_inv_input,
@@ -4018,11 +4077,17 @@ class DatabaseManager:
                 final_paid_total = total_paid_val + first_inst_paid_amt
             else:
                 final_paid_total = min(total_invoice_bill, total_paid_val + first_inst_paid_amt)
-            if resolved_payment_type == "check":
+            if req_status == "تسویه‌شده":
+                final_status = "تسویه‌شده"
+            elif req_status == "تسویه جزئی":
+                final_status = "تسویه جزئی"
+            elif req_status == "تسویه‌نشده":
+                final_status = "تسویه‌نشده"
+            elif resolved_payment_type == "check":
                 final_status = "تسویه‌شده"
             elif installment_plan:
                 final_status = (
-                    "تسویه‌شده" if final_paid_total >= total_invoice_bill else "خرید اقساطی"
+                    "تسویه‌شده" if final_paid_total >= total_invoice_bill else "تسویه جزئی"
                 )
             else:
                 final_status = inv_status
@@ -4037,18 +4102,18 @@ class DatabaseManager:
                         line_paid = min(brow["line_bill"], rem_paid)
                         rem_paid = max(0, rem_paid - line_paid)
                     line_status = "تسویه‌شده"
-                elif final_paid_total >= total_invoice_bill:
+                elif final_paid_total >= total_invoice_bill and final_status != "تسویه جزئی":
                     line_paid = brow["line_bill"]
                     line_status = "تسویه‌شده"
                 elif final_paid_total == 0:
                     line_paid = 0
-                    line_status = "خرید اقساطی" if installment_plan else "تسویه‌نشده"
+                    line_status = "تسویه جزئی" if (installment_plan or final_status == "تسویه جزئی") else "تسویه‌نشده"
                 else:
                     line_paid = min(brow["line_bill"], rem_paid)
                     rem_paid = max(0, rem_paid - line_paid)
                     line_status = (
                         "تسویه‌شده" if line_paid >= brow["line_bill"]
-                        else ("خرید اقساطی" if installment_plan else ("تسویه‌نشده" if line_paid == 0 else "تسویه جزئی"))
+                        else ("تسویه جزئی" if (installment_plan or line_paid > 0) else "تسویه‌نشده")
                     )
                 conn.execute(
                     "UPDATE batches SET paid_amount=?, settlement_status=? WHERE id=?",
@@ -4286,6 +4351,93 @@ class DatabaseManager:
             enforce_unique_invoice=True,
             return_invoice_number=True,
         )
+
+    def recalculate_purchase_extra_cost(
+        self,
+        purchase_invoice_code: str,
+        extra_cost_total: int,
+        extra_cost_mode: str = "proportional",
+        preserve_margin: bool = True,
+        *,
+        expected_existing_version=None,
+    ) -> dict:
+        """Recalculate incidental cost allocation, unit costs, suggested sell prices, and linked sales profits on an existing purchase invoice."""
+        pinv = str(purchase_invoice_code or "").strip()
+        if not pinv:
+            raise ValueError("شناسه فاکتور خرید برای محاسبه مجدد مشخص نشده است.")
+        hdr_extra = self._batch_integer(extra_cost_total, "هزینه جانبی فاکتور")
+        mode = normalize_extra_cost_mode(extra_cost_mode)
+
+        def _tx(conn):
+            if expected_existing_version is not None:
+                self._check_invoice_header_version_tx(
+                    conn, "batch", pinv, expected_existing_version, "فاکتور خرید"
+                )
+            rows = conn.execute(
+                """SELECT id, initial_qty, unit_purchase_price, upgrade_cost_unit, profit_pct,
+                          suggested_sell_price, paid_amount
+                   FROM batches
+                   WHERE purchase_invoice_code=? OR invoice_number=? OR batch_code=?
+                   ORDER BY id ASC""",
+                (pinv, pinv, pinv),
+            ).fetchall()
+            if not rows:
+                return {"updated_batches": 0, "updated_sales": 0}
+            weights = [int(r["unit_purchase_price"]) * int(r["initial_qty"]) for r in rows]
+            shares = allocate_extra_cost(hdr_extra, weights, mode)
+            base_sum = sum(weights)
+            tot_bill = base_sum + hdr_extra
+            paid_sum = sum(int(r["paid_amount"] or 0) for r in rows)
+            updated_sales = 0
+            for r, sh in zip(rows, shares):
+                bid = int(r["id"])
+                iqty = max(1, int(r["initial_qty"] or 1))
+                u_buy = int(r["unit_purchase_price"] or 0)
+                upg_u = int(r["upgrade_cost_unit"] or 0)
+                e_per_u = round_integer_division(sh, iqty)
+                u_cost = self._batch_integer(u_buy + e_per_u + upg_u, "بهای تمام‌شده واحد")
+                old_pct = float(r["profit_pct"] or 0.0)
+                if preserve_margin:
+                    s_sell = self._batch_integer(
+                        round_percentage_amount(u_cost, 100.0 + old_pct),
+                        "قیمت فروش پیشنهادی",
+                    )
+                    new_pct = round(((s_sell - u_cost) / u_cost) * 100, 2) if u_cost > 0 else old_pct
+                else:
+                    s_sell = int(r["suggested_sell_price"] or 0)
+                    new_pct = round(((s_sell - u_cost) / u_cost) * 100, 2) if u_cost > 0 else 0.0
+                conn.execute(
+                    """UPDATE batches
+                       SET extra_cost_total=?, unit_cost_price=?, suggested_sell_price=?, profit_pct=?
+                       WHERE id=?""",
+                    (sh, u_cost, s_sell, new_pct, bid),
+                )
+                s_rows = conn.execute(
+                    "SELECT id, qty, actual_unit_price FROM sales WHERE batch_id=?",
+                    (bid,),
+                ).fetchall()
+                for sr in s_rows:
+                    u_prof = self._sqlite_integer(int(sr["actual_unit_price"]) - u_cost, "سود هر واحد")
+                    t_prof = self._sqlite_integer(u_prof * int(sr["qty"]), "سود کل فروش")
+                    conn.execute(
+                        "UPDATE sales SET unit_cost_price=?, unit_profit=?, total_profit=? WHERE id=?",
+                        (u_cost, u_prof, t_prof, int(sr["id"])),
+                    )
+                    updated_sales += 1
+            conn.execute(
+                """UPDATE invoice_headers
+                   SET extra_cost_total=?, extra_cost_mode=?, total_amount=?, paid_amount=?
+                   WHERE invoice_kind='batch' AND invoice_number=?""",
+                (hdr_extra, mode, tot_bill, paid_sum, pinv),
+            )
+            self.log_audit(
+                conn,
+                "محاسبه مجدد هزینه جانبی خرید",
+                f"فاکتور: {pinv} | مبلغ هزینه جانبی: {hdr_extra:,} | حالت: {mode}",
+            )
+            return {"updated_batches": len(rows), "updated_sales": updated_sales}
+
+        return self.run_write_transaction(_tx)
 
     def update_batch(
         self,
@@ -4832,6 +4984,11 @@ class DatabaseManager:
         customer_phone = str(customer_phone or "").strip()
         notes = str(notes or "").strip()
         sale_datetime = str(sale_datetime or "").strip()
+        if not sale_datetime:
+            sale_datetime = datetime_format.get_now_datetime(
+                self.cfg.get("calendar_type", "jalali"),
+                self.cfg.get("time_format", "24h"),
+            )
         clean_subtype = str(settlement_subtype or "").strip()
         resolved_payment_type = str(payment_type or "cash").strip().lower()
         if clean_subtype == "تسویه چکی" and not installment_plan:
@@ -4993,11 +5150,12 @@ class DatabaseManager:
                 expected_existing_version=expected_existing_version,
             )
 
+        req_status = normalize_settlement_status_label(settlement_status) if settlement_status is not None else None
         if installment_plan:
             if paid_amount > total_invoice_amount:
                 raise ValueError("پیش‌پرداخت نمی‌تواند بیشتر از مبلغ کل فاکتور باشد.")
             financed_amount = total_invoice_amount - paid_amount
-            if financed_amount <= 0:
+            if financed_amount <= 0 and req_status != "تسویه‌شده":
                 raise ValueError("برای فروش اقساطی باید مبلغی پس از پیش‌پرداخت باقی بماند.")
             if customer_id is None and customer_name:
                 customer_id = self.get_or_create_customer(
@@ -5023,24 +5181,25 @@ class DatabaseManager:
                     operator_name=operator_name,
                 )
 
-        if resolved_payment_type == "check":
+        if installment_plan:
+            inv_paid_initial = paid_amount
+            inv_status = "تسویه‌شده" if (req_status == "تسویه‌شده" or paid_amount >= total_invoice_amount) else "تسویه جزئی"
+        elif req_status == "تسویه‌شده":
+            inv_status = "تسویه‌شده"
+            inv_paid_initial = (
+                paid_amount
+                if (paid_amount is not None and int(paid_amount) > 0)
+                else total_invoice_amount
+            )
+        elif req_status == "تسویه‌نشده":
+            inv_status = "تسویه‌نشده"
+            inv_paid_initial = 0
+        elif req_status == "تسویه جزئی":
+            inv_status = "تسویه جزئی"
+            inv_paid_initial = min(total_invoice_amount, paid_amount)
+        elif resolved_payment_type == "check":
             inv_paid_initial = total_invoice_amount
             inv_status = "تسویه‌شده"
-        elif installment_plan:
-            inv_paid_initial = paid_amount
-            inv_status = "فروش اقساطی"
-        elif settlement_status in ("تسویه‌شده", "تسویه‌نشده", "تسویه جزئی"):
-            inv_status = settlement_status
-            if inv_status == "تسویه‌شده":
-                inv_paid_initial = (
-                    paid_amount
-                    if (paid_amount is not None and int(paid_amount) > 0)
-                    else total_invoice_amount
-                )
-            elif inv_status == "تسویه‌نشده":
-                inv_paid_initial = 0
-            else:
-                inv_paid_initial = min(total_invoice_amount, paid_amount)
         else:
             if paid_amount >= total_invoice_amount:
                 inv_status = "تسویه‌شده"
@@ -5051,8 +5210,8 @@ class DatabaseManager:
             else:
                 inv_status = "تسویه جزئی"
                 inv_paid_initial = paid_amount
-        if inv_status != "تسویه‌شده" and resolved_payment_type == "cash":
-            resolved_payment_type = "partial"
+        if resolved_payment_type == "partial":
+            resolved_payment_type = "cash"
         clean_subtype = resolve_detailed_settlement_subtype(
             resolved_payment_type, inv_status, clean_subtype, is_purchase=False
         )
@@ -5163,7 +5322,7 @@ class DatabaseManager:
         first_sale_id = inserted_sales[0]["id"]
         first_inst_paid_amt = 0
         sale_d_only = sale_datetime.split(" ")[0]
-        if installment_plan:
+        if installment_plan and (total_invoice_amount - inv_paid_initial > 0):
             plan_res = self._create_installment_plan_tx(
                 conn=conn,
                 sale_id=first_sale_id,
@@ -5185,11 +5344,13 @@ class DatabaseManager:
             final_paid_total = inv_paid_initial + first_inst_paid_amt
         else:
             final_paid_total = min(total_invoice_amount, inv_paid_initial + first_inst_paid_amt)
-        if resolved_payment_type == "check":
+        if req_status in ("تسویه‌شده", "تسویه جزئی", "تسویه‌نشده"):
+            final_status = req_status
+        elif resolved_payment_type == "check":
             final_status = "تسویه‌شده"
         elif installment_plan:
             final_status = (
-                "تسویه‌شده" if final_paid_total >= total_invoice_amount else "فروش اقساطی"
+                "تسویه‌شده" if final_paid_total >= total_invoice_amount else "تسویه جزئی"
             )
         else:
             final_status = inv_status
@@ -5662,6 +5823,7 @@ class DatabaseManager:
             if diff_qty and stock_update.rowcount != 1:
                 raise ValueError("تغییر تعداد فروش با موجودی محموله سازگار نیست.")
 
+            self._sync_invoice_header_after_delete_tx(conn, "sale", old_sale["invoice_number"])
             self.log_audit(
                 conn,
                 "ویرایش فروش",
@@ -5877,6 +6039,11 @@ class DatabaseManager:
         customer_name = str(customer_name or "").strip()
         customer_phone = str(customer_phone or "").strip()
         service_datetime = str(service_datetime or "").strip()
+        if not service_datetime:
+            service_datetime = datetime_format.get_now_datetime(
+                self.cfg.get("calendar_type", "jalali"),
+                self.cfg.get("time_format", "24h"),
+            )
         clean_subtype = str(settlement_subtype or "").strip()
         resolved_payment_type = str(payment_type or "cash").strip().lower()
         if installment_plan:
@@ -6020,10 +6187,11 @@ class DatabaseManager:
 
         total_invoice_bill = self._batch_integer(total_fee + int(extra_cost_total or 0), "جمع کل فاکتور خدمات")
 
+        req_status = normalize_settlement_status_label(settlement_status) if settlement_status is not None else None
         if installment_plan:
             if paid_amount > total_invoice_bill:
                 raise ValueError("پیش‌پرداخت نمی‌تواند بیشتر از مبلغ کل فاکتور خدمات باشد.")
-            if total_invoice_bill - paid_amount <= 0:
+            if total_invoice_bill - paid_amount <= 0 and req_status != "تسویه‌شده":
                 raise ValueError("برای فروش اقساطی خدمات باید مبلغی پس از پیش‌پرداخت باقی بماند.")
             if customer_id is None and customer_name and customer_name != "مشتری حضوری":
                 customer_id = self.get_or_create_customer(
@@ -6049,32 +6217,33 @@ class DatabaseManager:
                     operator_name=operator_name,
                 )
 
-        if resolved_payment_type == "check":
+        if installment_plan:
+            inv_paid_initial = paid_amount
+            inv_status = "تسویه‌شده" if (req_status == "تسویه‌شده" or paid_amount >= total_invoice_bill) else "تسویه جزئی"
+        elif req_status == "تسویه‌شده":
+            inv_status = "تسویه‌شده"
+            inv_paid_initial = (
+                int(paid_amount)
+                if (paid_amount is not None and int(paid_amount) > 0)
+                else total_invoice_bill
+            )
+        elif req_status == "تسویه‌نشده":
+            inv_status = "تسویه‌نشده"
+            inv_paid_initial = 0
+        elif req_status == "تسویه جزئی":
+            inv_status = "تسویه جزئی"
+            inv_paid_initial = min(total_invoice_bill, paid_amount)
+        elif resolved_payment_type == "check":
             inv_paid_initial = total_invoice_bill
             inv_status = "تسویه‌شده"
-        elif installment_plan:
-            inv_paid_initial = paid_amount
-            inv_status = "فروش اقساطی"
-        elif settlement_status in ("تسویه‌شده", "تسویه‌نشده", "تسویه جزئی"):
-            inv_status = settlement_status
-            if inv_status == "تسویه‌شده":
-                inv_paid_initial = (
-                    int(paid_amount)
-                    if (paid_amount is not None and int(paid_amount) > 0)
-                    else total_invoice_bill
-                )
-            elif inv_status == "تسویه‌نشده":
-                inv_paid_initial = 0
-            else:
-                inv_paid_initial = min(total_invoice_bill, paid_amount)
         else:
             inv_paid_initial = min(total_invoice_bill, paid_amount)
             inv_status = (
                 "تسویه‌شده" if inv_paid_initial >= total_invoice_bill
                 else ("تسویه‌نشده" if inv_paid_initial == 0 else "تسویه جزئی")
             )
-        if inv_status != "تسویه‌شده" and resolved_payment_type == "cash":
-            resolved_payment_type = "partial"
+        if resolved_payment_type == "partial":
+            resolved_payment_type = "cash"
         clean_subtype = resolve_detailed_settlement_subtype(
             resolved_payment_type, inv_status, clean_subtype, is_purchase=False
         )
@@ -6113,7 +6282,7 @@ class DatabaseManager:
         first_rec_id = inserted_rows[0]["id"]
         srv_date_only = service_datetime.split(" ")[0]
         first_inst_paid_amt = 0
-        if installment_plan:
+        if installment_plan and (total_invoice_bill - inv_paid_initial > 0):
             plan_res = self._create_installment_plan_tx(
                 conn=conn,
                 sale_id=None,
@@ -6137,11 +6306,13 @@ class DatabaseManager:
             final_paid_total = inv_paid_initial + first_inst_paid_amt
         else:
             final_paid_total = min(total_invoice_bill, inv_paid_initial + first_inst_paid_amt)
-        if resolved_payment_type == "check":
+        if req_status in ("تسویه‌شده", "تسویه جزئی", "تسویه‌نشده"):
+            final_status = req_status
+        elif resolved_payment_type == "check":
             final_status = "تسویه‌شده"
         elif installment_plan:
             final_status = (
-                "تسویه‌شده" if final_paid_total >= total_invoice_bill else "فروش اقساطی"
+                "تسویه‌شده" if final_paid_total >= total_invoice_bill else "تسویه جزئی"
             )
         else:
             final_status = inv_status
@@ -6457,6 +6628,12 @@ class DatabaseManager:
                     record_id,
                 ),
             )
+            inv_row = conn.execute(
+                "SELECT invoice_number FROM service_records WHERE id=?",
+                (record_id,),
+            ).fetchone()
+            if inv_row and inv_row["invoice_number"]:
+                self._sync_invoice_header_after_delete_tx(conn, "service", inv_row["invoice_number"])
 
         self.run_write_transaction(_tx)
 
@@ -7524,11 +7701,12 @@ class DatabaseManager:
                 if srv_row:
                     inv_no = str(srv_row["invoice_number"] or "").strip()
                     new_srv_paid = min(int(srv_row["service_fee"]), int(srv_row["paid_amount"]) + amt)
-                    srv_status = "تسویه‌شده" if new_srv_paid >= int(srv_row["service_fee"]) else "فروش اقساطی"
+                    srv_status = "تسویه‌شده" if new_srv_paid >= int(srv_row["service_fee"]) else "تسویه جزئی"
+                    srv_sub = resolve_detailed_settlement_subtype("installment", srv_status, is_purchase=False)
                     new_net_prof = self._sqlite_integer(new_srv_paid - int(srv_row["side_cost"] or 0), "سود خالص خدمت")
                     conn.execute(
-                        "UPDATE service_records SET paid_amount=?, net_profit=?, settlement_status=? WHERE id=?",
-                        (new_srv_paid, new_net_prof, srv_status, srv_id),
+                        "UPDATE service_records SET paid_amount=?, net_profit=?, settlement_status=?, settlement_subtype=? WHERE id=?",
+                        (new_srv_paid, new_net_prof, srv_status, srv_sub, srv_id),
                     )
                 conn.execute(
                     "INSERT INTO payments (ref_type, ref_id, amount, payment_date, notes) VALUES ('service', ?, ?, ?, ?)",
@@ -7541,10 +7719,11 @@ class DatabaseManager:
                     ).fetchone()
                     if hdr:
                         h_paid = min(int(hdr["total_amount"]), int(hdr["paid_amount"]) + amt)
-                        h_st = "تسویه‌شده" if h_paid >= int(hdr["total_amount"]) else "فروش اقساطی"
+                        h_st = "تسویه‌شده" if h_paid >= int(hdr["total_amount"]) else "تسویه جزئی"
+                        h_sub = resolve_detailed_settlement_subtype("installment", h_st, is_purchase=False)
                         conn.execute(
-                            "UPDATE invoice_headers SET paid_amount=?, settlement_status=?, last_modified_by=?, last_modified_at=? WHERE id=?",
-                            (h_paid, h_st, mod_by, mod_at, int(hdr["id"])),
+                            "UPDATE invoice_headers SET paid_amount=?, settlement_status=?, settlement_subtype=?, last_modified_by=?, last_modified_at=? WHERE id=?",
+                            (h_paid, h_st, h_sub, mod_by, mod_at, int(hdr["id"])),
                         )
             elif row["sale_id"] is not None:
                 sale_id = int(row["sale_id"])
@@ -7554,10 +7733,11 @@ class DatabaseManager:
                 if sale_row:
                     inv_no = str(sale_row["invoice_number"] or "").strip()
                     new_sale_paid = min(int(sale_row["total_amount"]), int(sale_row["paid_amount"]) + amt)
-                    sale_status = "تسویه‌شده" if new_sale_paid >= int(sale_row["total_amount"]) else "فروش اقساطی"
+                    sale_status = "تسویه‌شده" if new_sale_paid >= int(sale_row["total_amount"]) else "تسویه جزئی"
+                    sale_sub = resolve_detailed_settlement_subtype("installment", sale_status, is_purchase=False)
                     conn.execute(
-                        "UPDATE sales SET paid_amount=?, settlement_status=? WHERE id=?",
-                        (new_sale_paid, sale_status, sale_id),
+                        "UPDATE sales SET paid_amount=?, settlement_status=?, settlement_subtype=? WHERE id=?",
+                        (new_sale_paid, sale_status, sale_sub, sale_id),
                     )
                 conn.execute(
                     "INSERT INTO payments (ref_type, ref_id, amount, payment_date, notes) VALUES ('sale', ?, ?, ?, ?)",
@@ -7570,10 +7750,11 @@ class DatabaseManager:
                     ).fetchone()
                     if hdr:
                         h_paid = min(int(hdr["total_amount"]), int(hdr["paid_amount"]) + amt)
-                        h_st = "تسویه‌شده" if h_paid >= int(hdr["total_amount"]) else "فروش اقساطی"
+                        h_st = "تسویه‌شده" if h_paid >= int(hdr["total_amount"]) else "تسویه جزئی"
+                        h_sub = resolve_detailed_settlement_subtype("installment", h_st, is_purchase=False)
                         conn.execute(
-                            "UPDATE invoice_headers SET paid_amount=?, settlement_status=?, last_modified_by=?, last_modified_at=? WHERE id=?",
-                            (h_paid, h_st, mod_by, mod_at, int(hdr["id"])),
+                            "UPDATE invoice_headers SET paid_amount=?, settlement_status=?, settlement_subtype=?, last_modified_by=?, last_modified_at=? WHERE id=?",
+                            (h_paid, h_st, h_sub, mod_by, mod_at, int(hdr["id"])),
                         )
 
             open_cnt = conn.execute(
@@ -7741,7 +7922,16 @@ class DatabaseManager:
                 c_params_srv := c_params_s,
             ).fetchall()
             merged_tx = [dict(r) for r in sales_rows] + [dict(r) for r in srv_rows]
-            merged_tx.sort(key=lambda r: (str(r.get("tx_datetime") or ""), int(r.get("id") or 0)), reverse=True)
+            active_cal = self.cfg.get("calendar_type", "jalali")
+            merged_tx.sort(
+                key=lambda r: (
+                    datetime_format.chronological_sort_key(
+                        r.get("tx_datetime"), fallback_cal=active_cal
+                    ) or (0, 0, 0, 0, 0, 0),
+                    int(r.get("id") or 0),
+                ),
+                reverse=True,
+            )
             c_clause_ip = "WHERE pl.customer_id=?" if cid is not None else ""
             installments_rows = conn.execute(
                 f"""
@@ -8094,7 +8284,15 @@ class DatabaseManager:
                 """,
                 params,
             ).fetchall()
-            return [dict(r) for r in rows]
+            items = [dict(r) for r in rows]
+            items.sort(
+                key=lambda r: (
+                    chronological_sort_key(r.get("updated_at") or r.get("created_at") or r.get("due_date")) or (-1, 0, 0, 0, 0, 0),
+                    int(r.get("id") or 0),
+                ),
+                reverse=True,
+            )
+            return items
 
     def update_check_status(
         self,
@@ -8391,10 +8589,11 @@ class DatabaseManager:
                 add_here = min(room, rem_to_apply)
                 rem_to_apply = max(0, rem_to_apply - add_here)
                 upd_paid = cur_paid + add_here
-                b_status = "تسویه‌شده" if upd_paid >= line_bill else "خرید اقساطی"
+                b_status = "تسویه‌شده" if upd_paid >= line_bill else "تسویه جزئی"
+                b_sub = resolve_detailed_settlement_subtype("installment", b_status, is_purchase=True)
                 conn.execute(
-                    "UPDATE batches SET paid_amount=?, settlement_status=? WHERE id=?",
-                    (upd_paid, b_status, int(br["id"])),
+                    "UPDATE batches SET paid_amount=?, settlement_status=?, settlement_subtype=? WHERE id=?",
+                    (upd_paid, b_status, b_sub, int(br["id"])),
                 )
                 total_bill_all += line_bill
                 total_paid_all += upd_paid
@@ -8414,14 +8613,15 @@ class DatabaseManager:
                 )
             if pinv_code:
                 eff_hdr_paid = min(total_bill_all, max(total_paid_all, prev_hdr_paid + amt))
-                hdr_st = "تسویه‌شده" if eff_hdr_paid >= total_bill_all else "خرید اقساطی"
+                hdr_st = "تسویه‌شده" if eff_hdr_paid >= total_bill_all else "تسویه جزئی"
+                hdr_sub = resolve_detailed_settlement_subtype("installment", hdr_st, is_purchase=True)
                 conn.execute(
                     """
                     UPDATE invoice_headers
-                    SET paid_amount=?, settlement_status=?, last_modified_by=?, last_modified_at=?
+                    SET paid_amount=?, settlement_status=?, settlement_subtype=?, last_modified_by=?, last_modified_at=?
                     WHERE invoice_kind='batch' AND invoice_number=?
                     """,
-                    (eff_hdr_paid, hdr_st, mod_by, mod_at, pinv_code),
+                    (eff_hdr_paid, hdr_st, hdr_sub, mod_by, mod_at, pinv_code),
                 )
             open_cnt = conn.execute(
                 "SELECT COUNT(*) FROM supplier_installment_payments WHERE plan_id=? AND status <> 'paid'",
@@ -8578,11 +8778,27 @@ class DatabaseManager:
                 """,
                 s_params,
             ).fetchall()
+            b_list = [dict(r) for r in batches_rows]
+            b_list.sort(
+                key=lambda r: (
+                    chronological_sort_key(r.get("purchase_date")) or (-1, 0, 0, 0, 0, 0),
+                    int(r.get("id") or 0),
+                ),
+                reverse=True,
+            )
+            c_list = [dict(r) for r in check_rows]
+            c_list.sort(
+                key=lambda r: (
+                    chronological_sort_key(r.get("updated_at") or r.get("created_at") or r.get("due_date")) or (-1, 0, 0, 0, 0, 0),
+                    int(r.get("id") or 0),
+                ),
+                reverse=True,
+            )
             return {
                 "supplier": dict(sup) if sup else None,
-                "batches": [dict(r) for r in batches_rows],
+                "batches": b_list,
                 "installments": [dict(r) for r in installments_rows],
-                "checks": [dict(r) for r in check_rows],
+                "checks": c_list,
             }
 
     def get_supplier_installments_overview(self, today_str: str = "") -> dict:
@@ -8785,33 +9001,26 @@ class DatabaseManager:
             inst_interval = self._batch_integer(installment_plan.get("interval_days", 30), "فاصله اقساط (روز)", minimum=1)
             inst_start_due = str(installment_plan.get("start_due_date") or dt_str.split(" ")[0]).strip()
             first_inst_paid = bool(installment_plan.get("first_installment_paid", False))
-            st_val = "تسویه‌شده" if paid_val >= total_amount and total_amount > 0 else "فروش اقساطی"
+            st_req = normalize_settlement_status_label(settlement_status) if settlement_status is not None else ""
+            st_val = "تسویه‌شده" if (st_req == "تسویه‌شده" or (paid_val >= total_amount and total_amount > 0)) else "تسویه جزئی"
             clean_sub = resolve_detailed_settlement_subtype("installment", st_val, "", is_purchase=False)
-        elif ptype == "check":
-            paid_val = total_amount
-            st_val = "تسویه‌شده"
-            clean_sub = "تسویه چکی"
         else:
-            st_raw = str(settlement_status or "").strip()
-            if st_raw in ("تسویه‌شده", "تسویه‌نشده", "تسویه جزئی"):
-                st_val = st_raw
-            else:
+            st_val = normalize_settlement_status_label(settlement_status)
+            if st_val not in ("تسویه‌شده", "تسویه‌نشده", "تسویه جزئی"):
                 st_val = "تسویه‌شده"
+            if ptype == "partial":
+                ptype = "cash"
             if st_val == "تسویه‌شده":
-                paid_val = total_amount if paid_amount is None else min(total_amount, self._batch_integer(paid_amount, "مبلغ دریافتی"))
+                paid_val = total_amount if paid_amount is None else max(0, self._batch_integer(paid_amount, "مبلغ دریافتی"))
                 if paid_val == 0 and paid_amount is None:
-                    paid_val = total_amount
-                elif paid_amount is None:
                     paid_val = total_amount
                 clean_sub = resolve_detailed_settlement_subtype(ptype, st_val, clean_sub, is_purchase=False)
             elif st_val == "تسویه‌نشده":
                 paid_val = 0
-                ptype = "partial"
-                clean_sub = resolve_detailed_settlement_subtype(ptype, st_val, "", is_purchase=False)
+                clean_sub = resolve_detailed_settlement_subtype(ptype, st_val, clean_sub, is_purchase=False)
             else:
                 paid_val = min(total_amount, self._batch_integer(paid_amount or 0, "مبلغ دریافتی"))
-                ptype = "partial"
-                clean_sub = resolve_detailed_settlement_subtype(ptype, st_val, "", is_purchase=False)
+                clean_sub = resolve_detailed_settlement_subtype(ptype, st_val, clean_sub, is_purchase=False)
         return {
             "payment_type": ptype,
             "settlement_status": st_val,
@@ -9238,12 +9447,23 @@ class DatabaseManager:
                 FROM proforma_invoices pf
                 LEFT JOIN employees e ON e.id = pf.seller_employee_id
                 WHERE {where_sql}
-                ORDER BY pf.proforma_datetime DESC, pf.id DESC
+                ORDER BY COALESCE(pf.updated_at, pf.proforma_datetime) DESC, pf.id DESC
                 {limit_sql}
                 """,
                 params,
             ).fetchall()
-            return [dict(r) for r in rows]
+            out = [dict(r) for r in rows]
+            active_cal = self.cfg.get("calendar_type", "jalali")
+            out.sort(
+                key=lambda r: (
+                    datetime_format.chronological_sort_key(
+                        r.get("updated_at") or r.get("proforma_datetime"), fallback_cal=active_cal
+                    ) or (0, 0, 0, 0, 0, 0),
+                    int(r.get("id") or 0),
+                ),
+                reverse=True,
+            )
+            return out
 
     def get_proforma_detail(self, proforma_id: int) -> Optional[dict]:
         pf_id = int(proforma_id)

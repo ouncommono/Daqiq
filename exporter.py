@@ -4,6 +4,7 @@ import json
 from datetime import datetime
 import jdatetime
 from database import DatabaseManager, resolve_detailed_settlement_subtype
+from utils import datetime_format
 from utils_and_widgets import add_jalali_months, normalize_digits, strip_bidi_controls
 
 
@@ -335,14 +336,7 @@ def export_safe_inventory_excel(
             "sold_qty": int(row["sold_qty"] or 0),
             "returned_qty": int(row["returned_qty"] or 0),
             "stock": int(row["remaining_qty"] or 0),
-            "purchase_status": (
-                "خرید اقساطی"
-                if (
-                    str(row["payment_type"] or "").strip().lower() == "installment"
-                    and str(row["purchase_status"] or "").strip() != "تسویه‌شده"
-                )
-                else (row["purchase_status"] or "-")
-            ),
+            "purchase_status": row["purchase_status"] or "-",
             "settlement_subtype": resolve_detailed_settlement_subtype(
                 str(row["payment_type"] or ""),
                 str(row["purchase_status"] or ""),
@@ -358,8 +352,22 @@ def export_safe_inventory_excel(
             "profit_pct": float(row["profit_pct"] or 0),
             "shipment_notes": row["shipment_notes"] or "-",
             "warranty_history": (row["warranty_history"] or "").replace(",", "؛ ") or "-",
-            "batch_created_at": row["batch_created_at"] or "-",
-            "batch_updated_at": row["batch_updated_at"] or "-",
+            "batch_created_at": datetime_format.convert_datetime_str(
+                str(row["batch_created_at"] or ""),
+                from_cal="gregorian",
+                from_time_fmt="24h",
+                to_cal=getattr(db, "cfg", {}).get("calendar_type", "jalali"),
+                to_time_fmt=getattr(db, "cfg", {}).get("time_format", "24h"),
+                auto_detect_origin=True,
+            ) if row["batch_created_at"] else "-",
+            "batch_updated_at": datetime_format.convert_datetime_str(
+                str(row["batch_updated_at"] or ""),
+                from_cal="gregorian",
+                from_time_fmt="24h",
+                to_cal=getattr(db, "cfg", {}).get("calendar_type", "jalali"),
+                to_time_fmt=getattr(db, "cfg", {}).get("time_format", "24h"),
+                auto_detect_origin=True,
+            ) if row["batch_updated_at"] else "-",
             "suggested_price": int(row["suggested_sell_price"] or 0),
         }
         data_rows.append([values[key] for key in selected_columns])
