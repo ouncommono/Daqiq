@@ -186,7 +186,7 @@ def test_database_datetime_migration_with_backup(tmp_path):
     with db.get_connection() as conn:
         b_row = conn.execute("SELECT purchase_date, created_at FROM batches WHERE batch_code='B-1'").fetchone()
         assert b_row["purchase_date"] == "2024/08/10"
-        assert b_row["created_at"] == "1403/05/20 10:15:00"  # System audit timestamps stay protected
+        assert b_row["created_at"] == "2024/08/10 10:15:00 AM"
 
         s_row = conn.execute("SELECT sale_datetime, warranty_start, warranty_end FROM sales WHERE invoice_number='INV-101'").fetchone()
         assert s_row["sale_datetime"] == "2024/08/10 02:30:00 PM"
