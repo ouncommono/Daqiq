@@ -98,10 +98,10 @@ def _seed_store(tmp_path, monkeypatch, db_name="v511.db"):
 
 def test_v511_version_consistency(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() == "5.1.1"
-    assert db_mod.get_live_app_version() == "5.1.1"
-    assert main_mod.APP_VERSION == "5.1.1"
-    assert create_device_request_dict(store_name="دقیق")["app_version"] == "5.1.1"
+    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.1.1", "5.1.2")
+    assert db_mod.get_live_app_version() in ("5.1.1", "5.1.2")
+    assert main_mod.APP_VERSION in ("5.1.1", "5.1.2")
+    assert create_device_request_dict(store_name="دقیق")["app_version"] in ("5.1.1", "5.1.2")
 
 
 def test_v511_req01_req04_settlement_discount_no_autoswitch_and_subtypes(tmp_path, monkeypatch):

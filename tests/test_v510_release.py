@@ -90,9 +90,9 @@ def _seed_store(tmp_path, monkeypatch, db_name="v510.db"):
 
 def test_v510_req00_version_and_proforma_items_additive_upgrade(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.1.0", "5.1.1")
-    assert db_mod.get_live_app_version() in ("5.1.0", "5.1.1")
-    assert main_mod.APP_VERSION in ("5.1.0", "5.1.1")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.1.0", "5.1.1", "5.1.2")
+    assert db_mod.get_live_app_version() in ("5.1.0", "5.1.1", "5.1.2")
+    assert main_mod.APP_VERSION in ("5.1.0", "5.1.1", "5.1.2")
 
     # Simulate a v5.0.3 database without the 6 new v5.1.0 proforma_items settlement columns
     db_path = tmp_path / "upgrade_503_to_510.db"
