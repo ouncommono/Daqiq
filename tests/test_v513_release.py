@@ -33,12 +33,12 @@ def _ensure_qapp() -> QApplication:
 
 
 def test_v513_version_consistency():
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.1.3", "5.1.4")
-    assert db_mod.get_live_app_version() in ("5.1.3", "5.1.4")
-    assert main_mod.APP_VERSION in ("5.1.3", "5.1.4")
-    assert create_device_request_dict(store_name="دقیق")["app_version"] in ("5.1.3", "5.1.4")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.1.3", "5.1.4", "5.1.5")
+    assert db_mod.get_live_app_version() in ("5.1.3", "5.1.4", "5.1.5")
+    assert main_mod.APP_VERSION in ("5.1.3", "5.1.4", "5.1.5")
+    assert create_device_request_dict(store_name="دقیق")["app_version"] in ("5.1.3", "5.1.4", "5.1.5")
     cfg_disk = json.loads(Path("app_config.json").read_text(encoding="utf-8"))
-    assert cfg_disk["app_version"] in ("5.1.3", "5.1.4")
+    assert cfg_disk["app_version"] in ("5.1.3", "5.1.4", "5.1.5")
 
 
 def test_req01_unified_settlement_3x3_hierarchy(tmp_path):
@@ -112,8 +112,7 @@ def test_req02_req04_req05_req07_req09_ui_polish(tmp_path, monkeypatch):
         win.ed_color_field_caption.setText("رنگ دستگاه")
         win.ed_color_btn_caption.setText("تعیین رنگ")
         win._save_color_captions_draft()
-        assert win.lbl_batch_colors.text() == "رنگ دستگاه:"
-        assert "تعیین رنگ" in win.btn_batch_colors.text()
+        assert win._color_captions_draft == ("رنگ دستگاه", "تعیین رنگ")
         win._rollback_settings()
         assert win.db.get_setting("color_field_title", "رنگ‌ها:") == "رنگ‌ها:"
         # REQ-07: Supplier and Customer print buttons exist

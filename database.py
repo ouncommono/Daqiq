@@ -167,7 +167,7 @@ def get_live_app_version() -> str:
                     return text
         except OSError:
             pass
-    return "5.1.4"
+    return "5.1.5"
 
 SQLITE_INTEGER_MIN = -(1 << 63)
 SQLITE_INTEGER_MAX = (1 << 63) - 1
@@ -664,8 +664,12 @@ def reconcile_app_config(raw_cfg=None):
         "app_version": live_version,
         "schema_version": CONFIG_SCHEMA_VERSION,
         "theme": "light",
+        "language": "fa",
         "calendar_type": datetime_format.CALENDAR_JALALI,
         "time_format": datetime_format.TIME_FORMAT_24H,
+        "timezone": datetime_format.DEFAULT_TIMEZONE,
+        "ntp_enabled": True,
+        "ntp_server": "ntp.day.ir",
         "last_store_name": "فروشگاه من",
         "databases": {},
     }
@@ -688,6 +692,7 @@ def reconcile_app_config(raw_cfg=None):
     cfg["config_schema_version"] = CONFIG_SCHEMA_VERSION
     cfg["schema_version"] = CONFIG_SCHEMA_VERSION
     cfg["theme"] = "dark" if str(cfg.get("theme") or "").strip().lower() == "dark" else "light"
+    cfg["language"] = "en" if str(cfg.get("language") or "").strip().lower() == "en" else "fa"
     cfg["calendar_type"] = datetime_format.CALENDAR_LOOKUP.get(
         str(cfg.get("calendar_type") or "").strip().lower(),
         datetime_format.CALENDAR_JALALI,
@@ -696,6 +701,9 @@ def reconcile_app_config(raw_cfg=None):
         str(cfg.get("time_format") or "").strip().lower(),
         datetime_format.TIME_FORMAT_24H,
     )
+    cfg["timezone"] = str(cfg.get("timezone") or datetime_format.DEFAULT_TIMEZONE).strip() or datetime_format.DEFAULT_TIMEZONE
+    cfg["ntp_enabled"] = bool(cfg.get("ntp_enabled", True))
+    cfg["ntp_server"] = str(cfg.get("ntp_server") or "ntp.day.ir").strip() or "ntp.day.ir"
     cfg["last_store_name"] = str(cfg.get("last_store_name") or "فروشگاه من").strip() or "فروشگاه من"
     cfg["auto_backup_enabled"] = bool(cfg.get("auto_backup_enabled", True))
     cfg["default_window_maximized"] = bool(cfg.get("default_window_maximized", True))
@@ -846,11 +854,11 @@ def hash_database_password(raw_password: str, salt: bytes) -> str:
 def normalize_extra_cost_mode(mode, default: str = "proportional") -> str:
     """Normalize incidental-cost allocation mode to proportional|equal|separate."""
     raw = str(mode or "").strip().lower()
-    if raw in ("equal", "تقسیم مساوی بین اقلام", "مساوی"):
+    if raw in ("equal", "تقسیم مساوی", "تقسیم مساوی بین اقلام", "مساوی"):
         return "equal"
-    if raw in ("separate", "header", "درج مجزا در کل فاکتور", "مجزا", "جداگانه"):
+    if raw in ("separate", "header", "درج در فاکتور بدون افزایش قیمت", "درج مجزا در کل فاکتور", "مجزا", "جداگانه"):
         return "separate"
-    if raw in ("proportional", "تقسیم به نسبت مبلغ اقلام", "نسبی", "به نسبت مبلغ"):
+    if raw in ("proportional", "تقسیم متناسب با ارزش کالا", "تقسیم به نسبت مبلغ اقلام", "نسبی", "به نسبت مبلغ"):
         return "proportional"
     return default if default in ("proportional", "equal", "separate") else "proportional"
 
@@ -886,13 +894,15 @@ def normalize_settlement_status_label(
     paid_amount: int = 0,
     total_amount: int = 0,
 ) -> str:
-    """Normalize Persian settlement status into one of: تسویه‌شده | تسویه جزئی | تسویه‌نشده."""
+    """Normalize Persian settlement status into canonical v5.1.5 / legacy statuses."""
     raw = str(status or "").strip()
     compact = raw.replace(" ", "").replace("\u200c", "")
     tot = int(total_amount or 0)
     paid = int(paid_amount or 0)
     if compact in ("تسویهنشده",):
         return "تسویه‌نشده"
+    if compact in ("درانتظاروصول", "درانتظارپرداخت", "درانتظارسررسید", "موعدپرداخت", "تاخیردرپرداخت", "تأخیردرپرداخت"):
+        return raw
     if tot > 0:
         if paid >= tot:
             return "تسویه‌شده"
@@ -902,7 +912,7 @@ def normalize_settlement_status_label(
             return "تسویه‌نشده"
     if compact in ("تسویهشده", "تسویهکامل"):
         return "تسویه‌شده"
-    if compact in ("تسویهجزئی", "فروشاقساطی", "خریداقساطی"):
+    if compact in ("تسویهجزئی", "تسویهناقص", "فروشاقساطی", "خریداقساطی"):
         return "تسویه جزئی"
     return raw or "تسویه‌شده"
 
@@ -919,6 +929,9 @@ def resolve_detailed_settlement_subtype(
     st_raw = str(settlement_status or "").strip()
     st = normalize_settlement_status_label(st_raw)
     sub = str(settlement_subtype or "").strip()
+
+    if "ترکیب" in sub or ptype in ("mixed", "split", "ترکیبی"):
+        return "ترکیبی"
 
     if ptype in ("نقدی", "cash"):
         ptype = "cash"
@@ -954,9 +967,12 @@ def resolve_detailed_settlement_subtype(
 
 
 def receivable_balance(total_amount, paid_amount, settlement_status):
-    """Only partially-settled, installment, or unsettled transactions carry a receivable."""
-    status = str(settlement_status or "").strip().replace(" ", "")
-    if status not in ("تسویهجزئی", "تسویه‌نشده", "تسویهنشده", "فروشاقساطی", "خریداقساطی"):
+    """Only partially-settled, installment, pending, due, overdue, or unsettled transactions carry a receivable."""
+    status = str(settlement_status or "").strip().replace(" ", "").replace("\u200c", "")
+    if status not in (
+        "تسویهجزئی", "تسویهناقص", "تسویهنشده", "فروشاقساطی", "خریداقساطی",
+        "درانتظاروصول", "درانتظارپرداخت", "درانتظارسررسید", "موعدپرداخت", "تاخیردرپرداخت", "تأخیردرپرداخت",
+    ):
         return 0
     return max(0, int(total_amount or 0) - int(paid_amount or 0))
 
@@ -1929,11 +1945,11 @@ class DatabaseManager:
                         UPDATE {table_name}
                         SET created_at = CASE
                                 WHEN NEW.created_at IS NULL OR NEW.created_at=''
-                                THEN strftime('%Y-%m-%d %H:%M:%f', 'now', 'localtime')
+                                THEN strftime('%Y-%m-%d %H:%M:%f', 'now')
                                 ELSE NEW.created_at END,
                             updated_at = CASE
                                 WHEN NEW.updated_at IS NULL OR NEW.updated_at=''
-                                THEN strftime('%Y-%m-%d %H:%M:%f', 'now', 'localtime')
+                                THEN strftime('%Y-%m-%d %H:%M:%f', 'now')
                                 ELSE NEW.updated_at END
                         WHERE id = NEW.id;
                     END
@@ -1953,12 +1969,12 @@ class DatabaseManager:
                         UPDATE {table_name}
                         SET updated_at = CASE
                             WHEN julianday(OLD.updated_at) IS NOT NULL
-                             AND strftime('%Y-%m-%d %H:%M:%f', 'now', 'localtime') <= OLD.updated_at
+                             AND strftime('%Y-%m-%d %H:%M:%f', 'now') <= OLD.updated_at
                             THEN strftime(
                                 '%Y-%m-%d %H:%M:%f',
                                 julianday(OLD.updated_at) + (2.0 / 86400000.0)
                             )
-                            ELSE strftime('%Y-%m-%d %H:%M:%f', 'now', 'localtime')
+                            ELSE strftime('%Y-%m-%d %H:%M:%f', 'now')
                         END{rv_set_sql}
                         WHERE id = NEW.id;
                     END
@@ -1978,7 +1994,7 @@ class DatabaseManager:
                     UPDATE employees
                     SET created_at = CASE
                             WHEN NEW.created_at IS NULL OR NEW.created_at=''
-                            THEN strftime('%Y-%m-%d %H:%M:%f', 'now', 'localtime')
+                            THEN strftime('%Y-%m-%d %H:%M:%f', 'now')
                             ELSE NEW.created_at END,
                         updated_at = NEW.updated_at,
                         last_login_at = NEW.last_login_at
@@ -2001,12 +2017,12 @@ class DatabaseManager:
                     SET updated_at = CASE
                         WHEN OLD.updated_at IS NOT NULL
                          AND julianday(OLD.updated_at) IS NOT NULL
-                         AND strftime('%Y-%m-%d %H:%M:%f', 'now', 'localtime') <= OLD.updated_at
+                         AND strftime('%Y-%m-%d %H:%M:%f', 'now') <= OLD.updated_at
                         THEN strftime(
                             '%Y-%m-%d %H:%M:%f',
                             julianday(OLD.updated_at) + (2.0 / 86400000.0)
                         )
-                        ELSE strftime('%Y-%m-%d %H:%M:%f', 'now', 'localtime')
+                        ELSE strftime('%Y-%m-%d %H:%M:%f', 'now')
                     END,
                     row_version = CASE
                         WHEN NEW.row_version = OLD.row_version THEN OLD.row_version + 1
@@ -2106,6 +2122,25 @@ class DatabaseManager:
                         "INSERT INTO settings (key, value) VALUES (?, ?)",
                         ("product_catalog_config", json.dumps(seed_data, ensure_ascii=False)),
                     )
+                    if isinstance(seed_data, dict):
+                        c_ft = str(seed_data.get("color_field_title") or "").strip()
+                        c_bt = str(seed_data.get("color_button_text") or "").strip()
+                        if c_ft:
+                            cur.execute(
+                                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                                ("color_field_title", c_ft),
+                            )
+                        if c_bt:
+                            cur.execute(
+                                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                                ("color_button_text", c_bt),
+                            )
+                        sub_lbls = seed_data.get("subcategory_field_labels")
+                        if isinstance(sub_lbls, dict) and sub_lbls:
+                            cur.execute(
+                                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                                ("subcategory_field_labels", json.dumps(sub_lbls, ensure_ascii=False)),
+                            )
                 else:
                     cur.execute(
                         "INSERT INTO settings (key, value) VALUES (?, ?)",
@@ -2144,6 +2179,18 @@ class DatabaseManager:
             db_shop = self.get_setting("shop_name", "")
             if db_shop:
                 self.cfg["last_store_name"] = str(db_shop).strip()
+            db_tz = self.get_setting("timezone", "")
+            if db_tz:
+                self.cfg["timezone"] = str(db_tz).strip()
+            db_lang = self.get_setting("language", "")
+            if db_lang:
+                self.cfg["language"] = "en" if str(db_lang).strip().lower() == "en" else "fa"
+            db_ntp_en = self.get_setting("ntp_enabled", "")
+            if db_ntp_en != "":
+                self.cfg["ntp_enabled"] = str(db_ntp_en).strip().lower() in ("1", "true", "yes")
+            db_ntp_srv = self.get_setting("ntp_server", "")
+            if db_ntp_srv:
+                self.cfg["ntp_server"] = str(db_ntp_srv).strip()
         except Exception:
             pass
 
@@ -2766,7 +2813,7 @@ class DatabaseManager:
     ) -> int:
         if not str(invoice_number or "").strip():
             return 0
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.utc_now_str()
         mod_by = str(operator_name or "").strip()
         clean_extra = self._batch_integer(extra_cost_total, "هزینه جانبی کل")
         clean_extra_mode = normalize_extra_cost_mode(extra_cost_mode)
@@ -2843,7 +2890,7 @@ class DatabaseManager:
             }
             clean_status = status_map.get(str(status or "").strip(), "pending")
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.utc_now_str()
         cur = conn.execute(
             """
             INSERT INTO checks (
@@ -3488,7 +3535,7 @@ class DatabaseManager:
         """Record employee/user login timestamp without touching created_at or updated_at."""
         if not employee_id:
             return
-        now_ts = timestamp or time.strftime("%Y-%m-%d %H:%M:%S")
+        now_ts = timestamp or datetime_format.utc_now_str()
         with self.get_connection() as conn:
             conn.execute(
                 "UPDATE employees SET last_login_at = ? WHERE id = ?",
@@ -3734,7 +3781,7 @@ class DatabaseManager:
             cal_type=cal_type,
         )
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.utc_now_str()
         first_paid_flag = bool(first_installment_paid)
         first_paid_amt = int(schedule[0]["due_amount"]) if (first_paid_flag and schedule) else 0
         paid_date_first = str(purchase_date or start_due_date or "").split(" ")[0].strip()
@@ -7340,7 +7387,7 @@ class DatabaseManager:
         clean_addr = str(address or "").strip()
         clean_notes = str(notes or "").strip()
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.utc_now_str()
 
         def _resolve(connection):
             if clean_phone:
@@ -7381,7 +7428,7 @@ class DatabaseManager:
         if not clean_name:
             raise ValueError("نام مشتری را وارد کنید.")
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.utc_now_str()
 
         def _tx(conn):
             cur = conn.execute(
@@ -7421,7 +7468,7 @@ class DatabaseManager:
         if not clean_name:
             raise ValueError("نام مشتری نمی‌تواند خالی باشد.")
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.utc_now_str()
 
         def _tx(conn):
             if expected_row_version is not None:
@@ -7576,7 +7623,7 @@ class DatabaseManager:
             cal_type=cal_type,
         )
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.utc_now_str()
         first_paid_flag = bool(first_installment_paid)
         first_paid_amt = int(schedule[0]["due_amount"]) if (first_paid_flag and schedule) else 0
         paid_date_first = str(sale_date or start_due_date or "").split(" ")[0].strip()
@@ -7655,7 +7702,7 @@ class DatabaseManager:
             raise ValueError("تاریخ پرداخت قسط مشخص نشده است.")
         clean_notes = str(notes or "").strip()
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.utc_now_str()
 
         def _tx(conn):
             if expected_row_version is not None:
@@ -8317,7 +8364,7 @@ class DatabaseManager:
         if clean_st not in ("pending", "cleared", "bounced"):
             raise ValueError("وضعیت چک نامعتبر است.")
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.utc_now_str()
 
         def _tx(conn):
             if expected_row_version is not None:
@@ -8525,7 +8572,7 @@ class DatabaseManager:
             raise ValueError("تاریخ پرداخت قسط مشخص نشده است.")
         clean_notes = str(notes or "").strip()
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.utc_now_str()
 
         def _tx(conn):
             if expected_row_version is not None:
@@ -9087,7 +9134,7 @@ class DatabaseManager:
             installment_plan=installment_plan,
         )
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.utc_now_str()
 
         def _tx(conn):
             nonlocal clean_num, customer_id
@@ -9219,7 +9266,7 @@ class DatabaseManager:
             installment_plan=installment_plan,
         )
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.utc_now_str()
 
         def _tx(conn):
             old = self._check_row_version(conn, "proforma_invoices", pf_id, expected_row_version, "پیش‌فاکتور")
@@ -9294,10 +9341,12 @@ class DatabaseManager:
         seller_employee_id: Optional[int] = None,
         proforma_datetime: str = "",
         extra_cost_total: int = 0,
+        extra_cost_mode: str = "proportional",
         notes: str = "",
         operator_name: str = "",
     ) -> dict:
         """Append service items to an existing open proforma or create a new PI- proforma."""
+        resolved_mode = normalize_extra_cost_mode(extra_cost_mode, default="proportional")
         norm_srv = []
         for raw in (service_items or []):
             norm_srv.append({
@@ -9321,6 +9370,7 @@ class DatabaseManager:
                 seller_employee_id=seller_employee_id,
                 proforma_datetime=proforma_datetime,
                 extra_cost_total=extra_cost_total,
+                extra_cost_mode=resolved_mode,
                 notes=notes,
                 operator_name=operator_name,
             )
@@ -9332,7 +9382,7 @@ class DatabaseManager:
         prepared, added_total = self._prepare_proforma_items(norm_srv, notes)
         hdr_extra_add = self._batch_integer(extra_cost_total, "هزینه جانبی کل")
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.utc_now_str()
 
         def _tx(conn):
             pf = conn.execute("SELECT * FROM proforma_invoices WHERE id=?", (pf_id,)).fetchone()
@@ -9561,7 +9611,7 @@ class DatabaseManager:
             cal, tf = self._active_datetime_prefs()
             clean_dt = datetime_format.get_now_datetime(cal, tf)
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.utc_now_str()
 
         def _tx(conn):
             pf = self._check_row_version(conn, "proforma_invoices", pf_id, expected_row_version, "پیش‌فاکتور")

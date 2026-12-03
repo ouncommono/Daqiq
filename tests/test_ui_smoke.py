@@ -826,9 +826,9 @@ def test_calendar_year_range_and_day_picker_are_consistent(qapp):
     calendar = JalaliCalendarDialog("1405/01/15")
     try:
         years = [calendar.cb_year.itemText(i) for i in range(calendar.cb_year.count())]
-        assert years[0] == "1400"
+        assert years[0] == "1390"
         assert years[-1] == "1600"
-        assert len(years) == 201
+        assert len(years) == 211
         assert calendar.cb_day.count() == 31
 
         calendar.cb_month.setCurrentIndex(calendar.cb_month.findData(3))
@@ -1504,7 +1504,7 @@ def test_comprehensive_report_orders_by_last_edit_and_aligns_specification_colum
         assert first_specs == "RAM: 16GB DDR5"
         signed_column = headers.index("تخفیف (-) / تشدید (+)")
         signed_cell = window.tbl_report.item(edited_sale_row, signed_column)
-        assert signed_cell.text().startswith("\u200e+")
+        assert "تشدید" in signed_cell.text() and "+" not in signed_cell.text()
     finally:
         window.close()
         qapp.processEvents()

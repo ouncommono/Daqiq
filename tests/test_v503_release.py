@@ -102,13 +102,13 @@ def _full_license_service(disabled_features: set[str] | None = None):
 
 def test_v503_version_packaging_and_distinct_icons(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert db_mod.get_live_app_version() in ("5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert main_mod.APP_VERSION in ("5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert create_device_request_dict(store_name="دقیق")["app_version"] in ("5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4", "5.1.5")
+    assert db_mod.get_live_app_version() in ("5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4", "5.1.5")
+    assert main_mod.APP_VERSION in ("5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4", "5.1.5")
+    assert create_device_request_dict(store_name="دقیق")["app_version"] in ("5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4", "5.1.5")
 
     cfg_root = db_mod.load_app_config()
-    assert cfg_root["app_version"] in ("5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert cfg_root["app_version"] in ("5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4", "5.1.5")
     assert cfg_root["config_schema_version"] == 2
     assert isinstance(cfg_root.get("recent_databases"), list)
 
