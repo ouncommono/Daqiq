@@ -1502,7 +1502,7 @@ def test_comprehensive_report_orders_by_last_edit_and_aligns_specification_colum
         )
         first_specs = window.tbl_report.item(edited_sale_row, specs_index).text()
         assert first_specs == "RAM: 16GB DDR5"
-        signed_column = headers.index("تخفیف (-) / تشدید (+)")
+        signed_column = headers.index("تخفیف / تشدید")
         signed_cell = window.tbl_report.item(edited_sale_row, signed_column)
         assert "تشدید" in signed_cell.text() and "+" not in signed_cell.text()
     finally:

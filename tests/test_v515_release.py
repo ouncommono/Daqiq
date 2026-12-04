@@ -263,5 +263,14 @@ def test_v515_calendar_bounds_and_ui_requirements(tmp_path, monkeypatch):
         win.refresh_all_data()
         before_cnt = win.cb_srv_select.count()
         assert before_cnt >= 1
+
+        # Cash ledger print buttons & zero (+/-) in report headers & hidden inline panels
+        assert hasattr(win, "btn_print_sup_cash")
+        assert hasattr(win, "btn_print_cust_cash")
+        assert not win.sale_check_panel.isVisible()
+        assert not win.inst_plan_box.isVisible()
+        for cols in main_mod.REPORT_AVAILABLE_COLUMNS.values():
+            for c in cols:
+                assert "(+)" not in c and "(-)" not in c
     finally:
         win.close()

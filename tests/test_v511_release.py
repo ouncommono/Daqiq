@@ -467,5 +467,5 @@ def test_v511_req06_req10_req11_print_parens_docx_and_report12(tmp_path):
     doc = Document(docx_path)
     assert round(doc.sections[0].bottom_margin.mm) == 13
 
-    # Report 12 includes تخفیف (-) / تشدید (+)
-    assert "تخفیف (-) / تشدید (+)" in main_mod.REPORT_AVAILABLE_COLUMNS["۱۲. گزارش کامل خدمات انجام‌شده"]
+    # Report 12 includes تخفیف / تشدید
+    assert "تخفیف / تشدید" in main_mod.REPORT_AVAILABLE_COLUMNS["۱۲. گزارش کامل خدمات انجام‌شده"]

@@ -243,14 +243,14 @@ REPORT_AVAILABLE_COLUMNS = {
         "نوع عملیات", "شماره فاکتور / محموله", "تاریخ و ساعت", "کد کالا / خدمت",
         "دسته‌بندی", "زیرمجموعه", "برند و مدل / عنوان", "مشخصات فنی",
         "کاربر ثبت‌کننده", "مشتری / تأمین‌کننده", "تعداد", "مبلغ واحد (تومان)",
-        "تخفیف (-) / تشدید (+)", "بهای تمام‌شده / هزینه جانبی", "مبلغ کل (تومان)",
+        "تخفیف / تشدید", "بهای تمام‌شده / هزینه جانبی", "مبلغ کل (تومان)",
         "پرداخت‌شده (تومان)", "مانده حساب (تومان)", "سود خالص (تومان)", "وضعیت تسویه",
         "نحوه تسویه", "سررسید چک", "وضعیت چک",
     ],
     "۱. گزارش کامل تمام فروش‌ها": [
         "شناسه", "شناسه فاکتور فروش", "کد کالا", "شناسه فاکتور تأمین‌کننده", "شماره سریال", "مشخصات کالا", "تاریخ و ساعت فروش",
         "شناسه فاکتور خرید", "فروشنده", "نام مشتری", "شماره تماس مشتری", "تعداد", "قیمت پیشنهادی واحد",
-        "قیمت فروش واحد", "بهای تمام‌شده واحد", "تخفیف (-) / تشدید (+)",
+        "قیمت فروش واحد", "بهای تمام‌شده واحد", "تخفیف / تشدید",
         "سود واحد", "سود کل", "مبلغ کل فاکتور", "دریافتی", "مانده حساب",
         "وضعیت تسویه", "نحوه تسویه", "سررسید چک", "وضعیت چک", "گارانتی", "رنگ‌ها", "مشخصات فنی", "توضیحات",
         "هزینه جانبی سهم ردیف",
@@ -258,13 +258,13 @@ REPORT_AVAILABLE_COLUMNS = {
     "۱۱. گزارش تخفیف‌ها و تشدیدهای فروش": [
         "شناسه فاکتور فروش", "تاریخ فروش", "کد کالا", "عنوان کالا", "فروشنده",
         "مشتری", "تعداد", "قیمت پیشنهادی واحد", "قیمت فروش واحد", "تخفیف واحد",
-        "تخفیف کل", "تشدید واحد", "تشدید کل", "تخفیف (-) / تشدید (+) کل",
+        "تخفیف کل", "تشدید واحد", "تشدید کل", "تخفیف / تشدید کل",
         "درصد اثر بر قیمت (%)",
     ],
     "۱۲. گزارش کامل خدمات انجام‌شده": [
         "شناسه", "شناسه فاکتور خدمت", "تاریخ و ساعت", "کد خدمت", "نوع خدمت",
         "عنوان خدمت", "ثبت‌کننده / پذیرش", "کارشناس / تکنسین", "مشتری",
-        "تعرفه مرجع", "اجرت دریافتی", "هزینه جانبی", "دریافتی", "تخفیف (-) / تشدید (+)", "مانده طلب",
+        "تعرفه مرجع", "اجرت دریافتی", "هزینه جانبی", "دریافتی", "تخفیف / تشدید", "مانده طلب",
         "وضعیت تسویه", "نحوه تسویه", "سررسید چک", "وضعیت چک", "سود خالص خدمت", "شرح خدمت",
     ],
     "۲. گزارش کامل تمام خریدها (محموله‌ها)": [
@@ -350,7 +350,7 @@ ALL_SYSTEM_COLUMNS = [
     "نحوه تسویه خرید", "سررسید چک خرید", "وضعیت چک خرید",
     # فروش
     "شناسه فاکتور فروش", "تاریخ و ساعت فروش", "فروشنده", "نام مشتری", "شماره تماس مشتری",
-    "تعداد فروش", "قیمت پیشنهادی واحد فروش", "قیمت فروش واحد", "تخفیف (-) / تشدید (+)",
+    "تعداد فروش", "قیمت پیشنهادی واحد فروش", "قیمت فروش واحد", "تخفیف / تشدید",
     "بهای تمام‌شده واحد فروش", "سود هر واحد", "سود کل فروش", "مبلغ کل فاکتور", "دریافتی فروش",
     "وضعیت تسویه فروش", "نحوه تسویه فروش", "سررسید چک فروش", "وضعیت چک فروش", "قسط اول هنگام خرید",
     "گارانتی و انقضا", "شماره سریال فروخته‌شده", "مشخصات فنی فروخته‌شده",
@@ -1944,6 +1944,10 @@ class MainWindow(QMainWindow):
         self._sync_date_widgets_calendar()
         self._apply_employee_permissions(select_first_unlocked=True)
         self._sync_all_default_operators()
+        saved_lang = str(self.db.get_setting("language", "fa") or "fa").strip().lower()
+        set_active_language("en" if saved_lang == "en" else "fa")
+        if saved_lang == "en":
+            apply_language_to_widget_tree(self, "en")
 
     def _select_default_operator(self, combo: QComboBox):
         if combo is None or not hasattr(self, "active_employee") or not self.active_employee:
@@ -6050,7 +6054,7 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.ed_batch_serial, 5, 1, 1, 5)
         grid.addWidget(self.batch_check_panel, 6, 0, 1, 6)
         grid.addWidget(self.batch_inst_plan_box, 7, 0, 1, 6)
-        self.lbl_batch_diff_summary = QLabel("مبلغ کل فاکتور خرید: 0 تومان   |   تخفیف (-) / تشدید (+): 0 تومان")
+        self.lbl_batch_diff_summary = QLabel("مبلغ کل فاکتور خرید: 0 تومان   |   تخفیف / تشدید: 0 تومان")
         self.lbl_batch_diff_summary.setObjectName("saleSummary")
         grid.addWidget(self.lbl_batch_diff_summary, 8, 0, 1, 6)
         self.pr_batch_paid.valueChanged.connect(self._recalc_batch_live_summary)
@@ -6497,9 +6501,9 @@ class MainWindow(QMainWindow):
             self.cb_batch_subtype.blockSignals(False)
             is_inst = False
         if hasattr(self, "batch_check_panel"):
-            self.batch_check_panel.setVisible(is_chk)
+            self.batch_check_panel.setVisible(False)
         if hasattr(self, "batch_inst_plan_box"):
-            self.batch_inst_plan_box.setVisible(is_inst)
+            self.batch_inst_plan_box.setVisible(False)
         if is_inst:
             self._update_batch_installment_preview()
 
@@ -7530,7 +7534,7 @@ class MainWindow(QMainWindow):
                 "تعداد",
                 "قیمت پیشنهادی واحد",
                 "قیمت فروش واحد",
-                "تخفیف (-) / تشدید (+)",
+                "تخفیف / تشدید",
                 "بهای تمام‌شده واحد",
                 "سود هر واحد",
                 "سود کل",
@@ -8183,9 +8187,9 @@ class MainWindow(QMainWindow):
             self.cb_sale_subtype.blockSignals(False)
             is_inst = False
         if hasattr(self, "sale_check_panel"):
-            self.sale_check_panel.setVisible(is_chk)
+            self.sale_check_panel.setVisible(False)
         if hasattr(self, "inst_plan_box"):
-            self.inst_plan_box.setVisible(is_inst)
+            self.inst_plan_box.setVisible(False)
         if is_inst:
             self._update_installment_preview()
 
@@ -8265,22 +8269,39 @@ class MainWindow(QMainWindow):
                 (int(it.get("actual_unit_price") or 0) - int(it.get("suggested_unit_price") or 0)) * int(it.get("qty") or 1)
                 for it in self._sale_cart_items
             )
-            signed_diff = f"{diff_total:+,}" if diff_total else "0"
         else:
             profit_total = (act_u - cost_u) * qty
-            signed_diff = format_Signed_diff(act_u, sug_u, qty)
             diff_total = (act_u - sug_u) * qty
-        signed_diff_display = "\u200e" + signed_diff if signed_diff.startswith(("+", "-")) else signed_diff
+        meta = getattr(self, "_settlement_dialog_meta", {}).get("sale", {})
+        paid_val = self.pr_sale_paid.get_value() if hasattr(self, "pr_sale_paid") else total_bill
+        var_info = evaluate_amount_variance(
+            paid_val,
+            total_bill,
+            meta.get("variance_choice", ""),
+            is_purchase=False,
+            is_dark=getattr(self, "is_dark_theme", False),
+        )
+        if cur_status.startswith("تسویه‌نشده") or cur_status == "تسویه نشده":
+            diff_txt = f"بدهی مشتری: {total_bill:,} تومان"
+            color_css = "#dc2626"
+        elif diff_total != 0:
+            unit_var = evaluate_amount_variance(
+                act_u * qty if not getattr(self, "_sale_cart_items", None) else total_bill,
+                sug_u * qty if not getattr(self, "_sale_cart_items", None) else (total_bill - diff_total),
+                meta.get("variance_choice", ""),
+                is_purchase=False,
+                is_dark=getattr(self, "is_dark_theme", False),
+            )
+            diff_txt = unit_var["label_fa"]
+            color_css = unit_var["color_hex"] if profit_total >= 0 else "#dc2626"
+        else:
+            diff_txt = var_info["label_fa"]
+            color_css = "#dc2626" if profit_total < 0 else var_info["color_hex"]
 
         self.lbl_sale_summary.setText(
-            f"تخفیف (-) / تشدید (+): {signed_diff_display} تومان   |   مبلغ کل فاکتور: {total_bill:,} تومان   |   سود فروش: {profit_total:,} تومان"
+            f"{diff_txt}   |   مبلغ کل فاکتور: {total_bill:,} تومان   |   سود فروش: {profit_total:,} تومان"
         )
-        if diff_total < 0 or profit_total < 0:
-            self.lbl_sale_summary.setStyleSheet("color: #dc2626; font-weight: bold;")
-        elif diff_total > 0 or profit_total > 0:
-            self.lbl_sale_summary.setStyleSheet("color: #059669; font-weight: bold;")
-        else:
-            self.lbl_sale_summary.setStyleSheet("font-weight: bold;")
+        self.lbl_sale_summary.setStyleSheet(f"color: {color_css}; font-weight: bold;")
 
     def _get_warranty_days(self):
         """Return warranty duration in days for preset or manually typed values (REQ-1)."""
@@ -9255,7 +9276,7 @@ class MainWindow(QMainWindow):
         pf_cl.addLayout(pf_cfoot)
         self.pf_cart_box.setVisible(False)
 
-        self.lbl_pf_summary = QLabel("مبلغ کل پیش‌فاکتور: 0 تومان   |   تخفیف (-) / تشدید (+): 0 تومان")
+        self.lbl_pf_summary = QLabel("مبلغ کل پیش‌فاکتور: 0 تومان   |   تخفیف / تشدید: 0 تومان")
         self.lbl_pf_summary.setObjectName("saleSummary")
         grid.addWidget(self.lbl_pf_summary, 10, 0, 1, 6)
 
@@ -9500,9 +9521,9 @@ class MainWindow(QMainWindow):
             self.cb_pf_subtype.blockSignals(False)
             is_inst = False
         if hasattr(self, "pf_check_panel"):
-            self.pf_check_panel.setVisible(is_chk)
+            self.pf_check_panel.setVisible(False)
         if hasattr(self, "pf_inst_plan_box"):
-            self.pf_inst_plan_box.setVisible(is_inst)
+            self.pf_inst_plan_box.setVisible(False)
         if is_inst:
             self._update_pf_installment_preview()
 
@@ -10117,12 +10138,11 @@ class MainWindow(QMainWindow):
             self.pr_pf_paid.blockSignals(False)
             if hasattr(self, "pf_check_panel"):
                 is_chk = (not hdr_st.startswith("تسویه‌نشده")) and (self.cb_pf_subtype.currentText().strip() == "تسویه چکی" if hasattr(self, "cb_pf_subtype") else False)
-                self.pf_check_panel.setVisible(is_chk)
+                self.pf_check_panel.setVisible(False)
                 if detail.get("check_due_date"):
                     self.dt_pf_chk_due.set_date(str(detail.get("check_due_date")))
             if hasattr(self, "pf_inst_plan_box"):
-                is_inst_pf = (not hdr_st.startswith("تسویه‌نشده")) and (self.cb_pf_subtype.currentText().strip() == "تسویه اقساطی" if hasattr(self, "cb_pf_subtype") else False)
-                self.pf_inst_plan_box.setVisible(is_inst_pf)
+                self.pf_inst_plan_box.setVisible(False)
                 self.sp_pf_inst_count.setValue(max(1, int(detail.get("installment_count") or 4)))
                 self.sp_pf_inst_interval.setValue(max(1, int(detail.get("installment_interval_days") or 30)))
                 if detail.get("installment_start_due"):
@@ -10488,7 +10508,7 @@ class MainWindow(QMainWindow):
         sv_c_l.addLayout(sv_c_foot)
         self.srv_cart_box.setVisible(False)
 
-        self.lbl_srv_diff_summary = QLabel("تخفیف (-) / تشدید (+): 0 تومان | سود خالص: 0 تومان")
+        self.lbl_srv_diff_summary = QLabel("تخفیف / تشدید: 0 تومان | سود خالص: 0 تومان")
         self.lbl_srv_diff_summary.setObjectName("saleSummary")
 
         self.pr_srv_paid.valueChanged.connect(self._recalc_srv_live_summary)
@@ -10603,7 +10623,7 @@ class MainWindow(QMainWindow):
                 "مسئول خدمت",
                 "مشتری",
                 "هزینه خدمت (تومان)",
-                "تخفیف (-) / تشدید (+)",
+                "تخفیف / تشدید",
                 "هزینه‌های جانبی (تومان)",
                 "سود خالص خدمت (تومان)",
                 "مبلغ دریافتی",
@@ -10967,9 +10987,9 @@ class MainWindow(QMainWindow):
             self.cb_srv_subtype.blockSignals(False)
             is_inst = False
         if hasattr(self, "srv_check_panel"):
-            self.srv_check_panel.setVisible(is_chk)
+            self.srv_check_panel.setVisible(False)
         if hasattr(self, "srv_inst_plan_box"):
-            self.srv_inst_plan_box.setVisible(is_inst)
+            self.srv_inst_plan_box.setVisible(False)
         if is_inst:
             self._update_srv_installment_preview()
 
@@ -10993,23 +11013,21 @@ class MainWindow(QMainWindow):
             adjustment, receivable = service_financial_breakdown(
                 base_fee, paid_val, status
             )
-            diff_str = f"{adjustment:+,}" if adjustment else "0"
-            diff_display = "\u200e" + diff_str if diff_str.startswith(("+", "-")) else diff_str
+            meta = getattr(self, "_settlement_dialog_meta", {}).get("srv", {})
+            var_info = evaluate_amount_variance(
+                paid_val,
+                base_fee,
+                meta.get("variance_choice", ""),
+                is_purchase=False,
+                is_dark=getattr(self, "is_dark_theme", False),
+            )
             net = paid_val - side
             self.lbl_srv_diff_summary.setText(
-                f"تخفیف (-) / تشدید (+): {diff_display} تومان   |   "
+                f"{var_info['label_fa']}   |   "
                 f"طلب/بدهی: {receivable:,} تومان   |   سود خالص خدمت: {net:,} تومان"
             )
-            if adjustment < 0 or net < 0 or receivable > 0:
-                color = "#dc2626"
-            elif adjustment > 0 or net > 0:
-                color = "#059669"
-            else:
-                color = ""
-            if color:
-                self.lbl_srv_diff_summary.setStyleSheet(f"color: {color}; font-weight: bold;")
-            else:
-                self.lbl_srv_diff_summary.setStyleSheet("font-weight: bold;")
+            color = "#dc2626" if (net < 0 or receivable > 0) else var_info["color_hex"]
+            self.lbl_srv_diff_summary.setStyleSheet(f"color: {color}; font-weight: bold;")
         finally:
             self._in_srv_recalc = False
 
@@ -12115,6 +12133,20 @@ class MainWindow(QMainWindow):
         )
         self.tbl_supplier_cash.setMinimumHeight(220)
         v_scash.addWidget(self.tbl_supplier_cash)
+        scash_bar = QHBoxLayout()
+        self.btn_print_sup_cash = QPushButton("چاپ")
+        self.btn_print_sup_cash.setObjectName("btnPurple")
+        self.btn_print_sup_cash.clicked.connect(
+            lambda: self._print_detail_table(
+                self.tbl_supplier_cash,
+                "batches",
+                "گزارش خریدهای نقدی تأمین‌کننده",
+                getattr(self, "lbl_selected_supplier_banner", None),
+            )
+        )
+        scash_bar.addWidget(self.btn_print_sup_cash)
+        scash_bar.addStretch(1)
+        v_scash.addLayout(scash_bar)
         self.supplier_detail_tabs.addTab(tab_scash, "نقدی")
 
         tab_sc = QWidget()
@@ -12623,6 +12655,20 @@ class MainWindow(QMainWindow):
         )
         self.tbl_cust_cash.setMinimumHeight(220)
         v_ccash.addWidget(self.tbl_cust_cash)
+        ccash_bar = QHBoxLayout()
+        self.btn_print_cust_cash = QPushButton("چاپ")
+        self.btn_print_cust_cash.setObjectName("btnPurple")
+        self.btn_print_cust_cash.clicked.connect(
+            lambda: self._print_detail_table(
+                self.tbl_cust_cash,
+                "sales",
+                "گزارش خریدهای نقدی مشتری",
+                getattr(self, "lbl_selected_cust_banner", None),
+            )
+        )
+        ccash_bar.addWidget(self.btn_print_cust_cash)
+        ccash_bar.addStretch(1)
+        v_ccash.addLayout(ccash_bar)
         self.cust_detail_tabs.addTab(tab_ccash, "نقدی")
 
         tab_cchk = QWidget()
@@ -14708,7 +14754,7 @@ class MainWindow(QMainWindow):
                             "تعداد فروش": r["qty"],
                             "قیمت پیشنهادی واحد فروش": f"{r['suggested_unit_price']:,}",
                             "قیمت فروش واحد": f"{r['actual_unit_price']:,}",
-                            "تخفیف (-) / تشدید (+)": format_Signed_diff(r["actual_unit_price"], r["suggested_unit_price"], r["qty"]),
+                            "تخفیف / تشدید": format_Signed_diff(r["actual_unit_price"], r["suggested_unit_price"], r["qty"]),
                             "بهای تمام‌شده واحد فروش": f"{r['unit_cost_price']:,}",
                             "سود هر واحد": f"{r['unit_profit']:,}",
                             "سود کل فروش": f"{r['total_profit']:,}",

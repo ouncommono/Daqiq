@@ -1425,7 +1425,9 @@ def render_html_to_pdf(
 # Native Editable Word (.docx) Export with Authentic RTL & Complex-Script XML
 # ---------------------------------------------------------------------------
 
-def _set_paragraph_rtl(paragraph) -> None:
+def _set_paragraph_rtl(paragraph, rtl: bool = True) -> None:
+    if not rtl:
+        return
     pPr = paragraph._p.get_or_add_pPr()
     bidi = OxmlElement("w:bidi")
     bidi.set(qn("w:val"), "1")
@@ -1512,7 +1514,7 @@ def _write_docx_runs_with_date_isolation(
                         old_rtl.set(qn("w:val"), "0")
 
 
-def _set_table_rtl_and_borders(table, width_pct: int = 5000) -> None:
+def _set_table_rtl_and_borders(table, width_pct: int = 5000, rtl: bool = True) -> None:
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
     table.autofit = False
     tblPr = table._tbl.tblPr
@@ -1529,8 +1531,9 @@ def _set_table_rtl_and_borders(table, width_pct: int = 5000) -> None:
     tblPr.append(tblLayout)
     for old_bidi in tblPr.findall(qn("w:bidiVisual")):
         tblPr.remove(old_bidi)
-    bidi_vis = OxmlElement("w:bidiVisual")
-    tblPr.append(bidi_vis)
+    if rtl:
+        bidi_vis = OxmlElement("w:bidiVisual")
+        tblPr.append(bidi_vis)
     for old_mar in tblPr.findall(qn("w:tblCellMar")):
         tblPr.remove(old_mar)
     cell_mar = parse_xml(
@@ -1653,9 +1656,10 @@ def export_spec_to_docx(
 
     usable_w_mm = max(80.0, float(w_mm) - 18.0)
 
+    is_rtl = str(getattr(spec, "language", "fa") or "fa").strip().lower() != "en"
     # Header band matching PDF (.header-box: outer 1.5px border, no inner cell borders; .doc-title: boxed #EFEFEF)
     hdr_tbl = doc.add_table(rows=1, cols=3)
-    _set_table_rtl_and_borders(hdr_tbl)
+    _set_table_rtl_and_borders(hdr_tbl, rtl=is_rtl)
     hdr_tblPr = hdr_tbl._tbl.tblPr
     for old_brd in hdr_tblPr.findall(qn("w:tblBorders")):
         hdr_tblPr.remove(old_brd)
@@ -1836,8 +1840,9 @@ def export_spec_to_docx(
         sig_tbl = doc.add_table(rows=1, cols=2)
         sig_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
         tblPr = sig_tbl._tbl.tblPr
-        bidi_v = OxmlElement("w:bidiVisual")
-        tblPr.append(bidi_v)
+        if is_rtl:
+            bidi_v = OxmlElement("w:bidiVisual")
+            tblPr.append(bidi_v)
         tblBorders = OxmlElement("w:tblBorders")
         for bname, bval, bsz, bcol in (
             ("top", "dashed", "6", "333333"),
