@@ -178,7 +178,7 @@ def test_scenario1_scoped_and_comprehensive_json_export_suite(qapp, tmp_path):
         with open(full_export_path, "r", encoding="utf-8") as f:
             full_data = json.load(f)
 
-        expected_keys = {"categories", "subcategories", "attributes", "colors", "service_types"}
+        expected_keys = {"categories", "subcategories", "attributes", "colors", "service_types", "color_field_title", "color_button_text"}
         assert set(full_data.keys()) == expected_keys, f"Comprehensive export keys mismatch: {set(full_data.keys())}"
         assert custom_category in full_data["categories"]
         assert custom_service in full_data["service_types"]

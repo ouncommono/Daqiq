@@ -1,0 +1,276 @@
+# -*- coding: utf-8 -*-
+"""Comprehensive verification suite for Daqiq v5.1.5 (REQ-00 .. REQ-09)."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+from datetime import date
+
+import pytest
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QPushButton
+
+import database as db_mod
+import main as main_mod
+from licensing.device_identity import create_device_request_dict
+from utils import datetime_format
+from utils.i18n import get_active_language, set_active_language, tr
+from utils.ntp_sync import sync_ntp_time
+from utils.printing import PrintDocumentSpec, render_spec_to_html
+from utils.settlement_engine import (
+    allocate_incidental_cost_per_unit,
+    evaluate_amount_variance,
+    evaluate_settlement_status,
+    get_status_color_hex,
+)
+from utils_and_widgets import JalaliCalendarDialog
+
+
+def _ensure_qapp():
+    return QApplication.instance() or QApplication([])
+
+
+def test_v515_version_and_ci_preservation():
+    assert pathlib.Path("VERSION").read_text(encoding="utf-8").strip() == "5.1.5"
+    assert db_mod.get_live_app_version() == "5.1.5"
+    assert main_mod.APP_VERSION == "5.1.5"
+    assert create_device_request_dict(store_name="دقیق")["app_version"] == "5.1.5"
+    cfg_disk = json.loads(pathlib.Path("app_config.json").read_text(encoding="utf-8"))
+    assert cfg_disk["app_version"] == "5.1.5"
+
+    ci_txt = pathlib.Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "actions/checkout@v7" in ci_txt
+    assert "actions/setup-python@v7" in ci_txt
+    assert "actions/upload-artifact@v7" in ci_txt
+    assert "actions/download-artifact@v8" in ci_txt
+
+
+def test_v515_settlement_state_machine_and_sticky_overdue():
+    today_str = "2026-06-15"
+    # 1. Immediate cash vs future-dated cash
+    r1 = evaluate_settlement_status(
+        settlement_choice="تسویه شده",
+        payment_method="نقدی",
+        total_amount=1_000_000,
+        paid_amount=1_000_000,
+        today_str=today_str,
+    )
+    assert r1["status"] == "تسویه شده"
+
+    r2 = evaluate_settlement_status(
+        settlement_choice="تسویه شده",
+        payment_method="نقدی",
+        total_amount=1_000_000,
+        paid_amount=0,
+        cash_due_date="2026-06-20",
+        cash_finalized=False,
+        today_str=today_str,
+    )
+    assert r2["status"] == "در انتظار وصول"
+
+    r3 = evaluate_settlement_status(
+        settlement_choice="تسویه شده",
+        payment_method="نقدی",
+        total_amount=1_000_000,
+        paid_amount=0,
+        cash_due_date="2026-06-15",
+        cash_finalized=False,
+        today_str=today_str,
+    )
+    assert r3["status"] == "موعد پرداخت"
+
+    r4 = evaluate_settlement_status(
+        settlement_choice="تسویه شده",
+        payment_method="نقدی",
+        total_amount=1_000_000,
+        paid_amount=0,
+        cash_due_date="2026-06-11",
+        cash_finalized=False,
+        today_str=today_str,
+    )
+    assert r4["status"] == "تاخیر در پرداخت"
+
+    # 2. Sticky overdue installment: earlier unpaid overdue locks status to تاخیر در پرداخت
+    # even when a later installment is due today
+    r5 = evaluate_settlement_status(
+        settlement_choice="تسویه شده",
+        payment_method="اقساطی",
+        total_amount=2_000_000,
+        installments=[
+            {"installment_no": 1, "due_date": "2026-06-05", "status": "pending"},
+            {"installment_no": 2, "due_date": "2026-06-15", "status": "pending"},
+        ],
+        today_str=today_str,
+    )
+    assert r5["status"] == "تاخیر در پرداخت"
+
+    # Paying the overdue installment moves status to موعد پرداخت for today's installment
+    r6 = evaluate_settlement_status(
+        settlement_choice="تسویه شده",
+        payment_method="اقساطی",
+        total_amount=2_000_000,
+        paid_amount=1_000_000,
+        installments=[
+            {"installment_no": 1, "due_date": "2026-06-05", "status": "paid"},
+            {"installment_no": 2, "due_date": "2026-06-15", "status": "pending"},
+        ],
+        today_str=today_str,
+    )
+    assert r6["status"] == "موعد پرداخت"
+
+    # 3. Mixed earliest-due priority & partial settlement
+    r7 = evaluate_settlement_status(
+        settlement_choice="تسویه شده",
+        payment_method="ترکیبی",
+        total_amount=2_000_000,
+        paid_amount=1_000_000,
+        components=[
+            {"method": "نقدی", "amount": 1_000_000, "due_date": "2026-06-15", "is_paid": True},
+            {"method": "چکی", "amount": 1_000_000, "due_date": "2026-06-25", "is_paid": False},
+        ],
+        today_str=today_str,
+    )
+    assert r7["status"] == "تسویه ناقص"
+
+    # 4. Status colors exist for light & dark themes
+    for st in ("تسویه شده", "تسویه نشده", "تسویه ناقص", "در انتظار وصول", "موعد پرداخت", "تاخیر در پرداخت"):
+        assert get_status_color_hex(st, is_dark=False).startswith("#")
+        assert get_status_color_hex(st, is_dark=True).startswith("#")
+
+
+def test_v515_amount_variance_and_incidental_allocation():
+    # Excess in sale -> surcharge (green); excess in purchase -> overpayment (red)
+    sale_ex = evaluate_amount_variance(12_000_000, 10_000_000, "تشدید", is_purchase=False)
+    assert sale_ex["mode"] == "surcharge"
+    assert sale_ex["surcharge"] == 2_000_000
+    assert "+" not in sale_ex["label_fa"] and "-" not in sale_ex["label_fa"]
+
+    pur_ex = evaluate_amount_variance(12_000_000, 10_000_000, "تشدید", is_purchase=True)
+    assert pur_ex["color_hex"] == "#dc2626"
+    assert "+" not in pur_ex["label_fa"] and "-" not in pur_ex["label_fa"]
+
+    # Shortfall with debt/discount choice
+    sale_sh = evaluate_amount_variance(8_000_000, 10_000_000, "بدهی", is_purchase=False)
+    assert sale_sh["mode"] == "debt"
+    assert sale_sh["debt"] == 2_000_000
+    assert sale_sh["color_hex"] == "#dc2626"
+
+    pur_sh = evaluate_amount_variance(8_000_000, 10_000_000, "تخفیف", is_purchase=True)
+    assert pur_sh["mode"] == "discount"
+    assert pur_sh["color_hex"] == "#15803d"
+
+    # Deterministic integer allocation
+    shares = allocate_incidental_cost_per_unit(
+        1000,
+        [{"qty": 1, "unit_value": 100}, {"qty": 1, "unit_value": 200}, {"qty": 1, "unit_value": 300}],
+        mode="proportional",
+    )
+    assert sum(s["line_extra_total"] for s in shares) == 1000
+
+
+def test_v515_utc_timestamps_ntp_and_bilingual_printing(tmp_path):
+    utc_str = datetime_format.utc_now_str()
+    assert len(utc_str) >= 19 and utc_str[4] == "-" and utc_str[7] == "-"
+    disp = datetime_format.format_utc_for_display(utc_str, cal_type="jalali", time_fmt="24h", tz_name="Asia/Tehran")
+    assert "/" in disp and ":" in disp
+
+    # Offline/unreachable NTP handles gracefully without throwing
+    res = sync_ntp_time("127.0.0.1", timeout=0.2, apply_offset=False)
+    assert res["ok"] is False
+
+    # Bilingual printing RTL & LTR
+    prev_lang = get_active_language()
+    try:
+        set_active_language("en")
+        assert tr("ثبت فروش") == "Record Sale"
+        spec_en = PrintDocumentSpec(
+            section_key="sales",
+            title="Sales Invoice",
+            headers=["Item", "Qty", "Amount"],
+            rows=[["ASUS VivoBook 15", "2", "15,000,000"]],
+            language="en",
+        )
+        html_en = render_spec_to_html(spec_en)
+        assert "<html lang='en' dir='ltr'>" in html_en
+        assert "15,000,000" in html_en
+    finally:
+        set_active_language(prev_lang)
+
+
+def test_v515_calendar_bounds_and_ui_requirements(tmp_path, monkeypatch):
+    _ensure_qapp()
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
+
+    # Calendar bounds
+    for cal, expected_min, expected_max in (
+        ("jalali", "1390", "1600"),
+        ("hijri", "1403", "1613"),
+        ("gregorian", "2011", "2221"),
+    ):
+        dlg = JalaliCalendarDialog("", cal_format=cal)
+        yrs = [dlg.cb_year.itemText(i) for i in range(dlg.cb_year.count())]
+        assert yrs[0] == expected_min and yrs[-1] == expected_max
+        dlg.close()
+
+    # MainWindow UI checks
+    db = db_mod.DatabaseManager(str(tmp_path / "ui_v515.db"))
+    win = main_mod.MainWindow(db)
+    try:
+        # Language, timezone, NTP controls present
+        assert hasattr(win, "cb_language")
+        assert hasattr(win, "cb_timezone")
+        assert win.cb_timezone.currentData() == "Asia/Tehran"
+        assert hasattr(win, "chk_ntp_enabled")
+        assert hasattr(win, "cb_ntp_server")
+
+        # Main-page settlement combos strictly 2 options + جزئیات button
+        assert win.cb_batch_status.count() == 2
+        assert win.cb_sale_status.count() == 2
+        assert win.cb_pf_status.count() == 2
+        assert win.cb_srv_status.count() == 2
+        assert win.btn_sale_settlement_dlg.text() == "جزئیات"
+
+        # Ledger tab order: فاکتورها -> نقدی -> چکی -> اقساطی
+        sup_tabs = [win.supplier_detail_tabs.tabText(i) for i in range(win.supplier_detail_tabs.count())]
+        cust_tabs = [win.cust_detail_tabs.tabText(i) for i in range(win.cust_detail_tabs.count())]
+        assert "نقدی" in sup_tabs[1] and "چکی" in sup_tabs[2] and "اقساطی" in sup_tabs[3]
+        assert "نقدی" in cust_tabs[1] and "چکی" in cust_tabs[2] and "اقساطی" in cust_tabs[3]
+
+        # Service Desk: sp_srv_qty present, pr_srv_side hidden
+        assert hasattr(win, "sp_srv_qty")
+        assert not win.pr_srv_side.isVisible()
+
+        # Sidebar tabs have disabled tooltips
+        for btn in win.tabs._buttons:
+            assert btn.toolTip() == ""
+
+        # Warranty auto-clear when بدون گارانتی selected
+        win.dt_war_start.set_date("1405/03/01")
+        win.cb_war_months.setCurrentIndex(0)  # بدون گارانتی
+        win._recalc_warranty_end()
+        assert win.dt_war_start.get_date() == ""
+        assert win.dt_war_end.get_date() == ""
+
+        # Service catalog matching does not add phantom duplicate
+        with db.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO service_catalog (code, service_type, name, default_fee, default_side_cost) VALUES (?, ?, ?, ?, ?)",
+                ("SVC-9901", "نصب", "نصب تخصصی ویندوز", 500_000, 0),
+            )
+            conn.commit()
+        win.refresh_all_data()
+        before_cnt = win.cb_srv_select.count()
+        assert before_cnt >= 1
+
+        # Cash ledger print buttons & zero (+/-) in report headers & hidden inline panels
+        assert hasattr(win, "btn_print_sup_cash")
+        assert hasattr(win, "btn_print_cust_cash")
+        assert not win.sale_check_panel.isVisible()
+        assert not win.inst_plan_box.isVisible()
+        for cols in main_mod.REPORT_AVAILABLE_COLUMNS.values():
+            for c in cols:
+                assert "(+)" not in c and "(-)" not in c
+    finally:
+        win.close()

@@ -25,7 +25,8 @@ import os
 import re
 import shutil
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any, Dict, List, Optional, Tuple
 
 import hijridate
@@ -47,6 +48,75 @@ CALENDAR_NAMES_FA = {
     CALENDAR_HIJRI: "قمری",
     CALENDAR_GREGORIAN: "میلادی",
 }
+
+CALENDAR_NAMES_EN = {
+    CALENDAR_JALALI: "Jalali (Solar)",
+    CALENDAR_HIJRI: "Hijri (Lunar)",
+    CALENDAR_GREGORIAN: "Gregorian",
+}
+
+DEFAULT_TIMEZONE = "Asia/Tehran"
+
+TIMEZONE_CHOICES: List[Tuple[str, str, str]] = [
+    ("Asia/Tehran", "ایران - تهران (UTC+03:30)", "Iran - Tehran (UTC+03:30)"),
+    ("UTC", "گرینویچ (UTC+00:00)", "UTC / GMT (UTC+00:00)"),
+    ("Asia/Dubai", "امارات - دبی (UTC+04:00)", "UAE - Dubai (UTC+04:00)"),
+    ("Europe/Istanbul", "ترکیه - استانبول (UTC+03:00)", "Turkey - Istanbul (UTC+03:00)"),
+    ("Europe/Berlin", "آلمان - برلین (UTC+01:00)", "Germany - Berlin (UTC+01:00)"),
+    ("Europe/London", "انگلستان - لندن (UTC+00:00)", "UK - London (UTC+00:00)"),
+    ("America/New_York", "آمریکا - نیویورک (UTC-05:00)", "USA - New York (UTC-05:00)"),
+]
+
+_FIXED_TZ_OFFSETS = {
+    "UTC": timezone.utc,
+    "GMT": timezone.utc,
+    "Asia/Tehran": timezone(timedelta(hours=3, minutes=30)),
+    "Asia/Dubai": timezone(timedelta(hours=4)),
+    "Europe/Istanbul": timezone(timedelta(hours=3)),
+    "Europe/Berlin": timezone(timedelta(hours=1)),
+    "Europe/London": timezone.utc,
+    "America/New_York": timezone(timedelta(hours=-5)),
+}
+
+_NTP_CLOCK_OFFSET_SECONDS: float = 0.0
+
+
+def set_ntp_clock_offset(offset_seconds: float) -> None:
+    """Set runtime NTP offset (seconds) relative to local system UTC clock."""
+    global _NTP_CLOCK_OFFSET_SECONDS
+    try:
+        _NTP_CLOCK_OFFSET_SECONDS = float(offset_seconds or 0.0)
+    except (TypeError, ValueError):
+        _NTP_CLOCK_OFFSET_SECONDS = 0.0
+
+
+def get_ntp_clock_offset() -> float:
+    """Return current runtime NTP clock offset in seconds."""
+    return _NTP_CLOCK_OFFSET_SECONDS
+
+
+def get_zoneinfo(tz_name: Optional[str] = None):
+    """Resolve tz_name to ZoneInfo with deterministic fixed-offset fallback."""
+    clean = str(tz_name or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
+    if clean.upper() in ("UTC", "GMT"):
+        return timezone.utc
+    try:
+        return ZoneInfo(clean)
+    except (ZoneInfoNotFoundError, Exception):
+        return _FIXED_TZ_OFFSETS.get(clean, _FIXED_TZ_OFFSETS[DEFAULT_TIMEZONE])
+
+
+def utc_now_datetime() -> datetime:
+    """Return current UTC datetime adjusted by any active NTP offset."""
+    return datetime.now(timezone.utc) + timedelta(seconds=_NTP_CLOCK_OFFSET_SECONDS)
+
+
+def utc_now_str(include_ms: bool = False) -> str:
+    """Return canonical Gregorian GMT (UTC) 24-hour timestamp string."""
+    now = utc_now_datetime()
+    if include_ms:
+        return now.strftime("%Y-%m-%d %H:%M:%S.") + f"{now.microsecond // 1000:03d}"
+    return now.strftime("%Y-%m-%d %H:%M:%S")
 
 CALENDAR_LOOKUP = {
     "شمسی": CALENDAR_JALALI,
@@ -446,8 +516,10 @@ def format_timestamp_for_display(
     dt_str: Optional[str],
     cal_type: str = CALENDAR_JALALI,
     time_fmt: str = TIME_FORMAT_24H,
+    tz_name: Optional[str] = None,
+    source_is_utc: bool = False,
 ) -> str:
-    """Format an ISO or localized timestamp for user-facing tables as 'YYYY/MM/DD HH:MM'."""
+    """Format an ISO, canonical UTC, or localized timestamp for user-facing tables as 'YYYY/MM/DD HH:MM'."""
     if not dt_str or not str(dt_str).strip():
         return "—"
     raw = _BIDI_RE.sub("", normalize_digits(str(dt_str))).strip()
@@ -464,10 +536,23 @@ def format_timestamp_for_display(
     if g_date is None:
         return raw or "—"
 
+    t_parts = parse_time_parts(tokens[1]) if len(tokens) > 1 else None
+    if source_is_utc and t_parts is not None:
+        try:
+            utc_dt = datetime(
+                g_date.year, g_date.month, g_date.day,
+                t_parts[0], t_parts[1], t_parts[2],
+                tzinfo=timezone.utc,
+            )
+            local_dt = utc_dt.astimezone(get_zoneinfo(tz_name))
+            g_date = local_dt.date()
+            t_parts = (local_dt.hour, local_dt.minute, local_dt.second)
+        except Exception:
+            pass
+
     ny, nm, nd = from_gregorian_date(g_date, target_cal)
     date_out = f"{ny:04d}/{nm:02d}/{nd:02d}"
 
-    t_parts = parse_time_parts(tokens[1]) if len(tokens) > 1 else None
     if t_parts is None:
         return f"{date_out} 12:00 AM" if target_tf == TIME_FORMAT_12H else f"{date_out} 00:00"
 
@@ -477,6 +562,22 @@ def format_timestamp_for_display(
         h12 = h % 12 or 12
         return f"{date_out} {h12:02d}:{m:02d} {suffix}"
     return f"{date_out} {h:02d}:{m:02d}"
+
+
+def format_utc_for_display(
+    utc_str: Optional[str],
+    cal_type: str = CALENDAR_JALALI,
+    time_fmt: str = TIME_FORMAT_24H,
+    tz_name: Optional[str] = None,
+) -> str:
+    """Convert a canonical Gregorian/GMT/24h DB timestamp into the active display calendar/clock/timezone."""
+    return format_timestamp_for_display(
+        utc_str,
+        cal_type=cal_type,
+        time_fmt=time_fmt,
+        tz_name=tz_name or DEFAULT_TIMEZONE,
+        source_is_utc=True,
+    )
 
 
 def chronological_sort_key(
@@ -537,24 +638,38 @@ def chronological_sort_key(
 # Live "Now" & "Today" Helpers
 # ---------------------------------------------------------------------------
 
-def get_today_date(cal_type: str = CALENDAR_JALALI) -> str:
-    """Return today's date formatted as 'YYYY/MM/DD' in the requested calendar."""
-    today_g = date.today()
+def get_today_date(cal_type: str = CALENDAR_JALALI, tz_name: Optional[str] = None) -> str:
+    """Return today's date formatted as 'YYYY/MM/DD' in the requested calendar and timezone."""
+    if tz_name:
+        today_g = utc_now_datetime().astimezone(get_zoneinfo(tz_name)).date()
+    elif _NTP_CLOCK_OFFSET_SECONDS:
+        today_g = (datetime.now() + timedelta(seconds=_NTP_CLOCK_OFFSET_SECONDS)).date()
+    else:
+        today_g = date.today()
     y, m, d = from_gregorian_date(today_g, cal_type)
     return f"{y:04d}/{m:02d}/{d:02d}"
 
 
-def get_now_time(time_fmt: str = TIME_FORMAT_24H) -> str:
-    """Return current time in requested time format ('24h' or '12h')."""
-    now = datetime.now()
+def get_now_time(time_fmt: str = TIME_FORMAT_24H, tz_name: Optional[str] = None) -> str:
+    """Return current time in requested time format ('24h' or '12h') and timezone."""
+    if tz_name:
+        now = utc_now_datetime().astimezone(get_zoneinfo(tz_name))
+    elif _NTP_CLOCK_OFFSET_SECONDS:
+        now = datetime.now() + timedelta(seconds=_NTP_CLOCK_OFFSET_SECONDS)
+    else:
+        now = datetime.now()
     if TIME_FORMAT_LOOKUP.get(time_fmt) == TIME_FORMAT_12H:
         return format_time_12h(now.hour, now.minute, now.second)
     return format_time_24h(now.hour, now.minute, now.second)
 
 
-def get_now_datetime(cal_type: str = CALENDAR_JALALI, time_fmt: str = TIME_FORMAT_24H) -> str:
+def get_now_datetime(
+    cal_type: str = CALENDAR_JALALI,
+    time_fmt: str = TIME_FORMAT_24H,
+    tz_name: Optional[str] = None,
+) -> str:
     """Return current formatted datetime string."""
-    return f"{get_today_date(cal_type)} {get_now_time(time_fmt)}"
+    return f"{get_today_date(cal_type, tz_name=tz_name)} {get_now_time(time_fmt, tz_name=tz_name)}"
 
 
 # ---------------------------------------------------------------------------

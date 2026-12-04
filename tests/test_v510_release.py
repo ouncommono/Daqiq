@@ -90,9 +90,9 @@ def _seed_store(tmp_path, monkeypatch, db_name="v510.db"):
 
 def test_v510_req00_version_and_proforma_items_additive_upgrade(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert db_mod.get_live_app_version() in ("5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert main_mod.APP_VERSION in ("5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4", "5.1.5")
+    assert db_mod.get_live_app_version() in ("5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4", "5.1.5")
+    assert main_mod.APP_VERSION in ("5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4", "5.1.5")
 
     # Simulate a v5.0.3 database without the 6 new v5.1.0 proforma_items settlement columns
     db_path = tmp_path / "upgrade_503_to_510.db"
@@ -237,9 +237,9 @@ def test_v510_req03_req04_req05_req06_cart_popup_proforma_and_mode_switch(tmp_pa
         # REQ-04: Proforma has cb_pf_status & pr_pf_paid, extra cost after valid_until, & per-item conversion
         assert hasattr(win, "cb_pf_status") and hasattr(win, "pr_pf_paid")
         pf_grid = win.dt_pf_valid_until.parentWidget().layout()
-        r_v, c_v, _, _ = pf_grid.getItemPosition(pf_grid.indexOf(win.dt_pf_valid_until))
+        r_s, c_s, _, _ = pf_grid.getItemPosition(pf_grid.indexOf(win.pr_pf_suggest))
         r_e, c_e, _, _ = pf_grid.getItemPosition(pf_grid.indexOf(win.pf_extra_wrap))
-        assert r_e == r_v and c_e > c_v
+        assert r_e == r_s and c_e > c_s
 
         # Seed a batch and create a multi-item proforma with per-item settlements
         b_code = db.add_purchase_invoice(
@@ -303,8 +303,8 @@ def test_v510_req02_req07_req08_req09_req11_ui_theme_banner_and_dialogs(tmp_path
         assert "QPushButton#btnAccent" in win.styleSheet()
         assert "QPushButton#btnPurple" in win.styleSheet()
         sale_btns = {b.text(): b.objectName() for b in win.findChildren(QPushButton)}
-        assert sale_btns.get("✅ ثبت فروش", "") == ""  # primary blue
-        assert sale_btns.get("✏️ ویرایش فروش") == "btnSuccess"
+        assert sale_btns.get("✅ ثبت فروش", "") == "btnSuccess"
+        assert sale_btns.get("✏️ ویرایش فروش") == "btnEdit"
         assert sale_btns.get("🗑️ حذف فروش (برگشت کالا به انبار)") == "btnDanger"
 
         # REQ-08: تمدید لایسنس stretched horizontally and vertically centered

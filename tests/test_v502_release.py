@@ -96,10 +96,10 @@ def _prod_id(db: DatabaseManager, code: str) -> int:
 
 def test_v502_req00_req19_version_upgrade_and_license_features(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert db_mod.get_live_app_version() in ("5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert main_mod.APP_VERSION in ("5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert create_device_request_dict(store_name="تست")["app_version"] in ("5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4", "5.1.5")
+    assert db_mod.get_live_app_version() in ("5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4", "5.1.5")
+    assert main_mod.APP_VERSION in ("5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4", "5.1.5")
+    assert create_device_request_dict(store_name="تست")["app_version"] in ("5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4", "5.1.5")
 
     # New v5.0.2 licensing subfeatures
     for key, parent in (
@@ -419,8 +419,8 @@ def test_v502_ui_layout_kpis_ledgers_employees_and_settings(tmp_path, monkeypatc
         assert win.settings_subtabs.count() == 5
         assert "نسخه و لایسنس" in win.settings_subtabs.tabText(4)
 
-        # REQ-09: Every button has non-empty tooltip
-        empty_tips = [b.text() for b in win.findChildren(QPushButton) if not b.toolTip().strip() and b.text().strip()]
+        # REQ-09 / v5.1.5 REQ-06پ: Every non-sidebar button has non-empty tooltip; sidebar tabs disable tooltips
+        empty_tips = [b.text() for b in win.findChildren(QPushButton) if b.objectName() != "hoverSidebarItem" and not b.toolTip().strip() and b.text().strip()]
         assert empty_tips == []
     finally:
         win.close()

@@ -383,14 +383,17 @@ def export_safe_inventory_excel(
 
 def export_table_to_excel(
     title: str, headers: list, data_rows: list, file_path: str, summary_text: str = "",
-    shop_name: str = "",
+    shop_name: str = "", lang: str = "",
 ):
     """خروجی اکسل کامل و استایل‌دهی شده برای گزارش‌های جامع با پالت رنگی حرفه‌ای و هماهنگ"""
+    from utils.i18n import get_active_language
+    active_lang = (lang or get_active_language() or "fa").strip().lower()
+    is_rtl = active_lang != "en"
     openpyxl, Font, Alignment, PatternFill, Border, Side = _get_openpyxl()
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.title = "گزارش جامع"
-    ws.views.sheetView[0].rightToLeft = True
+    ws.title = "گزارش جامع" if is_rtl else "Report"
+    ws.views.sheetView[0].rightToLeft = is_rtl
 
     col_count = max(1, len(headers))
     ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=col_count)

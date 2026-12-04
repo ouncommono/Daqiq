@@ -159,7 +159,8 @@ class ThemedNoticeDialog(QDialog):
         self.setObjectName("DaqiqNoticeDialogRoot")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setAutoFillBackground(True)
-        self.setLayoutDirection(Qt.RightToLeft)
+        from utils.i18n import get_active_language
+        self.setLayoutDirection(Qt.LeftToRight if get_active_language() == "en" else Qt.RightToLeft)
         self.setModal(True)
         self.setWindowTitle(title or "اعلان سیستم")
         self.setMinimumWidth(420)
@@ -427,8 +428,10 @@ class LicenseDialog(QDialog):
         self._hw_fp_revert_timer.setSingleShot(True)
         self._hw_fp_revert_timer.timeout.connect(self._restore_copy_fp_button)
 
-        self.setWindowTitle("سامانه مدیریت و فعال‌سازی لایسنس دقیق")
-        self.setLayoutDirection(Qt.RightToLeft)
+        from utils.i18n import get_active_language, apply_language_to_widget_tree
+        _lic_lang = get_active_language()
+        self.setWindowTitle("Daqiq License Manager" if _lic_lang == "en" else "سامانه مدیریت و فعال‌سازی لایسنس دقیق")
+        self.setLayoutDirection(Qt.LeftToRight if _lic_lang == "en" else Qt.RightToLeft)
         self.setFont(QFont("Tahoma", 10))
         self.setMinimumSize(600, 560)
         self.resize(700, 660)
@@ -438,6 +441,8 @@ class LicenseDialog(QDialog):
             self.setWindowIcon(QIcon(self.icon_path))
 
         self._build_ui()
+        if _lic_lang == "en":
+            apply_language_to_widget_tree(self, "en")
         self._apply_theme()
         self.refresh_status()
 

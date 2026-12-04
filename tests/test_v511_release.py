@@ -98,10 +98,10 @@ def _seed_store(tmp_path, monkeypatch, db_name="v511.db"):
 
 def test_v511_version_consistency(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert db_mod.get_live_app_version() in ("5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert main_mod.APP_VERSION in ("5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert create_device_request_dict(store_name="دقیق")["app_version"] in ("5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.1.1", "5.1.2", "5.1.3", "5.1.4", "5.1.5")
+    assert db_mod.get_live_app_version() in ("5.1.1", "5.1.2", "5.1.3", "5.1.4", "5.1.5")
+    assert main_mod.APP_VERSION in ("5.1.1", "5.1.2", "5.1.3", "5.1.4", "5.1.5")
+    assert create_device_request_dict(store_name="دقیق")["app_version"] in ("5.1.1", "5.1.2", "5.1.3", "5.1.4", "5.1.5")
 
 
 def test_v511_req01_req04_settlement_discount_no_autoswitch_and_subtypes(tmp_path, monkeypatch):
@@ -290,8 +290,8 @@ def test_v511_req02_req03_req04_req05_req07_req08_req12_ui_suite(tmp_path, monke
         sale_grid = win.pr_sale_paid.parentWidget().layout()
         r_st, c_st, _, _ = sale_grid.getItemPosition(sale_grid.indexOf(win.cb_sale_status.parentWidget()))
         r_pd, c_pd, _, _ = sale_grid.getItemPosition(sale_grid.indexOf(win.pr_sale_paid))
-        assert (r_st, c_st) == (2, 5)
-        assert (r_pd, c_pd) == (3, 1)
+        assert (r_st, c_st) == (3, 1)
+        assert (r_pd, c_pd) == (3, 3)
 
         # REQ-04: _format_product_picker_label must NOT fall back to سایر موارد for prefixed product keys
         lbl = win._format_product_picker_label(
@@ -467,5 +467,5 @@ def test_v511_req06_req10_req11_print_parens_docx_and_report12(tmp_path):
     doc = Document(docx_path)
     assert round(doc.sections[0].bottom_margin.mm) == 13
 
-    # Report 12 includes تخفیف (-) / تشدید (+)
-    assert "تخفیف (-) / تشدید (+)" in main_mod.REPORT_AVAILABLE_COLUMNS["۱۲. گزارش کامل خدمات انجام‌شده"]
+    # Report 12 includes تخفیف / تشدید
+    assert "تخفیف / تشدید" in main_mod.REPORT_AVAILABLE_COLUMNS["۱۲. گزارش کامل خدمات انجام‌شده"]

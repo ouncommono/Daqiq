@@ -124,6 +124,15 @@ def to_persian_digits(text: Any) -> str:
     return str(text).translate(_ASCII_TO_PERSIAN)
 
 
+def fmt_digits_for_lang(text: Any, language: str = "fa") -> str:
+    """Format numerals according to active language (Persian digits in 'fa', ASCII in 'en')."""
+    if text is None:
+        return ""
+    if str(language or "fa").strip().lower() == "en":
+        return to_ascii_digits(text)
+    return to_persian_digits(text)
+
+
 def to_ascii_digits(text: Any) -> str:
     """Normalize Persian/Arabic numerals to ASCII digits for parsing."""
     if text is None:
@@ -193,6 +202,15 @@ class PrintDocumentSpec:
     chart_png_bytes: Optional[bytes] = None
     customer_privacy_strict: bool = False
     calendar_mode: str = "jalali"
+    language: str = ""
+
+    def __post_init__(self):
+        if not self.language:
+            try:
+                from utils.i18n import get_active_language
+                self.language = get_active_language()
+            except Exception:
+                self.language = "fa"
 
 
 # ---------------------------------------------------------------------------
@@ -926,8 +944,26 @@ def build_section_table_spec(
         "charts": report_title or "گزارش نموداری و تحلیلی",
     }
     doc_title = str(report_title or title_fallback.get(section_key, "گزارش چاپی")).strip()
-    headers = ["ردیف"] + [str(h) for h in raw_headers]
-    rows = [[to_persian_digits(idx)] + [to_persian_digits(c) for c in r] for idx, r in enumerate(raw_rows, 1)]
+    _spec_cols = {
+        idx
+        for idx, h in enumerate(raw_headers)
+        if any(tok in str(h) for tok in ("کد", "سریال", "بارکد", "مشخصات", "مدل", "Code", "Serial", "Specs", "Model"))
+    }
+    try:
+        from utils.i18n import get_active_language
+        _lang = get_active_language()
+    except Exception:
+        _lang = "fa"
+    is_en = _lang == "en"
+    headers = (["Row"] if is_en else ["ردیف"]) + [str(h) for h in raw_headers]
+    rows = [
+        [fmt_digits_for_lang(idx, _lang)]
+        + [
+            (to_ascii_digits(c) if c_idx in _spec_cols else fmt_digits_for_lang(c, _lang))
+            for c_idx, c in enumerate(r)
+        ]
+        for idx, r in enumerate(raw_rows, 1)
+    ]
     summary_pairs = [("خلاصه گزارش", to_persian_digits(summary_text))] if summary_text else []
     return PrintDocumentSpec(
         section_key=section_key,
@@ -948,17 +984,25 @@ def build_section_table_spec(
 # ---------------------------------------------------------------------------
 
 def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
-    """Render any PrintDocumentSpec to crisp monochrome RTL HTML optimized for A5/A4 laser printers."""
+    """Render any PrintDocumentSpec to crisp monochrome RTL/LTR HTML optimized for A5/A4 laser printers."""
+    is_rtl = str(getattr(spec, "language", "fa") or "fa").strip().lower() != "en"
+    html_lang = "fa" if is_rtl else "en"
+    html_dir = "rtl" if is_rtl else "ltr"
     body_pt = "9pt" if is_a5 else "10pt"
     title_pt = "12pt" if is_a5 else "14pt"
     meta_pt = "8.2pt" if is_a5 else "9pt"
     cell_pad = "3.5px 5px" if is_a5 else "5px 7px"
+    font_stack = (
+        "'B Nazanin', 'BNazanin', 'Nazanin', 'Vazirmatn', 'Tahoma', sans-serif"
+        if is_rtl
+        else "'Segoe UI', 'Arial', 'Tahoma', sans-serif"
+    )
 
     css = f"""
     <style>
       body {{
-        direction: rtl;
-        font-family: 'B Nazanin', 'BNazanin', 'Nazanin', 'Vazirmatn', 'Tahoma', sans-serif;
+        direction: {html_dir};
+        font-family: {font_stack};
         font-size: {body_pt};
         font-weight: 700;
         color: #000000;
@@ -1113,11 +1157,12 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
 
     ths: List[str] = []
     hdr_count = len(spec.headers)
-    for idx, h in reversed(list(enumerate(spec.headers))):
+    col_iter = reversed(list(enumerate(spec.headers))) if is_rtl else list(enumerate(spec.headers))
+    for idx, h in col_iter:
         w_pct = f"{spec.col_widths_pct[idx]}%" if (spec.col_widths_pct and idx < len(spec.col_widths_pct)) else ""
         w_attr = f" width='{w_pct}'" if w_pct else ""
         w_style = f" style='width:{w_pct};text-align:center;vertical-align:middle;'" if w_pct else " style='text-align:center;vertical-align:middle;'"
-        ths.append(f"<th dir='rtl' align='center' valign='middle'{w_attr}{w_style}>{_esc_html_dates(h)}</th>")
+        ths.append(f"<th dir='{html_dir}' align='center' valign='middle'{w_attr}{w_style}>{_esc_html_dates(h)}</th>")
 
     trs: List[str] = []
     for r_idx, row in enumerate(spec.rows):
@@ -1126,10 +1171,11 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
         if hdr_count and len(padded_row) < hdr_count:
             padded_row.extend([""] * (hdr_count - len(padded_row)))
         tds = []
-        for idx, cell in reversed(list(enumerate(padded_row))):
+        row_iter = reversed(list(enumerate(padded_row))) if is_rtl else list(enumerate(padded_row))
+        for idx, cell in row_iter:
             w_pct = f"{spec.col_widths_pct[idx]}%" if (spec.col_widths_pct and idx < len(spec.col_widths_pct)) else ""
             w_attr = f" width='{w_pct}'" if w_pct else ""
-            tds.append(f"<td dir='rtl' align='center' valign='middle'{w_attr} style='text-align:center;vertical-align:middle;{row_bg}'>{_esc_html_dates(cell)}</td>")
+            tds.append(f"<td dir='{html_dir}' align='center' valign='middle'{w_attr} style='text-align:center;vertical-align:middle;{row_bg}'>{_esc_html_dates(cell)}</td>")
         trs.append(f"<tr>{''.join(tds)}</tr>")
 
     table_html = (
@@ -1142,8 +1188,11 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
         f"<tr><td width='52%' align='center' valign='middle' class='val' style='text-align:center;vertical-align:middle;'>{_esc_html_dates(v)}</td><td width='48%' align='center' valign='middle' class='lbl' style='text-align:center;vertical-align:middle;'>{_esc(k)}</td></tr>"
         for k, v in spec.summary_pairs
     )
-    summary_html = f"<table width='62%' align='left' border='1' cellspacing='0' cellpadding='4' class='summary-table'>{summary_rows}</table>" if summary_rows else ""
-    notes_html = f"<div class='muted-note'><b>توضیحات:</b> {_esc_html_dates(spec.notes)}</div>" if spec.notes else ""
+    summary_align = "left" if is_rtl else "right"
+    summary_html = f"<table width='62%' align='{summary_align}' border='1' cellspacing='0' cellpadding='4' class='summary-table'>{summary_rows}</table>" if summary_rows else ""
+    notes_lbl = "توضیحات:" if is_rtl else "Notes:"
+    print_date_lbl = "تاریخ چاپ:" if is_rtl else "Print Date:"
+    notes_html = f"<div class='muted-note'><b>{notes_lbl}</b> {_esc_html_dates(spec.notes)}</div>" if spec.notes else ""
     sign_html = (
         f"<table width='100%' cellspacing='0' cellpadding='6' class='footer-sign'><tr><td width='50%' align='center' valign='middle' style='text-align:center;vertical-align:middle;'>{_esc(spec.signatures[1])}</td><td width='50%' align='center' valign='middle' style='text-align:center;vertical-align:middle;'>{_esc(spec.signatures[0])}</td></tr></table>"
         if spec.signatures
@@ -1153,7 +1202,7 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
     body = f"""
     <table width="100%" cellspacing="0" cellpadding="5" class="header-box">
       <tr>
-        <td width="28%" align="center" valign="middle" style="text-align:center;vertical-align:middle;"><div><b>تاریخ چاپ:</b> {_esc_html_dates(spec.print_time or '-')}</div></td>
+        <td width="28%" align="center" valign="middle" style="text-align:center;vertical-align:middle;"><div><b>{print_date_lbl}</b> {_esc_html_dates(spec.print_time or '-')}</div></td>
         <td width="44%" align="center" valign="middle" style="text-align:center;vertical-align:middle;"><div class="doc-title">{_esc_html_dates(spec.title)}</div></td>
         <td width="28%" align="center" valign="middle" style="text-align:center;vertical-align:middle;"><div class="shop-name">{_esc_html_dates(spec.shop_name)}</div>{phone_html}</td>
       </tr>
@@ -1170,7 +1219,7 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
 
     full_html = (
         "<!DOCTYPE html>"
-        "<html lang='fa' dir='rtl'>"
+        f"<html lang='{html_lang}' dir='{html_dir}'>"
         f"<head><meta charset='utf-8'><title>{_esc(spec.title)}</title>{css}</head>"
         f"<body>{body}</body></html>"
     )
@@ -1376,7 +1425,9 @@ def render_html_to_pdf(
 # Native Editable Word (.docx) Export with Authentic RTL & Complex-Script XML
 # ---------------------------------------------------------------------------
 
-def _set_paragraph_rtl(paragraph) -> None:
+def _set_paragraph_rtl(paragraph, rtl: bool = True) -> None:
+    if not rtl:
+        return
     pPr = paragraph._p.get_or_add_pPr()
     bidi = OxmlElement("w:bidi")
     bidi.set(qn("w:val"), "1")
@@ -1463,7 +1514,7 @@ def _write_docx_runs_with_date_isolation(
                         old_rtl.set(qn("w:val"), "0")
 
 
-def _set_table_rtl_and_borders(table, width_pct: int = 5000) -> None:
+def _set_table_rtl_and_borders(table, width_pct: int = 5000, rtl: bool = True) -> None:
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
     table.autofit = False
     tblPr = table._tbl.tblPr
@@ -1480,8 +1531,9 @@ def _set_table_rtl_and_borders(table, width_pct: int = 5000) -> None:
     tblPr.append(tblLayout)
     for old_bidi in tblPr.findall(qn("w:bidiVisual")):
         tblPr.remove(old_bidi)
-    bidi_vis = OxmlElement("w:bidiVisual")
-    tblPr.append(bidi_vis)
+    if rtl:
+        bidi_vis = OxmlElement("w:bidiVisual")
+        tblPr.append(bidi_vis)
     for old_mar in tblPr.findall(qn("w:tblCellMar")):
         tblPr.remove(old_mar)
     cell_mar = parse_xml(
@@ -1604,9 +1656,10 @@ def export_spec_to_docx(
 
     usable_w_mm = max(80.0, float(w_mm) - 18.0)
 
+    is_rtl = str(getattr(spec, "language", "fa") or "fa").strip().lower() != "en"
     # Header band matching PDF (.header-box: outer 1.5px border, no inner cell borders; .doc-title: boxed #EFEFEF)
     hdr_tbl = doc.add_table(rows=1, cols=3)
-    _set_table_rtl_and_borders(hdr_tbl)
+    _set_table_rtl_and_borders(hdr_tbl, rtl=is_rtl)
     hdr_tblPr = hdr_tbl._tbl.tblPr
     for old_brd in hdr_tblPr.findall(qn("w:tblBorders")):
         hdr_tblPr.remove(old_brd)
@@ -1787,8 +1840,9 @@ def export_spec_to_docx(
         sig_tbl = doc.add_table(rows=1, cols=2)
         sig_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
         tblPr = sig_tbl._tbl.tblPr
-        bidi_v = OxmlElement("w:bidiVisual")
-        tblPr.append(bidi_v)
+        if is_rtl:
+            bidi_v = OxmlElement("w:bidiVisual")
+            tblPr.append(bidi_v)
         tblBorders = OxmlElement("w:tblBorders")
         for bname, bval, bsz, bcol in (
             ("top", "dashed", "6", "333333"),
@@ -1907,10 +1961,17 @@ class PrintPreviewDialog(QDialog):
         self.btn_save_docx.clicked.connect(self._save_docx)
         self.btn_save_pdf = QPushButton("📄 ذخیره PDF")
         self.btn_save_pdf.clicked.connect(self._save_pdf)
-        self.btn_print = QPushButton("🖨️ چاپ نهایی")
+        try:
+            from utils.i18n import get_active_language
+            _dlg_lang = get_active_language()
+        except Exception:
+            _dlg_lang = "fa"
+        if _dlg_lang == "en":
+            self.setLayoutDirection(Qt.LeftToRight)
+        self.btn_print = QPushButton("🖨️ Print" if _dlg_lang == "en" else "🖨️ چاپ")
         self.btn_print.setObjectName("btnSuccess")
         self.btn_print.clicked.connect(self._print_document)
-        btn_close = QPushButton("بستن")
+        btn_close = QPushButton("Close" if _dlg_lang == "en" else "بستن")
         btn_close.clicked.connect(self.reject)
 
         toolbar.addWidget(self.btn_save_docx)
