@@ -11626,6 +11626,9 @@ class MainWindow(QMainWindow):
         btn_sup_chk_bounce = QPushButton("❌ برگشت خورد")
         btn_sup_chk_bounce.setObjectName("btnDanger")
         btn_sup_chk_bounce.clicked.connect(lambda: self._update_selected_check_status(self.tbl_supplier_checks, "bounced"))
+        btn_sup_chk_change = QPushButton("🔄 تغییر وضعیت / روش پرداخت")
+        btn_sup_chk_change.setObjectName("btnEdit")
+        btn_sup_chk_change.clicked.connect(lambda: self._change_check_settlement_method(self.tbl_supplier_checks, is_purchase=True))
         self.btn_print_sup_checks = QPushButton("چاپ")
         self.btn_print_sup_checks.setObjectName("btnSecondary")
         self.btn_print_sup_checks.clicked.connect(
@@ -11638,6 +11641,7 @@ class MainWindow(QMainWindow):
         )
         sc_bar.addWidget(btn_sup_chk_clear)
         sc_bar.addWidget(btn_sup_chk_bounce)
+        sc_bar.addWidget(btn_sup_chk_change)
         sc_bar.addWidget(self.btn_print_sup_checks)
         sc_bar.addStretch(1)
         v_sc.addLayout(sc_bar)
@@ -12126,7 +12130,7 @@ class MainWindow(QMainWindow):
                 self.tbl_cust_cash,
                 "sales",
                 "گزارش خریدهای نقدی مشتری",
-                getattr(self, "lbl_selected_cust_banner", None),
+                getattr(self, "lbl_selected_customer_banner", None),
             )
         )
         ccash_bar.addWidget(self.btn_print_cust_cash)
@@ -12148,6 +12152,9 @@ class MainWindow(QMainWindow):
         btn_cust_chk_bounce = QPushButton("❌ برگشت خورد")
         btn_cust_chk_bounce.setObjectName("btnDanger")
         btn_cust_chk_bounce.clicked.connect(lambda: self._update_selected_check_status(self.tbl_cust_checks, "bounced"))
+        btn_cust_chk_change = QPushButton("🔄 تغییر وضعیت / روش پرداخت")
+        btn_cust_chk_change.setObjectName("btnEdit")
+        btn_cust_chk_change.clicked.connect(lambda: self._change_check_settlement_method(self.tbl_cust_checks, is_purchase=False))
         self.btn_print_cust_checks = QPushButton("چاپ")
         self.btn_print_cust_checks.setObjectName("btnSecondary")
         self.btn_print_cust_checks.clicked.connect(
@@ -12160,6 +12167,7 @@ class MainWindow(QMainWindow):
         )
         chk_bar.addWidget(btn_cust_chk_clear)
         chk_bar.addWidget(btn_cust_chk_bounce)
+        chk_bar.addWidget(btn_cust_chk_change)
         chk_bar.addWidget(self.btn_print_cust_checks)
         chk_bar.addStretch(1)
         v_cchk.addLayout(chk_bar)
@@ -12384,6 +12392,51 @@ class MainWindow(QMainWindow):
         c_date = self.get_today_date_str() if new_status == "cleared" else ""
         try:
             self.db.update_check_status(cid, new_status, cleared_date=c_date, operator_name=op)
+            self.refresh_all_data()
+        except Exception as exc:
+            QMessageBox.warning(self, "خطا در تغییر وضعیت چک", str(exc))
+
+    def _change_check_settlement_method(self, table: QTableWidget, *, is_purchase: bool = False):
+        """Allow post-bounce/check re-settlement or switching both status and payment method (REQ-01 1-ت)."""
+        if not self._require_license_write_allowed():
+            return
+        if not self._require_license_feature("checks_manage"):
+            return
+        items = table.selectedItems() if table is not None else []
+        if not items:
+            QMessageBox.warning(self, "انتخاب چک", "ابتدا یک چک را از جدول انتخاب کنید.")
+            return
+        r = items[0].row()
+        cid = int(table.item(r, 0).text())
+        inv_no = str(table.item(r, 1).text() if table.item(r, 1) else "").strip()
+        try:
+            chk_amt = int(str(table.item(r, 3).text() or "0").replace(",", "").replace("٬", ""))
+        except Exception:
+            chk_amt = 0
+        dlg = SettlementConfigDialog(
+            self.db,
+            total_amount=max(0, chk_amt),
+            settlement_status="تسویه شده",
+            settlement_subtype="نقدی",
+            paid_amount=max(0, chk_amt),
+            is_purchase=is_purchase,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.Accepted:
+            return
+        res = dlg.get_result()
+        try:
+            self.db.change_check_settlement_method(
+                cid,
+                invoice_number=inv_no,
+                is_purchase=is_purchase,
+                settlement_status=str(res.get("settlement_status") or "تسویه شده"),
+                settlement_subtype=str(res.get("settlement_subtype") or "نقدی"),
+                payment_type=str(res.get("payment_type") or "cash"),
+                paid_amount=int(res.get("paid_amount") or 0),
+                cleared_date=self.get_today_date_str(),
+                operator_name=op,
+            )
             self.refresh_all_data()
         except Exception as exc:
             QMessageBox.warning(self, "خطا در تغییر وضعیت چک", str(exc))
