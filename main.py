@@ -13914,9 +13914,14 @@ class MainWindow(QMainWindow):
                         f"{int(r['net_profit']):,}",
                         r["description"] or "-",
                     ])
+                adj_lbl = (
+                    f"تشدید: {abs(sum_adjustment):,} تومان"
+                    if sum_adjustment > 0
+                    else (f"تخفیف: {abs(sum_adjustment):,} تومان" if sum_adjustment < 0 else "تخفیف / تشدید: 0 تومان")
+                )
                 summary_text = (
                     f"کل هزینه خدمات: {sum_fee:,} تومان   |   "
-                    f"تخفیف/تشدید: {sum_adjustment:+,} تومان   |   "
+                    f"{adj_lbl}   |   "
                     f"طلب خدمات: {sum_receivable:,} تومان   |   "
                     f"هزینه‌های جانبی: {sum_side:,} تومان   |   "
                     f"سود خالص خدمات: {sum_net:,} تومان"

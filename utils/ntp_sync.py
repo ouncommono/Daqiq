@@ -14,8 +14,8 @@ from utils import datetime_format
 NTP_EPOCH_DELTA = 2208988800  # Seconds between 1900-01-01 and 1970-01-01
 
 NTP_PRESET_SERVERS: list[tuple[str, str]] = [
+    ("ایران — ir.pool.ntp.org (پیش‌فرض)", "ir.pool.ntp.org"),
     ("خودکار (ایران + بین‌الملل)", ""),
-    ("ایران — ir.pool.ntp.org", "ir.pool.ntp.org"),
     ("ایران — 0.ir.pool.ntp.org", "0.ir.pool.ntp.org"),
     ("ایران — ntp.day.ir", "ntp.day.ir"),
     ("بین‌الملل — time.google.com", "time.google.com"),
