@@ -5430,7 +5430,7 @@ class DatabaseManager:
                     l_pt, l_st, str(line.get("settlement_subtype") or clean_subtype), is_purchase=False
                 )
                 l_chk_due = str(line.get("check_due_date") or "").strip() if l_pt == "check" else ""
-                l_chk_st = str(line.get("check_status") or "").strip() if l_pt == "check" else ""
+                l_chk_st = str(line.get("check_status") or "pending").strip() if l_pt == "check" else ""
                 final_paid_total += l_paid
                 conn.execute(
                     """UPDATE sales
@@ -5439,6 +5439,19 @@ class DatabaseManager:
                        WHERE id=?""",
                     (l_paid, l_st, l_sub, l_pt, l_chk_due, l_chk_st, srow["id"]),
                 )
+                if l_pt == "check":
+                    self._record_check_tx(
+                        conn,
+                        ref_type="sale",
+                        ref_id=srow["id"],
+                        invoice_number=invoice_number,
+                        party_name=customer_name,
+                        amount=l_tot,
+                        due_date=l_chk_due or sale_date_only,
+                        status=l_chk_st or "pending",
+                        operator_name=op_name,
+                        now_str=mod_at,
+                    )
             final_status = (
                 "تسویه‌شده" if final_paid_total >= total_invoice_amount
                 else ("تسویه‌نشده" if final_paid_total == 0 else "تسویه جزئی")
@@ -5475,7 +5488,7 @@ class DatabaseManager:
                     (l_paid, l_status, srow["id"]),
                 )
 
-        if inv_paid_initial > 0 and resolved_payment_type != "check":
+        if final_paid_total > 0 and resolved_payment_type != "check":
             conn.execute(
                 """
                 INSERT INTO payments (ref_type, ref_id, amount, payment_date, notes)
@@ -5483,7 +5496,7 @@ class DatabaseManager:
                 """,
                 (
                     first_sale_id,
-                    inv_paid_initial,
+                    final_paid_total,
                     sale_d_only,
                     "پیش‌پرداخت فروش اقساطی" if installment_plan else "دریافت وجه هنگام فروش",
                 ),
@@ -6394,7 +6407,7 @@ class DatabaseManager:
                     l_pt, l_st, str(line.get("settlement_subtype") or clean_subtype), is_purchase=False
                 )
                 l_chk_due = str(line.get("check_due_date") or "").strip() if l_pt == "check" else ""
-                l_chk_st = str(line.get("check_status") or "").strip() if l_pt == "check" else ""
+                l_chk_st = str(line.get("check_status") or "pending").strip() if l_pt == "check" else ""
                 final_paid_total += l_paid
                 net_profit = self._sqlite_integer(l_paid - line["side_cost"], "سود خالص خدمت")
                 total_net_profit = self._sqlite_integer(total_net_profit + net_profit, "جمع سود خدمات")
@@ -6405,6 +6418,19 @@ class DatabaseManager:
                        WHERE id=?""",
                     (l_paid, net_profit, l_st, l_sub, l_pt, l_chk_due, l_chk_st, row_info["id"]),
                 )
+                if l_pt == "check":
+                    self._record_check_tx(
+                        conn,
+                        ref_type="service",
+                        ref_id=row_info["id"],
+                        invoice_number=invoice_number,
+                        party_name=customer_name,
+                        amount=l_tot,
+                        due_date=l_chk_due or srv_date_only,
+                        status=l_chk_st or "pending",
+                        operator_name=op_name,
+                        now_str=mod_at,
+                    )
             final_status = (
                 "تسویه‌شده" if final_paid_total >= total_invoice_bill
                 else ("تسویه‌نشده" if final_paid_total == 0 else "تسویه جزئی")
@@ -6440,12 +6466,12 @@ class DatabaseManager:
                     (l_paid, net_profit, l_status, row_info["id"]),
                 )
 
-        if inv_paid_initial > 0 and resolved_payment_type != "check":
+        if final_paid_total > 0 and resolved_payment_type != "check":
             conn.execute(
                 "INSERT INTO payments (ref_type, ref_id, amount, payment_date, notes) VALUES ('service', ?, ?, ?, ?)",
                 (
                     first_rec_id,
-                    inv_paid_initial,
+                    final_paid_total,
                     srv_date_only,
                     "پیش‌پرداخت فروش اقساطی خدمت" if installment_plan else "دریافت وجه هنگام ثبت خدمت",
                 ),
@@ -8385,18 +8411,28 @@ class DatabaseManager:
             inv_no = str(chk["invoice_number"] or "").strip()
             ref_type = str(chk["ref_type"] or "")
             if inv_no:
-                inv_st = "تسویه شده" if clean_st == "cleared" else ("تسویه نشده" if clean_st == "bounced" else None)
+                inv_st = "تسویه‌شده" if clean_st == "cleared" else ("تسویه‌نشده" if clean_st == "bounced" else None)
+                chk_amt = max(0, int(chk["amount"] or 0))
                 if ref_type == "sale":
                     if inv_st:
-                        conn.execute("UPDATE sales SET check_status=?, settlement_status=? WHERE invoice_number=?", (clean_st, inv_st, inv_no))
+                        if clean_st == "bounced":
+                            conn.execute("UPDATE sales SET check_status=?, settlement_status=?, paid_amount=0 WHERE invoice_number=?", (clean_st, inv_st, inv_no))
+                        else:
+                            conn.execute("UPDATE sales SET check_status=?, settlement_status=?, paid_amount=MAX(paid_amount, ?) WHERE invoice_number=?", (clean_st, inv_st, chk_amt, inv_no))
                     else:
                         conn.execute("UPDATE sales SET check_status=? WHERE invoice_number=?", (clean_st, inv_no))
                 elif ref_type == "batch":
                     if inv_st:
-                        conn.execute(
-                            "UPDATE batches SET check_status=?, settlement_status=? WHERE purchase_invoice_code=? OR invoice_number=?",
-                            (clean_st, inv_st, inv_no, inv_no),
-                        )
+                        if clean_st == "bounced":
+                            conn.execute(
+                                "UPDATE batches SET check_status=?, settlement_status=?, paid_amount=0 WHERE purchase_invoice_code=? OR invoice_number=?",
+                                (clean_st, inv_st, inv_no, inv_no),
+                            )
+                        else:
+                            conn.execute(
+                                "UPDATE batches SET check_status=?, settlement_status=?, paid_amount=MAX(paid_amount, ?) WHERE purchase_invoice_code=? OR invoice_number=?",
+                                (clean_st, inv_st, chk_amt, inv_no, inv_no),
+                            )
                     else:
                         conn.execute(
                             "UPDATE batches SET check_status=? WHERE purchase_invoice_code=? OR invoice_number=?",
@@ -8404,14 +8440,23 @@ class DatabaseManager:
                         )
                 elif ref_type == "service":
                     if inv_st:
-                        conn.execute("UPDATE service_records SET check_status=?, settlement_status=? WHERE invoice_number=?", (clean_st, inv_st, inv_no))
+                        if clean_st == "bounced":
+                            conn.execute("UPDATE service_records SET check_status=?, settlement_status=?, paid_amount=0 WHERE invoice_number=?", (clean_st, inv_st, inv_no))
+                        else:
+                            conn.execute("UPDATE service_records SET check_status=?, settlement_status=?, paid_amount=MAX(paid_amount, ?) WHERE invoice_number=?", (clean_st, inv_st, chk_amt, inv_no))
                     else:
                         conn.execute("UPDATE service_records SET check_status=? WHERE invoice_number=?", (clean_st, inv_no))
                 if inv_st:
-                    conn.execute(
-                        "UPDATE invoice_headers SET check_status=?, settlement_status=?, last_modified_by=?, last_modified_at=? WHERE invoice_kind=? AND invoice_number=?",
-                        (clean_st, inv_st, mod_by, mod_at, ref_type, inv_no),
-                    )
+                    if clean_st == "bounced":
+                        conn.execute(
+                            "UPDATE invoice_headers SET check_status=?, settlement_status=?, paid_amount=0, last_modified_by=?, last_modified_at=? WHERE invoice_kind=? AND invoice_number=?",
+                            (clean_st, inv_st, mod_by, mod_at, ref_type, inv_no),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE invoice_headers SET check_status=?, settlement_status=?, paid_amount=MAX(paid_amount, ?), last_modified_by=?, last_modified_at=? WHERE invoice_kind=? AND invoice_number=?",
+                            (clean_st, inv_st, chk_amt, mod_by, mod_at, ref_type, inv_no),
+                        )
                 else:
                     conn.execute(
                         "UPDATE invoice_headers SET check_status=?, last_modified_by=?, last_modified_at=? WHERE invoice_kind=? AND invoice_number=?",
@@ -8434,33 +8479,60 @@ class DatabaseManager:
         paid_amount: int = 0,
         cleared_date: str = "",
         operator_name: str = "",
+        expected_row_version: Optional[int] = None,
     ) -> dict:
         """Update check + linked invoice settlement status and payment method atomically (REQ-01 1-ت)."""
         cid = self._batch_integer(check_id, "شناسه چک", minimum=1)
-        inv_no = str(invoice_number or "").strip()
-        new_st = str(settlement_status or "تسویه شده").strip()
-        new_sub = str(settlement_subtype or "نقدی").strip()
-        new_pt = str(payment_type or "cash").strip()
+        new_pt = str(payment_type or "cash").strip().lower()
+        if new_pt not in ("cash", "check", "installment", "partial"):
+            new_pt = "cash"
+        raw_st = str(settlement_status or "تسویه‌شده").strip().replace("\u200c", " ")
+        if raw_st == "تسویه نشده":
+            new_st = "تسویه‌نشده"
+        elif raw_st in ("تسویه ناقص", "تسویه جزئی"):
+            new_st = "تسویه جزئی"
+        else:
+            new_st = "تسویه‌شده"
+        new_sub = resolve_detailed_settlement_subtype(
+            new_pt, new_st, str(settlement_subtype or ""), is_purchase=is_purchase
+        )
         new_paid = max(0, int(paid_amount or 0))
         op = str(operator_name or "").strip()
         mod_at = datetime_format.utc_now_str()
-        chk_st = "cleared" if (new_pt == "cash" or new_st == "تسویه شده") else ("bounced" if new_st == "تسویه نشده" else "pending")
+        chk_st = "cleared" if (new_pt == "cash" or new_st == "تسویه‌شده") else ("bounced" if new_st == "تسویه‌نشده" else "pending")
         c_date = str(cleared_date or "") if chk_st == "cleared" else ""
 
         def _tx(conn):
+            if expected_row_version is not None:
+                self._check_row_version(conn, "checks", cid, expected_row_version, "چک")
+            chk = conn.execute("SELECT * FROM checks WHERE id=?", (cid,)).fetchone()
+            if not chk:
+                raise ValueError("چک انتخاب‌شده یافت نشد.")
+            ref_type = str(chk["ref_type"] or ("batch" if is_purchase else "sale")).strip()
+            ref_id = int(chk["ref_id"] or 0)
+            inv_no = str(invoice_number or chk["invoice_number"] or "").strip()
             conn.execute(
                 "UPDATE checks SET status=?, cleared_date=?, last_modified_by=?, last_modified_at=? WHERE id=?",
                 (chk_st, c_date, op, mod_at, cid),
             )
             if inv_no:
-                if is_purchase:
+                if ref_type == "batch" or is_purchase:
                     conn.execute(
                         "UPDATE batches SET settlement_status=?, settlement_subtype=?, payment_type=?, paid_amount=?, check_status=? WHERE purchase_invoice_code=? OR invoice_number=?",
                         (new_st, new_sub, new_pt, new_paid, chk_st, inv_no, inv_no),
                     )
                     conn.execute(
-                        "UPDATE invoice_headers SET settlement_status=?, settlement_subtype=?, payment_type=?, paid_amount=?, check_status=?, last_modified_by=?, last_modified_at=? WHERE invoice_kind='batch' AND invoice_number=?",
-                        (new_st, new_sub, new_pt, new_paid, chk_st, op, mod_at, inv_no),
+                        "UPDATE invoice_headers SET settlement_status=?, settlement_subtype=?, paid_amount=?, check_status=?, last_modified_by=?, last_modified_at=? WHERE invoice_kind='batch' AND invoice_number=?",
+                        (new_st, new_sub, new_paid, chk_st, op, mod_at, inv_no),
+                    )
+                elif ref_type == "service":
+                    conn.execute(
+                        "UPDATE service_records SET settlement_status=?, settlement_subtype=?, payment_type=?, paid_amount=?, check_status=? WHERE invoice_number=?",
+                        (new_st, new_sub, new_pt, new_paid, chk_st, inv_no),
+                    )
+                    conn.execute(
+                        "UPDATE invoice_headers SET settlement_status=?, settlement_subtype=?, paid_amount=?, check_status=?, last_modified_by=?, last_modified_at=? WHERE invoice_kind='service' AND invoice_number=?",
+                        (new_st, new_sub, new_paid, chk_st, op, mod_at, inv_no),
                     )
                 else:
                     conn.execute(
@@ -8468,15 +8540,16 @@ class DatabaseManager:
                         (new_st, new_sub, new_pt, new_paid, chk_st, inv_no),
                     )
                     conn.execute(
-                        "UPDATE service_records SET settlement_status=?, settlement_subtype=?, payment_type=?, paid_amount=?, check_status=? WHERE invoice_number=?",
-                        (new_st, new_sub, new_pt, new_paid, chk_st, inv_no),
+                        "UPDATE invoice_headers SET settlement_status=?, settlement_subtype=?, paid_amount=?, check_status=?, last_modified_by=?, last_modified_at=? WHERE invoice_kind='sale' AND invoice_number=?",
+                        (new_st, new_sub, new_paid, chk_st, op, mod_at, inv_no),
                     )
+                if new_pt == "cash" and new_paid > 0 and ref_id > 0:
                     conn.execute(
-                        "UPDATE invoice_headers SET settlement_status=?, settlement_subtype=?, payment_type=?, paid_amount=?, check_status=?, last_modified_by=?, last_modified_at=? WHERE invoice_kind IN ('sale','service') AND invoice_number=?",
-                        (new_st, new_sub, new_pt, new_paid, chk_st, op, mod_at, inv_no),
+                        "INSERT INTO payments (ref_type, ref_id, amount, payment_date, notes) VALUES (?, ?, ?, ?, ?)",
+                        (ref_type, ref_id, new_paid, c_date or datetime_format.utc_now_str()[:10], f"تسویه چک #{cid} به روش نقدی"),
                     )
             self.log_audit(conn, "تغییر وضعیت و روش تسویه چک", f"چک {cid} ({inv_no}) -> {new_st} / {new_sub}")
-            return {"check_id": cid, "status": chk_st, "settlement_status": new_st, "payment_type": new_pt}
+            return {"check_id": cid, "status": chk_st, "settlement_status": new_st, "settlement_subtype": new_sub, "payment_type": new_pt}
 
         return self.run_write_transaction(_tx)
 

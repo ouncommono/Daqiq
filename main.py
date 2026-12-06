@@ -1949,6 +1949,10 @@ class MainWindow(QMainWindow):
         if saved_lang == "en":
             apply_language_to_widget_tree(self, "en")
 
+    @property
+    def is_dark_theme(self) -> bool:
+        return bool(getattr(self, "db", None) and self.db.cfg.get("theme") == "dark")
+
     def _select_default_operator(self, combo: QComboBox):
         if combo is None or not hasattr(self, "active_employee") or not self.active_employee:
             return
@@ -12409,8 +12413,9 @@ class MainWindow(QMainWindow):
         r = items[0].row()
         cid = int(table.item(r, 0).text())
         inv_no = str(table.item(r, 1).text() if table.item(r, 1) else "").strip()
+        amt_col = 3 if is_purchase else 2
         try:
-            chk_amt = int(str(table.item(r, 3).text() or "0").replace(",", "").replace("٬", ""))
+            chk_amt = int(str(table.item(r, amt_col).text() or "0").replace(",", "").replace("٬", ""))
         except Exception:
             chk_amt = 0
         dlg = SettlementConfigDialog(
@@ -12425,6 +12430,7 @@ class MainWindow(QMainWindow):
         if dlg.exec() != QDialog.Accepted:
             return
         res = dlg.get_result()
+        op = str(self.active_employee.get("name") or "") if self.active_employee else "مدیر سیستم"
         try:
             self.db.change_check_settlement_method(
                 cid,

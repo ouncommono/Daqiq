@@ -138,6 +138,94 @@ def test_v515_settlement_state_machine_and_sticky_overdue():
         assert get_status_color_hex(st, is_dark=False).startswith("#")
         assert get_status_color_hex(st, is_dark=True).startswith("#")
 
+    # 5. Check method branches & purchase is_purchase=True ('در انتظار پرداخت')
+    r_chk_wait = evaluate_settlement_status(
+        settlement_choice="تسویه شده",
+        payment_method="چکی",
+        total_amount=5_000_000,
+        checks=[{"amount": 5_000_000, "due_date": "2026-06-25", "status": "pending"}],
+        today_str=today_str,
+        is_purchase=True,
+    )
+    assert r_chk_wait["status"] == "در انتظار پرداخت"
+    r_chk_cleared = evaluate_settlement_status(
+        settlement_choice="تسویه شده",
+        payment_method="چکی",
+        total_amount=5_000_000,
+        checks=[{"amount": 5_000_000, "due_date": "2026-06-25", "status": "cleared"}],
+        today_str=today_str,
+    )
+    assert r_chk_cleared["status"] == "تسویه شده"
+    r_chk_bounced = evaluate_settlement_status(
+        settlement_choice="تسویه شده",
+        payment_method="چکی",
+        total_amount=5_000_000,
+        checks=[{"amount": 5_000_000, "due_date": "2026-06-10", "status": "bounced"}],
+        today_str=today_str,
+    )
+    assert r_chk_bounced["status"] == "تسویه نشده"
+
+
+def test_v515_post_bounce_check_method_switch_db(tmp_path):
+    db = db_mod.DatabaseManager(str(tmp_path / "post_bounce.db"))
+    sup_id = db.add_supplier("تأمین‌کننده تست", "09120000001", "تهران", "")
+    emp_id = db.add_employee("فروشنده تست", "فروشنده", "09120000003", "فروشنده")
+    cust_id = db.add_customer("مشتری تست", "09120000002", "", "", "")
+    db.add_product("P-CHK-1", "کالای تست", "لپ‌تاپ", "گیمینگ", "Asus", "ROG", {}, "", reorder_point=1)
+    with db.get_connection() as conn:
+        pid = int(conn.execute("SELECT id FROM products WHERE code='P-CHK-1'").fetchone()[0])
+    db.add_purchase_invoice(
+        "PINV-CHK",
+        [{"product_id": pid, "initial_qty": 3, "unit_purchase_price": 10_000_000, "suggested_sell_price": 12_000_000}],
+        supplier_id=sup_id,
+        buyer_employee_id=emp_id,
+        purchase_date="1405/03/01 10:00:00",
+        paid_amount=30_000_000,
+    )
+    with db.get_connection() as conn:
+        bid = int(conn.execute("SELECT id FROM batches ORDER BY id DESC LIMIT 1").fetchone()[0])
+    sale_inv = db.add_sale_invoice(
+        "INV-CHK-1",
+        [{"product_id": pid, "batch_id": bid, "qty": 1, "suggested_unit_price": 12_000_000, "actual_unit_price": 12_000_000}],
+        seller_employee_id=emp_id,
+        customer_id=cust_id,
+        customer_name="مشتری تست",
+        sale_datetime="1405/03/02 11:00:00",
+        settlement_status="تسویه‌شده",
+        settlement_subtype="تسویه چکی",
+        paid_amount=12_000_000,
+        payment_type="check",
+        check_due_date="1405/03/15",
+    )
+    checks = db.list_checks()
+    assert len(checks) >= 1
+    cid = int(checks[0]["id"])
+    db.update_check_status(cid, "bounced", operator_name="مدیر")
+    with db.get_connection() as conn:
+        s_b = conn.execute("SELECT settlement_status, paid_amount, check_status FROM sales WHERE invoice_number=?", (sale_inv,)).fetchone()
+        assert s_b["settlement_status"] == "تسویه‌نشده"
+        assert int(s_b["paid_amount"]) == 0
+        assert s_b["check_status"] == "bounced"
+
+    res = db.change_check_settlement_method(
+        cid,
+        invoice_number=sale_inv,
+        is_purchase=False,
+        settlement_status="تسویه شده",
+        settlement_subtype="نقدی",
+        payment_type="cash",
+        paid_amount=12_000_000,
+        cleared_date="1405/03/16",
+        operator_name="مدیر",
+    )
+    assert res["status"] == "cleared"
+    assert res["payment_type"] == "cash"
+    with db.get_connection() as conn:
+        s_c = conn.execute("SELECT settlement_status, payment_type, paid_amount FROM sales WHERE invoice_number=?", (sale_inv,)).fetchone()
+        assert s_c["settlement_status"] == "تسویه‌شده"
+        assert s_c["payment_type"] == "cash"
+        assert int(s_c["paid_amount"]) == 12_000_000
+
 
 def test_v515_amount_variance_and_incidental_allocation():
     # Excess in sale -> surcharge (green); excess in purchase -> overpayment (red)
