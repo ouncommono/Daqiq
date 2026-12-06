@@ -248,13 +248,36 @@ def test_v515_amount_variance_and_incidental_allocation():
     assert pur_sh["mode"] == "discount"
     assert pur_sh["color_hex"] == "#15803d"
 
-    # Deterministic integer allocation
+    # Deterministic integer allocation (proportional, equal, separate, zero-weight fallback)
     shares = allocate_incidental_cost_per_unit(
         1000,
         [{"qty": 1, "unit_value": 100}, {"qty": 1, "unit_value": 200}, {"qty": 1, "unit_value": 300}],
         mode="proportional",
     )
     assert sum(s["line_extra_total"] for s in shares) == 1000
+
+    eq_shares = allocate_incidental_cost_per_unit(
+        1000,
+        [{"qty": 2, "unit_value": 100}, {"qty": 1, "unit_value": 500}],
+        mode="equal",
+    )
+    assert sum(s["line_extra_total"] for s in eq_shares) == 1000
+
+    sep_shares = allocate_incidental_cost_per_unit(
+        1000,
+        [{"qty": 2, "unit_value": 100}],
+        mode="separate",
+    )
+    assert sep_shares == [{"line_extra_total": 0, "unit_extra_share": 0, "suggested_unit_delta": 0}]
+
+    # reconcile_app_config preserves v5.1.5 keys
+    reconciled, _ = db_mod.reconcile_app_config(
+        {"language": "en", "timezone": "UTC", "ntp_enabled": False, "ntp_server": "time.google.com"}
+    )
+    assert reconciled["language"] == "en"
+    assert reconciled["timezone"] == "UTC"
+    assert reconciled["ntp_enabled"] is False
+    assert reconciled["ntp_server"] == "time.google.com"
 
 
 def test_v515_utc_timestamps_ntp_and_bilingual_printing(tmp_path):

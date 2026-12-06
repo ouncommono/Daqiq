@@ -801,8 +801,12 @@ def reconcile_app_config(raw_cfg=None):
         "app_version",
         "schema_version",
         "theme",
+        "language",
         "calendar_type",
         "time_format",
+        "timezone",
+        "ntp_enabled",
+        "ntp_server",
         "last_store_name",
         "databases",
     }
@@ -3285,7 +3289,7 @@ class DatabaseManager:
             return
         if invoice_kind == "batch":
             rows = conn.execute(
-                "SELECT id, initial_qty, unit_purchase_price, extra_cost_total, paid_amount FROM batches WHERE purchase_invoice_code=? OR invoice_number=? OR batch_code=?",
+                "SELECT id, initial_qty, unit_purchase_price, upgrade_cost_unit, extra_cost_total, paid_amount FROM batches WHERE purchase_invoice_code=? OR invoice_number=? OR batch_code=?",
                 (inv_no, inv_no, inv_no),
             ).fetchall()
             if not rows:
@@ -4417,9 +4421,16 @@ class DatabaseManager:
 
         def _tx(conn):
             if expected_existing_version is not None:
-                self._check_invoice_header_version_tx(
-                    conn, "batch", pinv, expected_existing_version, "فاکتور خرید"
-                )
+                hdr_row = conn.execute(
+                    "SELECT row_version FROM invoice_headers WHERE invoice_kind='batch' AND invoice_number=?",
+                    (pinv,),
+                ).fetchone()
+                if hdr_row and int(hdr_row["row_version"] or 1) != int(expected_existing_version):
+                    raise ConcurrencyConflictError(
+                        "این فاکتور خرید هم‌زمان توسط کاربر دیگری تغییر کرده است.",
+                        actual_version=int(hdr_row["row_version"] or 1),
+                        live_row=dict(hdr_row),
+                    )
             rows = conn.execute(
                 """SELECT id, initial_qty, unit_purchase_price, upgrade_cost_unit, profit_pct,
                           suggested_sell_price, paid_amount
@@ -4446,7 +4457,7 @@ class DatabaseManager:
                 old_pct = float(r["profit_pct"] or 0.0)
                 if preserve_margin:
                     s_sell = self._batch_integer(
-                        round_percentage_amount(u_cost, 100.0 + old_pct),
+                        round_percentage_amount(u_cost, old_pct),
                         "قیمت فروش پیشنهادی",
                     )
                     new_pct = round(((s_sell - u_cost) / u_cost) * 100, 2) if u_cost > 0 else old_pct

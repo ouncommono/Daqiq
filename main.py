@@ -6468,9 +6468,10 @@ class MainWindow(QMainWindow):
             self._refresh_batch_cart_ui()
         if getattr(self, "_cart_loading", {}).get("batch"):
             return
-        if st.startswith("تسویه‌شده"):
+        st_clean = st.replace("\u200c", " ").strip()
+        if st_clean == "تسویه شده":
             self.pr_batch_paid.set_value(self._batch_cart_grand_total())
-        elif st.startswith("تسویه‌نشده") or st.replace("\u200c", " ").strip() == "تسویه نشده":
+        elif st_clean == "تسویه نشده":
             self.pr_batch_paid.set_value(0)
 
     def _save_new_batch(self):
@@ -8001,7 +8002,7 @@ class MainWindow(QMainWindow):
                 self.pr_sale_paid.blockSignals(True)
                 self.pr_sale_paid.set_value(total_bill)
                 self.pr_sale_paid.blockSignals(False)
-        elif cur_status.startswith("تسویه‌نشده"):
+        elif cur_status.replace("\u200c", " ").strip() == "تسویه نشده":
             self.pr_sale_paid.blockSignals(True)
             self.pr_sale_paid.set_value(0)
             self.pr_sale_paid.blockSignals(False)
@@ -8851,6 +8852,7 @@ class MainWindow(QMainWindow):
         self.dt_pf_war_start = JalaliDateEdit(default_today=False)
         self.cb_pf_war_months = QComboBox()
         self.cb_pf_war_months.setEditable(True)
+        self.cb_pf_war_months.setLineEdit(WarrantyLineEdit("مثلاً 1 سال یا 90 روز", self.cb_pf_war_months))
         self.cb_pf_war_months.setInsertPolicy(QComboBox.NoInsert)
         for label, days in (
             ("بدون گارانتی", 0), ("2 روز", 2), ("1 هفته", 7), ("2 هفته", 14),
@@ -9529,6 +9531,19 @@ class MainWindow(QMainWindow):
         self.dt_pf_date.set_date(self.get_today_date_str())
         self.dt_pf_valid_until.set_date("")
         self.cb_pf_qty.setCurrentText("1")
+        if hasattr(self, "cb_pf_prod"):
+            self.cb_pf_prod.blockSignals(True)
+            self.cb_pf_prod.setCurrentIndex(0 if self.cb_pf_prod.count() else -1)
+            self.cb_pf_prod.blockSignals(False)
+            self._on_pf_prod_changed(select_first=False)
+        if hasattr(self, "cb_pf_seller"):
+            self._select_default_operator(self.cb_pf_seller)
+        if hasattr(self, "pr_pf_actual"):
+            self.pr_pf_actual.set_value(0)
+        if hasattr(self, "pr_pf_suggest"):
+            self.pr_pf_suggest.set_value(0)
+        if hasattr(self, "btn_pf_colors"):
+            self._populate_color_checklist(self.btn_pf_colors, self.catalog_config.get("colors") or [], selected=[])
         if hasattr(self, "pr_pf_extra"):
             self.pr_pf_extra.set_value(0)
         if hasattr(self, "cb_pf_extra_mode"):
@@ -10421,7 +10436,10 @@ class MainWindow(QMainWindow):
                 self.cb_srv_select.blockSignals(True)
                 self.cb_srv_select.setCurrentIndex(s_idx)
                 self.cb_srv_select.blockSignals(False)
-            self.pr_srv_fee.set_value(int(it.get("service_fee") or 0))
+            qty_it = max(1, int(it.get("qty") or 1))
+            if hasattr(self, "sp_srv_qty"):
+                self.sp_srv_qty.setValue(qty_it)
+            self.pr_srv_fee.set_value(int(it.get("service_fee") or 0) // qty_it if qty_it > 1 else int(it.get("service_fee") or 0))
             self.pr_srv_side.set_value(int(it.get("side_cost") or 0))
             self.ed_srv_desc.setText(str(it.get("description") or ""))
         finally:
@@ -10434,12 +10452,14 @@ class MainWindow(QMainWindow):
             return
         d = self.cb_srv_select.currentData()
         cur = self._srv_cart_items[idx]
+        qty = max(1, int(self.sp_srv_qty.value()) if hasattr(self, "sp_srv_qty") else 1)
         self._srv_cart_items[idx] = {
             **cur,
             "service_id": int(d["id"]) if isinstance(d, dict) and d.get("id") else cur.get("service_id"),
             "service_type": str(d.get("service_type") or "") if isinstance(d, dict) else str(cur.get("service_type") or "خدمات عمومی"),
             "service_name": str(d.get("name") or "") if isinstance(d, dict) else (self.cb_srv_select.currentText().strip() or cur.get("service_name") or "خدمت"),
-            "service_fee": self.pr_srv_fee.get_value(),
+            "qty": qty,
+            "service_fee": self.pr_srv_fee.get_value() * qty,
             "side_cost": self.pr_srv_side.get_value(),
             "description": self.ed_srv_desc.text().strip(),
         }
@@ -10550,11 +10570,13 @@ class MainWindow(QMainWindow):
             if not d:
                 QMessageBox.warning(self, "انتخاب خدمت", "ابتدا یک خدمت یا اقلام فاکتور خدمات را وارد کنید.")
                 return
+            qty = max(1, int(self.sp_srv_qty.value()) if hasattr(self, "sp_srv_qty") else 1)
             cart = [{
                 "service_id": int(d["id"]),
                 "service_type": str(d.get("service_type") or ""),
                 "service_name": str(d.get("name") or ""),
-                "service_fee": self.pr_srv_fee.get_value(),
+                "qty": qty,
+                "service_fee": self.pr_srv_fee.get_value() * qty,
                 "side_cost": self.pr_srv_side.get_value(),
                 "description": self.ed_srv_desc.text().strip(),
             }]
@@ -10710,8 +10732,9 @@ class MainWindow(QMainWindow):
             return
         self.pr_srv_fee.set_value(d["default_fee"])
         self.pr_srv_side.set_value(d["default_side_cost"])
-        if self.cb_srv_status.currentText() == "تسویه‌شده":
-            self.pr_srv_paid.set_value(d["default_fee"])
+        qty = max(1, int(self.sp_srv_qty.value()) if hasattr(self, "sp_srv_qty") else 1)
+        if self.cb_srv_status.currentText().replace("\u200c", " ").strip() == "تسویه شده":
+            self.pr_srv_paid.set_value(int(d["default_fee"]) * qty)
 
     def _save_new_service_record(self):
         cart = list(getattr(self, "_srv_cart_items", []) or [])
@@ -10722,11 +10745,13 @@ class MainWindow(QMainWindow):
             if not d:
                 QMessageBox.warning(self, "خطا", "ابتدا یک خدمت از لیست انتخاب کنید.")
                 return
+            qty = max(1, int(self.sp_srv_qty.value()) if hasattr(self, "sp_srv_qty") else 1)
             cart = [{
                 "service_id": int(d["id"]),
                 "service_type": str(d.get("service_type") or ""),
                 "service_name": str(d.get("name") or ""),
-                "service_fee": self.pr_srv_fee.get_value(),
+                "qty": qty,
+                "service_fee": self.pr_srv_fee.get_value() * qty,
                 "side_cost": self.pr_srv_side.get_value(),
                 "description": self.ed_srv_desc.text().strip(),
             }]
@@ -10931,11 +10956,13 @@ class MainWindow(QMainWindow):
                 return
             if not cart:
                 d = self.cb_srv_select.currentData()
+                qty = max(1, int(self.sp_srv_qty.value()) if hasattr(self, "sp_srv_qty") else 1)
                 cart = [{
                     "service_id": int(d["id"]) if isinstance(d, dict) else None,
                     "service_type": str(d.get("service_type") or "") if isinstance(d, dict) else "خدمات عمومی",
                     "service_name": self.cb_srv_select.currentText().strip() or "خدمت",
-                    "service_fee": self.pr_srv_fee.get_value(),
+                    "qty": qty,
+                    "service_fee": self.pr_srv_fee.get_value() * qty,
                     "side_cost": self.pr_srv_side.get_value(),
                     "description": self.ed_srv_desc.text().strip(),
                 }]
@@ -13273,7 +13300,11 @@ class MainWindow(QMainWindow):
                         adjustment, rem_balance = service_financial_breakdown(
                             amt, paid, r["st"]
                         )
-                        diff_str = f"{adjustment:+,}" if adjustment else "0"
+                        diff_str = (
+                            f"تشدید: {abs(adjustment):,}"
+                            if adjustment > 0
+                            else (f"تخفیف: {abs(adjustment):,}" if adjustment < 0 else "0")
+                        )
                     else:
                         diff_str = "0"
 
@@ -13467,7 +13498,7 @@ class MainWindow(QMainWindow):
                         f"{u_mark:,}",
                         f"{t_mark:,}",
                         format_Signed_diff(act, sug, qty),
-                        f"{pct_eff:+.1f}%",
+                        (f"تشدید {abs(pct_eff):.1f}%" if pct_eff > 0 else (f"تخفیف {abs(pct_eff):.1f}%" if pct_eff < 0 else "0.0%")),
                     ])
                 summary_text = (
                     f"تعداد اقلام با تغییر قیمت: {len(rows_data)}   |   "
@@ -13939,11 +13970,17 @@ class MainWindow(QMainWindow):
                     sum_fee += int(r["service_fee"])
                     sum_side += srv_extra
                     sum_net += int(r["net_profit"])
+                    srv_bill = int(r["service_fee"]) + int(r["extra_cost_share"] or 0)
                     adjustment, rem_srv = service_financial_breakdown(
-                        r["service_fee"], r["paid_amount"], r["settlement_status"]
+                        srv_bill, r["paid_amount"], r["settlement_status"]
                     )
                     sum_adjustment += adjustment
                     sum_receivable += rem_srv
+                    adj_lbl_row = (
+                        f"تشدید: {abs(adjustment):,}"
+                        if adjustment > 0
+                        else (f"تخفیف: {abs(adjustment):,}" if adjustment < 0 else "0")
+                    )
                     rows_data.append([
                         r["updated_at"] or r["service_datetime"] or "",
                         int(r["id"]),
@@ -13959,7 +13996,7 @@ class MainWindow(QMainWindow):
                         f"{int(r['service_fee']):,}",
                         f"{srv_extra:,}",
                         f"{int(r['paid_amount']):,}",
-                        f"{adjustment:+,}" if adjustment else "0",
+                        adj_lbl_row,
                         f"{rem_srv:,}",
                         r["settlement_status"],
                         resolve_detailed_settlement_subtype(
@@ -15694,28 +15731,35 @@ class MainWindow(QMainWindow):
         self.cb_calendar_format.addItem("شمسی", "jalali")
         self.cb_calendar_format.addItem("قمری", "hijri")
         self.cb_calendar_format.addItem("میلادی", "gregorian")
+        self.cb_calendar_format.setToolTip("انتخاب تقویم نمایشی تاریخ‌ها (شمسی، قمری یا میلادی)")
 
         self.cb_time_format = QComboBox()
         self.cb_time_format.addItem("۲۴ ساعته", "24h")
         self.cb_time_format.addItem("۱۲ ساعته (AM / PM)", "12h")
+        self.cb_time_format.setToolTip("انتخاب قالب نمایش ساعت در برنامه و گزارش‌ها")
 
         self.cb_language = QComboBox()
         self.cb_language.addItem("فارسی (RTL)", "fa")
         self.cb_language.addItem("English (LTR)", "en")
+        self.cb_language.setToolTip("انتخاب زبان رابط کاربری و چاپ (فارسی / انگلیسی)")
 
         self.cb_timezone = QComboBox()
         for tz_val, tz_label_fa, _tz_label_en in datetime_format.TIMEZONE_CHOICES:
             self.cb_timezone.addItem(tz_label_fa, tz_val)
+        self.cb_timezone.setToolTip("موقعیت زمانی برای تبدیل زمان‌های ذخیره‌شده GMT به وقت محلی")
 
         from utils.ntp_sync import NTP_PRESET_SERVERS
 
         self.chk_ntp_enabled = QCheckBox("همگام‌سازی خودکار ساعت اینترنتی (NTP)")
+        self.chk_ntp_enabled.setToolTip("تنظیم خودکار ساعت در پس‌زمینه بدون ایجاد کندی در حالت آفلاین")
         self.cb_ntp_server = QComboBox()
         self.cb_ntp_server.setEditable(True)
         for s_lbl, s_val in NTP_PRESET_SERVERS:
             self.cb_ntp_server.addItem(s_lbl, s_val)
+        self.cb_ntp_server.setToolTip("انتخاب یا وارد کردن نشانی سرور همگام‌سازی زمان اینترنتی (NTP)")
         self.btn_ntp_sync_now = QPushButton("همگام‌سازی اکنون")
         self.btn_ntp_sync_now.setObjectName("btnSecondary")
+        self.btn_ntp_sync_now.setToolTip("بررسی و همگام‌سازی فوری ساعت با سرور NTP انتخاب‌شده")
         self.btn_ntp_sync_now.clicked.connect(lambda: self._trigger_ntp_sync(manual=True))
         self.lbl_ntp_status = QLabel("")
         self.lbl_ntp_status.setObjectName("settingsHint")
@@ -18917,6 +18961,9 @@ class MainWindow(QMainWindow):
             self.db.cfg["calendar_type"] = target_cal
             self.db.cfg["time_format"] = target_time
             self.db.cfg["language"] = target_lang
+            self.db.cfg["timezone"] = target_tz
+            self.db.cfg["ntp_enabled"] = ntp_en
+            self.db.cfg["ntp_server"] = ntp_srv
             self.db.cfg["app_version"] = APP_VERSION
             self._save_report_export_config_internal()
             self.db.set_db_config("auto_backup_enabled", self.chk_auto_bk.isChecked(), persist=False)
