@@ -432,3 +432,110 @@ def test_v515_zero_default_taxonomy_when_missing(tmp_path, monkeypatch):
     tax_disk = json.loads(pathlib.Path("default_taxonomy.json").read_text(encoding="utf-8"))
     assert "color_field_title" in tax_disk
     assert "color_button_text" in tax_disk
+
+
+def test_v515_part5_db_indexes_exports_print_parity_and_licensing(tmp_path):
+    # 1. DB standardization: composite indexes & UTC created_at/updated_at
+    db = db_mod.DatabaseManager(str(tmp_path / "part5_db.db"))
+    with db.get_connection() as conn:
+        idx_names = {
+            r["name"]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+        }
+        assert "idx_proforma_customer" in idx_names
+        assert "idx_service_records_settlement" in idx_names
+        assert "idx_service_records_payment_type" in idx_names
+        assert "idx_proforma_items_service" in idx_names
+        assert "idx_sup_inst_plans_batch" in idx_names
+        assert "idx_inv_headers_party" in idx_names
+
+        db.add_product("P-500", "Laptop ASUS ROG G16", "لپ‌تاپ", "", "ASUS", "G16", {}, "", reorder_point=2)
+        pid = int(conn.execute("SELECT id FROM products WHERE code='P-500'").fetchone()[0])
+        sid = db.add_supplier("Sup5", "09120000005", "", "")
+        eid = db.add_employee("Buyer5", "مدیر", "09120000006", "دسترسی کامل")
+        db.add_purchase_invoice(
+            "PINV-500",
+            [{"product_id": pid, "initial_qty": 2, "unit_purchase_price": 1000, "suggested_sell_price": 1400}],
+            supplier_id=sid,
+            buyer_employee_id=eid,
+            purchase_date="1405/01/10 10:00:00",
+            paid_amount=500,
+            settlement_status="تسویه ناقص",
+            payment_type="check",
+            settlement_subtype="چک در انتظار پرداخت",
+            check_due_date="1405/02/10",
+            check_status="pending",
+        )
+        bid = int(conn.execute("SELECT id FROM batches ORDER BY id DESC LIMIT 1").fetchone()[0])
+        db.update_batch(
+            bid, sid, eid, "INV-5", "1405/01/10", 2, 1000, 120, 1400, 500, "", "", "تسویه ناقص",
+            payment_type="check", settlement_subtype="چک پاس‌شده", check_due_date="1405/02/10", check_status="cleared", extra_cost_mode="equal",
+        )
+        row = conn.execute("SELECT created_at, updated_at, check_status FROM batches WHERE id=?", (bid,)).fetchone()
+        assert row["created_at"] and row["updated_at"]
+        assert row["check_status"] == "cleared"
+
+    # 2. Exporter LTR & bilingual headers
+    import openpyxl
+    from exporter import export_safe_inventory_excel
+    xlsx_path = str(tmp_path / "partner_en.xlsx")
+    export_safe_inventory_excel(db, xlsx_path, shop_name="Daqiq", included_columns=["code", "product_name", "stock"], lang="en")
+    wb = openpyxl.load_workbook(xlsx_path)
+    ws = wb.active
+    assert ws.views.sheetView[0].rightToLeft is False
+    assert ws.cell(2, 3).value == "Current Stock"
+
+    # 3. Print Preview = PDF = Word parity + Mixed-Digit Rule (ASCII product digits)
+    from utils.i18n import set_active_language
+    from utils.printing import (
+        build_section_table_spec,
+        render_spec_to_html,
+        export_spec_to_docx,
+        render_html_to_pdf,
+    )
+    set_active_language("fa")
+    try:
+        spec_fa = build_section_table_spec(
+            "reports",
+            ["کد کالا", "نام کالا", "مشخصات", "مبلغ کل (تومان)"],
+            [["P-500", "لپ‌تاپ ۱۵ اینچ", "Intel Core i7 ۱۲۷۰۰H", "1,500,000"]],
+            shop_info={"shop_name": "فروشگاه دقیق", "print_time": "1405/01/10"},
+            report_title="گزارش کالاها",
+        )
+        # Product specs/code/name keep ASCII digits even in Persian mode
+        assert "12700" in spec_fa.rows[0][3]
+        assert "15" in spec_fa.rows[0][2]
+        assert "۱٬۵۰۰٬۰۰۰" in spec_fa.rows[0][4]
+
+        set_active_language("en")
+        spec_en = build_section_table_spec(
+            "reports",
+            ["Code", "Product", "Specs", "Total"],
+            [["P-500", "Laptop 15", "Core i7 12700H", "1500000"]],
+            shop_info={"shop_name": "Daqiq Store", "print_time": "2026/03/30"},
+            report_title="Products Report",
+        )
+        html_en = render_spec_to_html(spec_en, is_a5=True)
+        assert "dir='ltr'" in html_en
+        assert "Print Date:" in html_en
+        pdf_path = str(tmp_path / "out_en.pdf")
+        docx_path = str(tmp_path / "out_en.docx")
+        render_html_to_pdf(html_en, pdf_path, paper_size="A5", orientation="portrait")
+        export_spec_to_docx(spec_en, docx_path, paper_size="A5", orientation="portrait")
+        assert pathlib.Path(pdf_path).is_file() and pathlib.Path(pdf_path).stat().st_size > 500
+        assert pathlib.Path(docx_path).is_file() and pathlib.Path(docx_path).stat().st_size > 500
+
+        # 4. Licensing dynamic English alignment
+        from PySide6.QtWidgets import QApplication
+        from licensing.license_dialog import LicenseDialog
+        from licensing import LicenseService
+        app = QApplication.instance() or QApplication([])
+        svc = LicenseService(str(tmp_path / "lic_dir"))
+        dlg = LicenseDialog(svc, is_startup_gate=False)
+        try:
+            assert dlg.layoutDirection() == Qt.LeftToRight
+            assert "License" in dlg.lbl_status_badge.text() or "Active" in dlg.lbl_status_badge.text()
+        finally:
+            dlg.close()
+    finally:
+        set_active_language("fa")

@@ -1753,11 +1753,12 @@ class DatabaseBootstrapDialog(QDialog):
                 )
                 return
             if not _is_valid_sqlite_database_file(path):
+                _live_ver = get_live_app_version()
                 QMessageBox.critical(
                     self,
                     "پایگاه دادهٔ نامعتبر",
-                    "فایل انتخاب‌شده سالم نیست یا با ساختار نسخه 4.1.0 سازگار نیست. "
-                    "مهاجرت خودکار پشتیبانی نمی‌شود؛ برای شروع، یک پایگاه دادهٔ نسخه 4.1.0 بسازید.",
+                    f"فایل انتخاب‌شده سالم نیست یا با ساختار نسخه {_live_ver} سازگار نیست. "
+                    f"مهاجرت خودکار پشتیبانی نمی‌شود؛ برای شروع، یک پایگاه دادهٔ نسخه {_live_ver} بسازید.",
                 )
                 return
         elif os.path.exists(path) and os.path.getsize(path) > 0:
@@ -6070,6 +6071,9 @@ class MainWindow(QMainWindow):
                 "وضعیت تسویه",
                 "پرداخت‌شده",
                 "مانده بدهی",
+                "نحوه تسویه",
+                "سررسید چک",
+                "وضعیت چک",
                 "مشخصات فنی / توضیحات",
                 "بهای کل محموله (تومان)",
                 "رنگ‌های محموله",
@@ -6915,10 +6919,17 @@ class MainWindow(QMainWindow):
                 specifications,
                 self.cb_batch_status.currentText(),
             )
+            _s_meta = self._get_settlement_meta("batch")
+            _mode_em = self.cb_batch_extra_mode.currentData() if hasattr(self, "cb_batch_extra_mode") else "proportional"
             kwargs = {
                 "colors": self._checked_colors(self.btn_batch_colors),
                 "supplier_name": supplier_name or None,
                 "expected_row_version": getattr(self, "_selected_batch_row_version", None),
+                "settlement_subtype": _s_meta.get("settlement_subtype"),
+                "payment_type": _s_meta.get("payment_type"),
+                "check_due_date": _s_meta.get("check_due_date"),
+                "check_status": _s_meta.get("check_status"),
+                "extra_cost_mode": _mode_em or "proportional",
             }
             try:
                 try:
@@ -13822,7 +13833,7 @@ class MainWindow(QMainWindow):
                     tot_emp_prof = int(s_stat["prof"]) + int(srv_stat["prof"])
                     rows_data.append(
                         [
-                            e["updated_at"] or "",
+                            e["updated_at"] or e["created_at"] or "",
                             int(e["id"]),
                             e["name"],
                             e["role"],
@@ -14353,7 +14364,8 @@ class MainWindow(QMainWindow):
         self.tbl_report.setSortingEnabled(False)
         self.tbl_report.clear()
         self.tbl_report.setColumnCount(len(headers))
-        self.tbl_report.setHorizontalHeaderLabels(headers)
+        _rep_lang = self.get_active_language() if hasattr(self, "get_active_language") else "fa"
+        self.tbl_report.setHorizontalHeaderLabels([tr(h, lang=_rep_lang) for h in headers])
         for idx, h_text in enumerate(headers):
             h_item = self.tbl_report.horizontalHeaderItem(idx)
             if h_item:
@@ -14527,7 +14539,8 @@ class MainWindow(QMainWindow):
         self.cb_emp_perf_preset.addItems(["همه زمان‌ها", "امروز", "هفته گذشته", "یک ماه گذشته", "سال گذشته", "بازه دستی"])
         self.cb_emp_perf_preset.currentTextChanged.connect(self._on_emp_perf_preset_changed)
         self.dt_emp_perf_from = JalaliDateEdit(default_today=False)
-        self.dt_emp_perf_from.set_date("1400/01/01")
+        _emp_cal = self.get_active_calendar()
+        self.dt_emp_perf_from.set_date("1400/01/01" if _emp_cal == "jalali" else ("1441/01/01" if _emp_cal == "hijri" else "2020/01/01"))
         self.dt_emp_perf_from.dateChanged.connect(self._refresh_employee_performance_table)
         self.dt_emp_perf_to = JalaliDateEdit(default_today=True)
         self.dt_emp_perf_to.dateChanged.connect(self._refresh_employee_performance_table)
@@ -14571,7 +14584,7 @@ class MainWindow(QMainWindow):
         def _off(days: int) -> str:
             return add_jalali_days(today, -days, cal_type=cal)
         if preset == "همه زمان‌ها":
-            self.dt_emp_perf_from.set_date("1400/01/01" if cal != "gregorian" else "2020/01/01")
+            self.dt_emp_perf_from.set_date("1400/01/01" if cal == "jalali" else ("1441/01/01" if cal == "hijri" else "2020/01/01"))
             self.dt_emp_perf_to.set_date(today)
         elif preset == "امروز":
             self.dt_emp_perf_from.set_date(today)
@@ -15471,11 +15484,11 @@ class MainWindow(QMainWindow):
                 self, "خطا در تنظیم ستون‌ها", "دست‌کم یک ستون باید برای خروجی اکسل انتخاب شود."
             )
             return
-        self._commit_report_export_settings()
+        self._save_report_export_config_internal()
         if hasattr(self, "_update_report_live"):
             self._update_report_live()
         QMessageBox.information(
-            self, "ویرایش لیست گزارش", f"تنظیمات ستون‌ها و ترتیب خروجی اکسل برای «{report_type}» ذخیره شد."
+            self, "ویرایش لیست گزارش", f"تنظیمات ستون‌ها و ترتیب خروجی اکسل برای «{report_type}» در پیش‌نویس ذخیره شد (برای ثبت نهایی «ذخیره تنظیمات» را بزنید)."
         )
 
     # =========================================================================
@@ -18949,6 +18962,7 @@ class MainWindow(QMainWindow):
             self._pending_access_level_emp_renames = []
             self._subcategory_labels_draft = None
             self._color_captions_draft = None
+            self._save_report_export_config_internal()
             self._commit_report_export_settings()
 
             self.db.cfg["default_profit_pct"] = self.sp_set_profit.value()
@@ -18965,7 +18979,6 @@ class MainWindow(QMainWindow):
             self.db.cfg["ntp_enabled"] = ntp_en
             self.db.cfg["ntp_server"] = ntp_srv
             self.db.cfg["app_version"] = APP_VERSION
-            self._save_report_export_config_internal()
             self.db.set_db_config("auto_backup_enabled", self.chk_auto_bk.isChecked(), persist=False)
             self.db.set_db_config("auto_backup_interval_min", self.sp_bk_interval.value(), persist=False)
             self.db.set_db_config("auto_backup_retention_count", self.sp_bk_retention.value(), persist=False)
@@ -19524,7 +19537,8 @@ class MainWindow(QMainWindow):
                        b.invoice_number, b.purchase_date, b.initial_qty, b.sold_qty, b.returned_qty,
                        b.remaining_qty, b.unit_purchase_price, b.extra_cost_total, b.upgrade_cost_unit,
                        b.unit_cost_price, b.suggested_sell_price, b.profit_pct, b.paid_amount,
-                       b.settlement_status, b.serial_numbers, b.colors_json, b.initial_specs,
+                       b.settlement_status, b.payment_type, b.settlement_subtype, b.check_due_date, b.check_status,
+                       b.serial_numbers, b.colors_json, b.initial_specs,
                        b.final_specs, b.supplier_name_snapshot, b.notes, b.created_at, b.updated_at,
                        p.code as p_code, p.category, p.sub_category, p.brand, p.model,
                        COALESCE(sup.name,b.supplier_name_snapshot) as sup_name, e.name as emp_name
@@ -19569,6 +19583,14 @@ class MainWindow(QMainWindow):
                     r["settlement_status"],
                     f"{r['paid_amount']:,}",
                     f"{debt:,}",
+                    resolve_detailed_settlement_subtype(
+                        str(r.get("payment_type") or ""),
+                        str(r.get("settlement_status") or ""),
+                        str(r.get("settlement_subtype") or ""),
+                        is_purchase=True,
+                    ),
+                    r.get("check_due_date") or "-",
+                    {"pending": "در انتظار پرداخت", "cleared": "پاس شده", "bounced": "برگشتی"}.get(str(r.get("check_status") or ""), "-") if str(r.get("payment_type") or "") in ("check", "partial") else "-",
                     r["initial_specs"] or "-",
                     f"{tot_bill:,}",
                     "، ".join(self._decode_colors(r["colors_json"])) or "-",

@@ -160,9 +160,10 @@ class ThemedNoticeDialog(QDialog):
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setAutoFillBackground(True)
         from utils.i18n import get_active_language
-        self.setLayoutDirection(Qt.LeftToRight if get_active_language() == "en" else Qt.RightToLeft)
+        _notice_en = get_active_language() == "en"
+        self.setLayoutDirection(Qt.LeftToRight if _notice_en else Qt.RightToLeft)
         self.setModal(True)
-        self.setWindowTitle(title or "اعلان سیستم")
+        self.setWindowTitle(title or ("System Notice" if _notice_en else "اعلان سیستم"))
         self.setMinimumWidth(420)
         self.setMaximumWidth(620)
         if parent is not None and hasattr(parent, "windowIcon") and not parent.windowIcon().isNull():
@@ -191,15 +192,16 @@ class ThemedNoticeDialog(QDialog):
 
         text_col = QVBoxLayout()
         text_col.setSpacing(6)
-        self.lbl_title = QLabel(title or "اعلان")
+        _n_align = Qt.AlignLeft if _notice_en else Qt.AlignRight
+        self.lbl_title = QLabel(title or ("Notice" if _notice_en else "اعلان"))
         self.lbl_title.setObjectName("noticeTitleLabel")
-        self.lbl_title.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.lbl_title.setAlignment(_n_align | Qt.AlignVCenter)
         self.lbl_title.setWordWrap(True)
         text_col.addWidget(self.lbl_title)
 
         self.lbl_message = QLabel(message or "")
         self.lbl_message.setObjectName("noticeMessageLabel")
-        self.lbl_message.setAlignment(Qt.AlignRight | Qt.AlignTop)
+        self.lbl_message.setAlignment(_n_align | Qt.AlignTop)
         self.lbl_message.setWordWrap(True)
         self.lbl_message.setTextInteractionFlags(Qt.TextSelectableByMouse)
         text_col.addWidget(self.lbl_message)
@@ -230,13 +232,13 @@ class ThemedNoticeDialog(QDialog):
         self._action_buttons = []
 
         if self.buttons_mode == "yes_no":
-            self.btn_yes = QPushButton("بله")
+            self.btn_yes = QPushButton("Yes" if _notice_en else "بله")
             self.btn_yes.setObjectName("noticeDangerBtn" if self.destructive else "noticePrimaryBtn")
             self.btn_yes.setCursor(Qt.PointingHandCursor)
             self.btn_yes.clicked.connect(self._accept_yes)
             btn_row.addWidget(self.btn_yes)
 
-            self.btn_no = QPushButton("خیر")
+            self.btn_no = QPushButton("No" if _notice_en else "خیر")
             self.btn_no.setObjectName("noticeSecondaryBtn")
             self.btn_no.setCursor(Qt.PointingHandCursor)
             self.btn_no.setDefault(True)
@@ -244,7 +246,7 @@ class ThemedNoticeDialog(QDialog):
             btn_row.addWidget(self.btn_no)
             self._action_buttons = [self.btn_yes, self.btn_no]
         else:
-            self.btn_ok = QPushButton("تأیید")
+            self.btn_ok = QPushButton("OK" if _notice_en else "تأیید")
             self.btn_ok.setObjectName("noticeDangerBtn" if self.kind in ("error", "danger") else "noticePrimaryBtn")
             self.btn_ok.setCursor(Qt.PointingHandCursor)
             self.btn_ok.setDefault(True)
@@ -805,7 +807,9 @@ class LicenseDialog(QDialog):
             danger_border = "#f87171"
             scroll_track = "#111c30"
             scroll_handle = "#334155"
-            self.btn_theme_toggle.setText("☀️ حالت روشن")
+            from utils.i18n import get_active_language
+            _is_en = get_active_language() == "en"
+            self.btn_theme_toggle.setText("☀️ Light Mode" if _is_en else "☀️ حالت روشن")
         else:
             pal = _build_light_palette()
             bg = "#f4f7fb"
@@ -828,8 +832,11 @@ class LicenseDialog(QDialog):
             danger_border = "#ef4444"
             scroll_track = "#e2e8f0"
             scroll_handle = "#94a3b8"
-            self.btn_theme_toggle.setText("🌙 حالت تاریک")
+            from utils.i18n import get_active_language
+            _is_en = get_active_language() == "en"
+            self.btn_theme_toggle.setText("🌙 Dark Mode" if _is_en else "🌙 حالت تاریک")
 
+        _gb_pos = "top left" if self._is_en() else "top right"
         # Reset QPalette across root and scroll viewport so parent Dark QPalette never bleeds into Light mode
         for target in (self, self.scroll_area, self.scroll_area.viewport(), self.scroll_widget):
             target.setPalette(pal)
@@ -884,7 +891,7 @@ class LicenseDialog(QDialog):
         }}
         #LicenseDialogRoot QGroupBox::title {{
             subcontrol-origin: margin;
-            subcontrol-position: top right;
+            subcontrol-position: {_gb_pos};
             padding: 0 8px;
             color: {group_title};
             background-color: {card_bg};
@@ -1050,9 +1057,20 @@ class LicenseDialog(QDialog):
                 return
         super().dropEvent(event)
 
+    def _is_en(self) -> bool:
+        try:
+            from utils.i18n import get_active_language
+            return get_active_language() == "en"
+        except Exception:
+            return False
+
     def _restore_key_fp_label(self):
-        fp_str = self._current_key_fp_text or "پیش‌فرض"
-        self.lbl_key_fp.setText(f"شناسه امنیتی برنامه: {fp_str}")
+        if self._is_en():
+            fp_str = self._current_key_fp_text or "Default"
+            self.lbl_key_fp.setText(f"App Security ID: {fp_str}")
+        else:
+            fp_str = self._current_key_fp_text or "پیش‌فرض"
+            self.lbl_key_fp.setText(f"شناسه امنیتی برنامه: {fp_str}")
 
     def _copy_key_fingerprint(self, event=None):
         """Copy active security ID to clipboard with safe auto-revert timer."""
@@ -1062,19 +1080,25 @@ class LicenseDialog(QDialog):
             if app:
                 app.clipboard().setText(raw_fp)
                 self._key_fp_revert_timer.stop()
-                self.lbl_key_fp.setText("شناسه امنیتی برنامه کپی شد ✓")
+                self.lbl_key_fp.setText(
+                    "App Security ID Copied ✓" if self._is_en() else "شناسه امنیتی برنامه کپی شد ✓"
+                )
                 self._key_fp_revert_timer.start(2500)
 
     def _restore_copy_fp_button(self):
-        self.btn_copy_fp.setText("کپی شناسه")
+        self.btn_copy_fp.setText("Copy ID" if self._is_en() else "کپی شناسه")
 
     def refresh_status(self):
         """Re-evaluate licensing state and update dialog controls."""
+        _is_en = self._is_en()
+        _dir_attr = 'dir="ltr" align="left"' if _is_en else 'dir="rtl" align="right"'
         try:
             fp = self.service.get_hardware_fingerprint()
             self.ed_hw_fp.setText(fp)
         except Exception:
-            self.ed_hw_fp.setText("خطا در دریافت شناسه سخت‌افزاری")
+            self.ed_hw_fp.setText(
+                "Error acquiring hardware fingerprint" if _is_en else "خطا در دریافت شناسه سخت‌افزاری"
+            )
 
         res = self.service.check_license(force_reload=True)
         self.current_result = res
@@ -1177,23 +1201,42 @@ class LicenseDialog(QDialog):
                 )
             else:
                 self._status_state = "valid"
-                self.lbl_status_badge.setText("لایسنس معتبر و فعال است")
-                desc_text = res.message_fa or "تمامی بررسی‌های امنیتی و اعتبار لایسنس با موفقیت تأیید شدند."
+                self.lbl_status_badge.setText(
+                    "License Valid & Active" if _is_en else "لایسنس معتبر و فعال است"
+                )
+                desc_text = (
+                    "All security and license validity checks passed."
+                    if _is_en
+                    else (res.message_fa or "تمامی بررسی‌های امنیتی و اعتبار لایسنس با موفقیت تأیید شدند.")
+                )
                 self.lbl_status_desc.setText(
-                    f'<div dir="rtl" align="right">{html.escape(desc_text)}</div>'
+                    f'<div {_dir_attr}>{html.escape(desc_text)}</div>'
                 )
 
-            info_text = (
-                '<div dir="rtl" align="right">'
-                f"<b>نام دارنده:</b> {html.escape(str(payload.customer.name))}<br>"
-                f"<b>شماره لایسنس:</b> {html.escape(str(payload.license_id))}<br>"
-                f"<b>نوع اشتراک:</b> {html.escape(str(lic_type_fa))}<br>"
-                f"<b>تاریخ انقضا:</b> {html.escape(str(expiry_text))}<br>"
-                f"<b>دستگاه‌های مجاز:</b> {payload.max_devices} سیستم<br>"
-                f"<b>بخش‌های فعال:</b> {html.escape(modules_str)}<br>"
-                f"<b>شناسه امنیتی برنامه:</b> <code>{html.escape(key_fp_str)}</code>"
-                "</div>"
-            )
+            if _is_en:
+                info_text = (
+                    f'<div {_dir_attr}>'
+                    f"<b>Holder:</b> {html.escape(str(payload.customer.name))}<br>"
+                    f"<b>License ID:</b> {html.escape(str(payload.license_id))}<br>"
+                    f"<b>Type:</b> {html.escape(str(payload.license_type))}<br>"
+                    f"<b>Expires:</b> {html.escape(str(payload.expires_at or 'Unlimited'))}<br>"
+                    f"<b>Max Devices:</b> {payload.max_devices}<br>"
+                    f"<b>Active Modules:</b> {html.escape(', '.join(payload.features) if payload.features else 'None')}<br>"
+                    f"<b>App Security ID:</b> <code>{html.escape(key_fp_str)}</code>"
+                    "</div>"
+                )
+            else:
+                info_text = (
+                    f'<div {_dir_attr}>'
+                    f"<b>نام دارنده:</b> {html.escape(str(payload.customer.name))}<br>"
+                    f"<b>شماره لایسنس:</b> {html.escape(str(payload.license_id))}<br>"
+                    f"<b>نوع اشتراک:</b> {html.escape(str(lic_type_fa))}<br>"
+                    f"<b>تاریخ انقضا:</b> {html.escape(str(expiry_text))}<br>"
+                    f"<b>دستگاه‌های مجاز:</b> {payload.max_devices} سیستم<br>"
+                    f"<b>بخش‌های فعال:</b> {html.escape(modules_str)}<br>"
+                    f"<b>شناسه امنیتی برنامه:</b> <code>{html.escape(key_fp_str)}</code>"
+                    "</div>"
+                )
             self.lbl_details.setText(info_text)
             self.details_box.setVisible(True)
             if self.is_startup_gate:
@@ -1209,19 +1252,35 @@ class LicenseDialog(QDialog):
                 support_phone = ""
 
             if res.status == ValidationStatus.MISSING:
-                self.lbl_status_badge.setText("لایسنس فعال نیست")
-                friendly_msg = "لایسنس فعالی روی این سیستم ثبت نشده است. برای فعال‌سازی، فایل لایسنس خود را بارگذاری کنید."
+                self.lbl_status_badge.setText("No Active License" if _is_en else "لایسنس فعال نیست")
+                friendly_msg = (
+                    "No active license is registered on this system. Please load your license file to activate."
+                    if _is_en
+                    else "لایسنس فعالی روی این سیستم ثبت نشده است. برای فعال‌سازی، فایل لایسنس خود را بارگذاری کنید."
+                )
             elif res.status == ValidationStatus.EXPIRED:
-                self.lbl_status_badge.setText("اعتبار لایسنس به پایان رسیده است")
-                friendly_msg = res.message_fa or "اعتبار این لایسنس به پایان رسیده است. لطفاً برای تمدید با پشتیبانی تماس بگیرید."
+                self.lbl_status_badge.setText("License Expired" if _is_en else "اعتبار لایسنس به پایان رسیده است")
+                friendly_msg = (
+                    "This license has expired. Please contact support to renew."
+                    if _is_en
+                    else (res.message_fa or "اعتبار این لایسنس به پایان رسیده است. لطفاً برای تمدید با پشتیبانی تماس بگیرید.")
+                )
             elif res.status in (ValidationStatus.CLOCK_ROLLBACK, ValidationStatus.CLOCK_TAMPERED):
-                self.lbl_status_badge.setText("نیاز به همگام‌سازی ساعت سیستم")
-                friendly_msg = res.message_fa or "ساعت سیستم نیاز به تنظیم دارد. لطفاً ساعت و تاریخ ویندوز را تنظیم نمایید."
+                self.lbl_status_badge.setText("System Clock Sync Required" if _is_en else "نیاز به همگام‌سازی ساعت سیستم")
+                friendly_msg = (
+                    "System clock adjustment is required. Please check Windows date and time."
+                    if _is_en
+                    else (res.message_fa or "ساعت سیستم نیاز به تنظیم دارد. لطفاً ساعت و تاریخ ویندوز را تنظیم نمایید.")
+                )
             else:
-                self.lbl_status_badge.setText("لایسنس معتبر نیست")
-                friendly_msg = res.message_fa or "فایل لایسنس معتبر نیست. لطفاً فایل صحیح را انتخاب کنید."
+                self.lbl_status_badge.setText("Invalid License" if _is_en else "لایسنس معتبر نیست")
+                friendly_msg = (
+                    "The license file is invalid. Please select a valid license file."
+                    if _is_en
+                    else (res.message_fa or "فایل لایسنس معتبر نیست. لطفاً فایل صحیح را انتخاب کنید.")
+                )
 
-            desc_html = f'<div dir="rtl" align="right">{html.escape(friendly_msg)}'
+            desc_html = f'<div {_dir_attr}>{html.escape(friendly_msg)}'
             if support_phone and res.status in (
                 ValidationStatus.MISSING,
                 ValidationStatus.EXPIRED,
@@ -1254,7 +1313,7 @@ class LicenseDialog(QDialog):
             if app:
                 app.clipboard().setText(fp)
                 self._hw_fp_revert_timer.stop()
-                self.btn_copy_fp.setText("کپی شد ✓")
+                self.btn_copy_fp.setText("Copied ✓" if self._is_en() else "کپی شد ✓")
                 self._hw_fp_revert_timer.start(2500)
 
     def _show_notice(

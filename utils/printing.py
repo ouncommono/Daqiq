@@ -947,7 +947,14 @@ def build_section_table_spec(
     _spec_cols = {
         idx
         for idx, h in enumerate(raw_headers)
-        if any(tok in str(h) for tok in ("کد", "سریال", "بارکد", "مشخصات", "مدل", "Code", "Serial", "Specs", "Model"))
+        if any(
+            tok in str(h)
+            for tok in (
+                "کد", "سریال", "بارکد", "مشخصات", "مدل",
+                "نام کالا", "شرح کالا", "کالا", "برند",
+                "Code", "Serial", "Specs", "Model", "Product", "Brand", "SKU", "IMEI", "Part",
+            )
+        )
     }
     try:
         from utils.i18n import get_active_language
@@ -964,18 +971,24 @@ def build_section_table_spec(
         ]
         for idx, r in enumerate(raw_rows, 1)
     ]
-    summary_pairs = [("خلاصه گزارش", to_persian_digits(summary_text))] if summary_text else []
+    summary_pairs = [
+        ("Report Summary" if is_en else "خلاصه گزارش", fmt_digits_for_lang(summary_text, _lang))
+    ] if summary_text else []
     return PrintDocumentSpec(
         section_key=section_key,
         title=doc_title,
         shop_name=shop_name,
         print_time=print_time,
-        meta_pairs=[("تعداد ردیف چاپی", to_persian_digits(len(rows))), ("تاریخ چاپ", print_time)],
+        meta_pairs=[
+            ("Printable Rows" if is_en else "تعداد ردیف چاپی", fmt_digits_for_lang(len(rows), _lang)),
+            ("Print Date" if is_en else "تاریخ چاپ", print_time),
+        ],
         headers=headers,
         rows=rows,
         right_align_cols={1, 2},
         summary_pairs=summary_pairs,
         chart_png_bytes=chart_png_bytes,
+        language=_lang,
     )
 
 
@@ -988,15 +1001,21 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
     is_rtl = str(getattr(spec, "language", "fa") or "fa").strip().lower() != "en"
     html_lang = "fa" if is_rtl else "en"
     html_dir = "rtl" if is_rtl else "ltr"
-    body_pt = "9pt" if is_a5 else "10pt"
-    title_pt = "12pt" if is_a5 else "14pt"
-    meta_pt = "8.2pt" if is_a5 else "9pt"
+    body_pt = "8.8pt" if is_a5 else "9.8pt"
+    title_pt = "11.5pt" if is_a5 else "13pt"
+    meta_pt = "8pt" if is_a5 else "8.8pt"
     cell_pad = "3.5px 5px" if is_a5 else "5px 7px"
     font_stack = (
         "'B Nazanin', 'BNazanin', 'Nazanin', 'Vazirmatn', 'Tahoma', sans-serif"
         if is_rtl
         else "'Segoe UI', 'Arial', 'Tahoma', sans-serif"
     )
+    head_font_stack = (
+        "'B Titr', 'BTitr', 'Titr', 'B Nazanin', 'Tahoma', sans-serif"
+        if is_rtl
+        else "'Segoe UI', 'Arial', 'Tahoma', sans-serif"
+    )
+    sum_margin = "margin-right: auto; margin-left: 0;" if is_rtl else "margin-left: auto; margin-right: 0;"
 
     css = f"""
     <style>
@@ -1004,7 +1023,7 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
         direction: {html_dir};
         font-family: {font_stack};
         font-size: {body_pt};
-        font-weight: 700;
+        font-weight: 400;
         color: #000000;
         background-color: #ffffff;
         margin: 0;
@@ -1024,14 +1043,14 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
         text-align: center;
       }}
       .shop-name {{
-        font-family: 'B Titr', 'BTitr', 'Titr', 'B Nazanin', 'Tahoma', sans-serif;
+        font-family: {head_font_stack};
         font-size: {title_pt};
         font-weight: 700;
         color: #000000;
         text-align: center;
       }}
       .doc-title {{
-        font-family: 'B Titr', 'BTitr', 'Titr', 'B Nazanin', 'Tahoma', sans-serif;
+        font-family: {head_font_stack};
         font-size: {title_pt};
         font-weight: 700;
         text-align: center;
@@ -1063,7 +1082,7 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
       table.items thead {{ display: table-header-group; }}
       table.items tr {{ page-break-inside: avoid; break-inside: avoid; }}
       table.items th {{
-        font-family: 'B Titr', 'BTitr', 'Titr', 'B Nazanin', 'Tahoma', sans-serif;
+        font-family: {head_font_stack};
         background-color: #efefef;
         color: #000000;
         font-weight: 700;
@@ -1076,10 +1095,12 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
         border: 1px solid #111111;
         padding: {cell_pad};
         color: #000000;
-        font-weight: 700;
+        font-weight: 400;
         text-align: center;
         vertical-align: middle;
         word-wrap: break-word;
+        word-break: break-word;
+        overflow-wrap: anywhere;
       }}
       table.items tr:nth-child(even) td {{
         background-color: #fafafa;
@@ -1092,8 +1113,7 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
       }}
       .summary-table {{
         width: 62%;
-        margin-right: auto;
-        margin-left: 0;
+        {sum_margin}
         border-collapse: collapse;
       }}
       .summary-table td {{
@@ -1141,10 +1161,12 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
     """
 
     # Qt6 QTextDocumentLayout always renders HTML table col 0 on the left; reverse row cells visually for authentic RTL.
-    phone_html = f"<div>تلفن: {_esc_html_dates(spec.shop_phone)}</div>" if spec.shop_phone else ""
+    phone_lbl = "تلفن" if is_rtl else "Phone"
+    phone_html = f"<div>{phone_lbl}: {_esc_html_dates(spec.shop_phone)}</div>" if spec.shop_phone else ""
+    _meta_seq = reversed(spec.meta_pairs) if is_rtl else spec.meta_pairs
     meta_tds = "".join(
         f"<td align='center' valign='middle' style='text-align:center;vertical-align:middle;'><b>{_esc(k)}:</b> {_esc_html_dates(v)}</td>"
-        for k, v in reversed(spec.meta_pairs)
+        for k, v in _meta_seq
     )
     meta_html = f"<table width='100%' border='1' cellspacing='0' cellpadding='4' class='meta-grid'><tr>{meta_tds}</tr></table>" if meta_tds else ""
 
@@ -1152,8 +1174,8 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
     if spec.chart_png_bytes:
         import base64
         b64 = base64.b64encode(spec.chart_png_bytes).decode("ascii")
-        max_w = "420" if is_a5 else "620"
-        chart_html = f"<div class='chart-box'><img src='data:image/png;base64,{b64}' width='{max_w}'/></div>"
+        max_w = "340" if is_a5 else "520"
+        chart_html = f"<div class='chart-box'><img src='data:image/png;base64,{b64}' width='{max_w}' style='max-width:100%;height:auto;'/></div>"
 
     ths: List[str] = []
     hdr_count = len(spec.headers)
@@ -1184,27 +1206,37 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
         else ""
     )
 
-    summary_rows = "".join(
-        f"<tr><td width='52%' align='center' valign='middle' class='val' style='text-align:center;vertical-align:middle;'>{_esc_html_dates(v)}</td><td width='48%' align='center' valign='middle' class='lbl' style='text-align:center;vertical-align:middle;'>{_esc(k)}</td></tr>"
-        for k, v in spec.summary_pairs
-    )
+    if is_rtl:
+        summary_rows = "".join(
+            f"<tr><td width='52%' align='center' valign='middle' class='val' style='text-align:center;vertical-align:middle;'>{_esc_html_dates(v)}</td><td width='48%' align='center' valign='middle' class='lbl' style='text-align:center;vertical-align:middle;'>{_esc(k)}</td></tr>"
+            for k, v in spec.summary_pairs
+        )
+    else:
+        summary_rows = "".join(
+            f"<tr><td width='48%' align='center' valign='middle' class='lbl' style='text-align:center;vertical-align:middle;'>{_esc(k)}</td><td width='52%' align='center' valign='middle' class='val' style='text-align:center;vertical-align:middle;'>{_esc_html_dates(v)}</td></tr>"
+            for k, v in spec.summary_pairs
+        )
     summary_align = "left" if is_rtl else "right"
     summary_html = f"<table width='62%' align='{summary_align}' border='1' cellspacing='0' cellpadding='4' class='summary-table'>{summary_rows}</table>" if summary_rows else ""
     notes_lbl = "توضیحات:" if is_rtl else "Notes:"
     print_date_lbl = "تاریخ چاپ:" if is_rtl else "Print Date:"
     notes_html = f"<div class='muted-note'><b>{notes_lbl}</b> {_esc_html_dates(spec.notes)}</div>" if spec.notes else ""
+    _s_left, _s_right = (spec.signatures[1], spec.signatures[0]) if (spec.signatures and is_rtl) else ((spec.signatures[0], spec.signatures[1]) if spec.signatures else ("", ""))
     sign_html = (
-        f"<table width='100%' cellspacing='0' cellpadding='6' class='footer-sign'><tr><td width='50%' align='center' valign='middle' style='text-align:center;vertical-align:middle;'>{_esc(spec.signatures[1])}</td><td width='50%' align='center' valign='middle' style='text-align:center;vertical-align:middle;'>{_esc(spec.signatures[0])}</td></tr></table>"
+        f"<table width='100%' cellspacing='0' cellpadding='6' class='footer-sign'><tr><td width='50%' align='center' valign='middle' style='text-align:center;vertical-align:middle;'>{_esc(_s_left)}</td><td width='50%' align='center' valign='middle' style='text-align:center;vertical-align:middle;'>{_esc(_s_right)}</td></tr></table>"
         if spec.signatures
         else ""
     )
 
+    _hdr_date_td = f"<td width=\"28%\" align=\"center\" valign=\"middle\" style=\"text-align:center;vertical-align:middle;\"><div><b>{print_date_lbl}</b> {_esc_html_dates(spec.print_time or '-')}</div></td>"
+    _hdr_title_td = f"<td width=\"44%\" align=\"center\" valign=\"middle\" style=\"text-align:center;vertical-align:middle;\"><div class=\"doc-title\">{_esc_html_dates(spec.title)}</div></td>"
+    _hdr_shop_td = f"<td width=\"28%\" align=\"center\" valign=\"middle\" style=\"text-align:center;vertical-align:middle;\"><div class=\"shop-name\">{_esc_html_dates(spec.shop_name)}</div>{phone_html}</td>"
+    _hdr_cells = f"{_hdr_date_td}{_hdr_title_td}{_hdr_shop_td}" if is_rtl else f"{_hdr_shop_td}{_hdr_title_td}{_hdr_date_td}"
+
     body = f"""
     <table width="100%" cellspacing="0" cellpadding="5" class="header-box">
       <tr>
-        <td width="28%" align="center" valign="middle" style="text-align:center;vertical-align:middle;"><div><b>{print_date_lbl}</b> {_esc_html_dates(spec.print_time or '-')}</div></td>
-        <td width="44%" align="center" valign="middle" style="text-align:center;vertical-align:middle;"><div class="doc-title">{_esc_html_dates(spec.title)}</div></td>
-        <td width="28%" align="center" valign="middle" style="text-align:center;vertical-align:middle;"><div class="shop-name">{_esc_html_dates(spec.shop_name)}</div>{phone_html}</td>
+        {_hdr_cells}
       </tr>
     </table>
     {meta_html}
@@ -1314,8 +1346,16 @@ def configure_printer(
 
 
 def render_html_to_printer(html_content: str, printer: QPrinter) -> None:
-    """Render HTML cleanly at native printer DPI across dynamic pages with running Persian page footers ('صفحه ۱ از ۳')."""
+    """Render HTML cleanly at native printer DPI across dynamic pages with running bilingual page footers."""
     doc = QTextDocument()
+    is_ltr = (
+        "dir='ltr'" in html_content
+        or 'dir="ltr"' in html_content
+        or "lang='en'" in html_content
+        or 'lang="en"' in html_content
+    )
+    font_family = "Segoe UI" if is_ltr else "B Nazanin"
+    text_dir = Qt.LeftToRight if is_ltr else Qt.RightToLeft
     is_offscreen = str(os.environ.get("QT_QPA_PLATFORM") or "").strip().lower() == "offscreen"
     paint_rect = printer.pageLayout().paintRectPixels(printer.resolution())
     use_device_dpi = (not is_offscreen) and paint_rect.width() > 50 and paint_rect.height() > 50
@@ -1326,9 +1366,9 @@ def render_html_to_printer(html_content: str, printer: QPrinter) -> None:
         footer_h = round(18.0 * (dpi / 72.0))
         body_w = float(paint_rect.width())
         body_h = max(120.0, float(paint_rect.height()) - footer_h)
-        doc.setDefaultFont(QFont("B Nazanin", 10, QFont.Weight.Bold))
+        doc.setDefaultFont(QFont(font_family, 10))
         _opt = QTextOption()
-        _opt.setTextDirection(Qt.RightToLeft)
+        _opt.setTextDirection(text_dir)
         doc.setDefaultTextOption(_opt)
         doc.setPageSize(QSizeF(body_w, body_h))
         doc.setHtml(html_content)
@@ -1338,7 +1378,7 @@ def render_html_to_printer(html_content: str, printer: QPrinter) -> None:
             doc.print_(printer)
             return
         try:
-            footer_font = QFont("B Nazanin", 8, QFont.Weight.Bold)
+            footer_font = QFont(font_family, 8)
             for page_idx in range(total_pages):
                 if page_idx > 0:
                     printer.newPage()
@@ -1351,16 +1391,20 @@ def render_html_to_printer(html_content: str, printer: QPrinter) -> None:
                 painter.setFont(footer_font)
                 painter.setPen(QColor("#000000"))
                 footer_rect = QRectF(0.0, body_h + round(2.0 * (dpi / 72.0)), body_w, footer_h)
-                footer_text = f"صفحه {to_persian_digits(page_idx + 1)} از {to_persian_digits(total_pages)}"
+                footer_text = (
+                    f"Page {page_idx + 1} of {total_pages}"
+                    if is_ltr
+                    else f"صفحه {to_persian_digits(page_idx + 1)} از {to_persian_digits(total_pages)}"
+                )
                 painter.drawText(footer_rect, Qt.AlignCenter, footer_text)
                 painter.restore()
         finally:
             painter.end()
         return
 
-    doc.setDefaultFont(QFont("B Nazanin", 10, QFont.Weight.Bold))
+    doc.setDefaultFont(QFont(font_family, 10))
     _opt = QTextOption()
-    _opt.setTextDirection(Qt.RightToLeft)
+    _opt.setTextDirection(text_dir)
     doc.setDefaultTextOption(_opt)
     page_rect = printer.pageRect(QPrinter.Unit.Point)
     body_w = max(120.0, float(page_rect.width()))
@@ -1376,7 +1420,7 @@ def render_html_to_printer(html_content: str, printer: QPrinter) -> None:
     try:
         scale_x = paint_rect.width() / body_w if body_w > 0 else 1.0
         footer_h_pts = 16.0
-        footer_font = QFont("B Nazanin", 8, QFont.Weight.Bold)
+        footer_font = QFont(font_family, 8)
 
         for page_idx in range(total_pages):
             if page_idx > 0:
@@ -1394,7 +1438,11 @@ def render_html_to_printer(html_content: str, printer: QPrinter) -> None:
             painter.setFont(footer_font)
             painter.setPen(QColor("#000000"))
             footer_rect = QRectF(0.0, body_h + 2.0, body_w, footer_h_pts)
-            footer_text = f"صفحه {to_persian_digits(page_idx + 1)} از {to_persian_digits(total_pages)}"
+            footer_text = (
+                f"Page {page_idx + 1} of {total_pages}"
+                if is_ltr
+                else f"صفحه {to_persian_digits(page_idx + 1)} از {to_persian_digits(total_pages)}"
+            )
             painter.drawText(footer_rect, Qt.AlignCenter, footer_text)
             painter.restore()
     finally:
@@ -1625,14 +1673,21 @@ def export_spec_to_docx(
 ) -> str:
     """Export any PrintDocumentSpec to a fully editable Word (.docx) with true RTL & B Nazanin/B Titr XML."""
     if spec.customer_privacy_strict:
-        probe_blob = " ".join([spec.title, *spec.headers, *(c for r in spec.rows for c in r), spec.notes])
+        probe_blob = " ".join([
+            spec.title,
+            *spec.headers,
+            *(f"{k} {v}" for k, v in spec.meta_pairs),
+            *(c for r in spec.rows for c in r),
+            *(f"{k} {v}" for k, v in spec.summary_pairs),
+            spec.notes,
+        ])
         assert_no_internal_cost_leakage(probe_blob)
 
     is_a5 = str(paper_size or "A5").strip().upper() == "A5"
     is_land = str(orientation or "").strip().lower() == "landscape"
-    body_pt = 9.0 if is_a5 else 10.0
-    head_pt = 12.0 if is_a5 else 14.0
-    meta_pt = 8.2 if is_a5 else 9.0
+    body_pt = 8.8 if is_a5 else 9.8
+    head_pt = 11.5 if is_a5 else 13.0
+    meta_pt = 8.0 if is_a5 else 8.8
 
     def _add_gap(pt_after: float = 4.0) -> None:
         gp = doc.add_paragraph()
@@ -1922,8 +1977,15 @@ class PrintPreviewDialog(QDialog):
         super().__init__(parent)
         self._spec_or_builder = spec_or_builder
         self._word_export_guard = word_export_guard
-        self.setLayoutDirection(Qt.RightToLeft)
-        self.setWindowTitle(title)
+        try:
+            from utils.i18n import get_active_language
+            _dlg_lang = get_active_language()
+        except Exception:
+            _dlg_lang = "fa"
+        self._dlg_lang = _dlg_lang
+        is_en = _dlg_lang == "en"
+        self.setLayoutDirection(Qt.LeftToRight if is_en else Qt.RightToLeft)
+        self.setWindowTitle("Print Preview" if is_en and title == "پیش‌نمایش چاپ" else title)
         self.resize(960, 740)
 
         is_offscreen = str(os.environ.get("QT_QPA_PLATFORM") or "").strip().lower() == "offscreen"
@@ -1939,27 +2001,27 @@ class PrintPreviewDialog(QDialog):
         toolbar = QHBoxLayout()
         toolbar.setSpacing(8)
 
-        toolbar.addWidget(QLabel("اندازه کاغذ:"))
+        toolbar.addWidget(QLabel("Paper Size:" if is_en else "اندازه کاغذ:"))
         self.cb_paper = QComboBox()
-        self.cb_paper.addItem("A5 (۱۴۸ × ۲۱۰ میلی‌متر)", "A5")
-        self.cb_paper.addItem("A4 (۲۱۰ × ۲۹۷ میلی‌متر)", "A4")
+        self.cb_paper.addItem("A5 (148 × 210 mm)" if is_en else "A5 (۱۴۸ × ۲۱۰ میلی‌متر)", "A5")
+        self.cb_paper.addItem("A4 (210 × 297 mm)" if is_en else "A4 (۲۱۰ × ۲۹۷ میلی‌متر)", "A4")
         if str(default_paper or "A5").upper() == "A4":
             self.cb_paper.setCurrentIndex(1)
         self.cb_paper.currentIndexChanged.connect(self._apply_page_settings)
         toolbar.addWidget(self.cb_paper)
 
-        toolbar.addWidget(QLabel("جهت صفحه:"))
+        toolbar.addWidget(QLabel("Orientation:" if is_en else "جهت صفحه:"))
         self.cb_orientation = QComboBox()
-        self.cb_orientation.addItem("عمودی", "portrait")
-        self.cb_orientation.addItem("افقی", "landscape")
+        self.cb_orientation.addItem("Portrait" if is_en else "عمودی", "portrait")
+        self.cb_orientation.addItem("Landscape" if is_en else "افقی", "landscape")
         self.cb_orientation.currentIndexChanged.connect(self._apply_page_settings)
         toolbar.addWidget(self.cb_orientation)
 
-        btn_zoom_out = QPushButton("− کوچکنمایی")
+        btn_zoom_out = QPushButton("− Zoom Out" if is_en else "− کوچکنمایی")
         btn_zoom_out.clicked.connect(lambda: self.preview.zoomOut())
-        btn_zoom_in = QPushButton("+ بزرگنمایی")
+        btn_zoom_in = QPushButton("+ Zoom In" if is_en else "+ بزرگنمایی")
         btn_zoom_in.clicked.connect(lambda: self.preview.zoomIn())
-        btn_fit = QPushButton("تناسب با عرض")
+        btn_fit = QPushButton("Fit Width" if is_en else "تناسب با عرض")
         btn_fit.clicked.connect(lambda: self.preview.fitToWidth())
 
         toolbar.addWidget(btn_zoom_out)
@@ -1967,21 +2029,14 @@ class PrintPreviewDialog(QDialog):
         toolbar.addWidget(btn_fit)
         toolbar.addStretch(1)
 
-        self.btn_save_docx = QPushButton("📝 خروجی Word (.docx)")
+        self.btn_save_docx = QPushButton("📝 Export Word (.docx)" if is_en else "📝 خروجی Word (.docx)")
         self.btn_save_docx.clicked.connect(self._save_docx)
-        self.btn_save_pdf = QPushButton("📄 ذخیره PDF")
+        self.btn_save_pdf = QPushButton("📄 Save PDF" if is_en else "📄 ذخیره PDF")
         self.btn_save_pdf.clicked.connect(self._save_pdf)
-        try:
-            from utils.i18n import get_active_language
-            _dlg_lang = get_active_language()
-        except Exception:
-            _dlg_lang = "fa"
-        if _dlg_lang == "en":
-            self.setLayoutDirection(Qt.LeftToRight)
-        self.btn_print = QPushButton("🖨️ Print" if _dlg_lang == "en" else "🖨️ چاپ")
+        self.btn_print = QPushButton("🖨️ Print" if is_en else "🖨️ چاپ")
         self.btn_print.setObjectName("btnSuccess")
         self.btn_print.clicked.connect(self._print_document)
-        btn_close = QPushButton("Close" if _dlg_lang == "en" else "بستن")
+        btn_close = QPushButton("Close" if is_en else "بستن")
         btn_close.clicked.connect(self.reject)
 
         toolbar.addWidget(self.btn_save_docx)
@@ -2029,11 +2084,16 @@ class PrintPreviewDialog(QDialog):
         self.preview.fitToWidth()
 
     def _save_docx(self) -> None:
+        is_en = getattr(self, "_dlg_lang", "fa") == "en"
         if callable(self._word_export_guard) and not self._word_export_guard():
             return
         spec = self.current_spec()
         if spec is None:
-            QMessageBox.warning(self, "خروجی Word", "قالب داده‌های این سند برای تبدیل به Word آماده نیست.")
+            QMessageBox.warning(
+                self,
+                "Word Export" if is_en else "خروجی Word",
+                "This document format is not ready for Word export." if is_en else "قالب داده‌های این سند برای تبدیل به Word آماده نیست.",
+            )
             return
         suggested_name = default_print_filename(
             f"Daqiq_{spec.section_key or 'Doc'}",
@@ -2041,7 +2101,10 @@ class PrintPreviewDialog(QDialog):
             calendar_mode=spec.calendar_mode or "jalali",
         )
         path, _ = QFileDialog.getSaveFileName(
-            self, "ذخیره فایل قابل ویرایش Word", suggested_name, "Word Document (*.docx)"
+            self,
+            "Save Editable Word File" if is_en else "ذخیره فایل قابل ویرایش Word",
+            suggested_name,
+            "Word Document (*.docx)",
         )
         if not path:
             return
@@ -2049,11 +2112,16 @@ class PrintPreviewDialog(QDialog):
             paper = str(self.cb_paper.currentData() or "A5")
             orient = str(self.cb_orientation.currentData() or "portrait")
             saved = export_spec_to_docx(spec, path, paper_size=paper, orientation=orient)
-            QMessageBox.information(self, "خروجی Word", f"فایل قابل ویرایش Word با موفقیت ذخیره شد:\n{saved}")
+            QMessageBox.information(
+                self,
+                "Word Export" if is_en else "خروجی Word",
+                f"Word file saved successfully:\n{saved}" if is_en else f"فایل قابل ویرایش Word با موفقیت ذخیره شد:\n{saved}",
+            )
         except Exception as exc:
-            QMessageBox.critical(self, "خطا در ذخیره Word", str(exc))
+            QMessageBox.critical(self, "Word Export Error" if is_en else "خطا در ذخیره Word", str(exc))
 
     def _save_pdf(self) -> None:
+        is_en = getattr(self, "_dlg_lang", "fa") == "en"
         spec = self.current_spec()
         sec_key = spec.section_key if spec is not None else "Print"
         cal_mode = spec.calendar_mode if spec is not None else "jalali"
@@ -2063,7 +2131,10 @@ class PrintPreviewDialog(QDialog):
             calendar_mode=cal_mode or "jalali",
         )
         path, _ = QFileDialog.getSaveFileName(
-            self, "ذخیره فایل PDF", suggested_name, "PDF Files (*.pdf)"
+            self,
+            "Save PDF File" if is_en else "ذخیره فایل PDF",
+            suggested_name,
+            "PDF Files (*.pdf)",
         )
         if not path:
             return
@@ -2073,13 +2144,18 @@ class PrintPreviewDialog(QDialog):
             render_html_to_pdf(
                 self.current_html(), path, paper_size=paper, orientation=orient
             )
-            QMessageBox.information(self, "ذخیره PDF", f"فایل PDF با موفقیت ذخیره شد:\n{path}")
+            QMessageBox.information(
+                self,
+                "Save PDF" if is_en else "ذخیره PDF",
+                f"PDF file saved successfully:\n{path}" if is_en else f"فایل PDF با موفقیت ذخیره شد:\n{path}",
+            )
         except Exception as exc:
-            QMessageBox.critical(self, "خطا در ذخیره PDF", str(exc))
+            QMessageBox.critical(self, "PDF Export Error" if is_en else "خطا در ذخیره PDF", str(exc))
 
     def _print_document(self) -> None:
+        is_en = getattr(self, "_dlg_lang", "fa") == "en"
         dlg = QPrintDialog(self.printer, self)
-        dlg.setWindowTitle("انتخاب چاپگر")
+        dlg.setWindowTitle("Select Printer" if is_en else "انتخاب چاپگر")
         if dlg.exec() == QDialog.DialogCode.Accepted:
             render_html_to_printer(self.current_html(), self.printer)
             self.accept()

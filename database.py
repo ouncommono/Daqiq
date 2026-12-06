@@ -19,7 +19,6 @@ from decimal import Decimal, ROUND_HALF_EVEN
 from utils import datetime_format
 from utils.datetime_format import chronological_sort_key
 
-APP_VERSION = "4.8.4"
 # SQLite database schema version written into PRAGMA user_version and settings.schema_version.
 # Preserved as 484 for 100% zero-breaking compatibility with existing commercial retail DBs.
 SCHEMA_VERSION = 484
@@ -169,10 +168,12 @@ def get_live_app_version() -> str:
             pass
     return "5.1.5"
 
+APP_VERSION = get_live_app_version()
+
 SQLITE_INTEGER_MIN = -(1 << 63)
 SQLITE_INTEGER_MAX = (1 << 63) - 1
 
-# New v4 databases have a deliberate, testable physical column order. Application
+# Current-schema databases have a deliberate, testable physical column order. Application
 # SQL uses named columns; this contract protects all positional consumers.
 EXPECTED_SCHEMA_COLUMNS = {
     "settings": ("key", "value"),
@@ -202,7 +203,7 @@ EXPECTED_SCHEMA_COLUMNS = {
 }
 
 def validate_schema_column_order(conn):
-    """Fail fast when a database does not match the exact v4 column contract."""
+    """Fail fast when a database does not match the exact schema column contract."""
     for table_name, expected_columns in EXPECTED_SCHEMA_COLUMNS.items():
         actual_columns = tuple(
             row["name"] for row in conn.execute(f"PRAGMA table_info({table_name})")
@@ -1894,23 +1895,6 @@ class DatabaseManager:
                 )
             """)
 
-            # Targeted additive upgrade for v5.0.3 -> v5.1.0 databases (per-item proforma settlement columns).
-            if existing_tables and "proforma_items" in existing_tables:
-                pfi_cols = {
-                    row["name"]
-                    for row in conn.execute("PRAGMA table_info(proforma_items)").fetchall()
-                }
-                for col_name, col_def in (
-                    ("settlement_status", "TEXT NOT NULL DEFAULT 'تسویه‌شده'"),
-                    ("settlement_subtype", "TEXT NOT NULL DEFAULT 'تسویه نقدی'"),
-                    ("paid_amount", "INTEGER NOT NULL DEFAULT 0 CHECK (paid_amount >= 0)"),
-                    ("payment_type", "TEXT NOT NULL DEFAULT 'cash' CHECK (payment_type IN ('cash', 'check', 'installment', 'partial'))"),
-                    ("check_due_date", "TEXT DEFAULT ''"),
-                    ("check_status", "TEXT DEFAULT ''"),
-                ):
-                    if col_name not in pfi_cols:
-                        conn.execute(f"ALTER TABLE proforma_items ADD COLUMN {col_name} {col_def}")
-
             validate_schema_column_order(conn)
 
             # نام فروشگاه به هر پایگاه داده تعلق دارد؛ تنظیمات عمومی برنامه
@@ -1926,7 +1910,7 @@ class DatabaseManager:
                     (k, v),
                 )
 
-            # Activity timestamps are ISO-like local datetimes with millisecond precision.
+            # Activity timestamps are Gregorian UTC (GMT) 24-hour datetimes with millisecond precision.
             # The audit columns are appended in one stable order on every operational table:
             # created_at, updated_at. Business dates (sale_datetime, purchase_date, etc.)
             # remain separate and are never changed by these triggers.
@@ -2040,7 +2024,7 @@ class DatabaseManager:
             # followed by the stable primary-key tie-breaker.
             for table_name in (
                 "products", "batches", "sales", "upgrades", "service_catalog",
-                "service_records", "suppliers", "employees", "customers", "payments",
+                "service_records", "service_price_history", "suppliers", "employees", "customers", "payments",
                 "installment_plans", "installment_payments",
                 "supplier_installment_plans", "supplier_installment_payments",
                 "checks", "invoice_headers", "proforma_invoices", "proforma_items",
@@ -2106,13 +2090,22 @@ class DatabaseManager:
                 "CREATE INDEX IF NOT EXISTS idx_sup_inst_plans_pinv ON supplier_installment_plans(purchase_invoice_code)",
                 "CREATE INDEX IF NOT EXISTS idx_sup_inst_pay_plan ON supplier_installment_payments(plan_id, installment_no)",
                 "CREATE INDEX IF NOT EXISTS idx_sup_inst_pay_due ON supplier_installment_payments(status, due_date, id)",
-                "CREATE INDEX IF NOT EXISTS idx_proforma_num ON proforma_invoices(proforma_number)",
+                "CREATE INDEX IF NOT EXISTS idx_sup_inst_plans_batch ON supplier_installment_plans(batch_id)",
+                "CREATE INDEX IF NOT EXISTS idx_proforma_customer ON proforma_invoices(customer_id, proforma_datetime DESC, id DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_proforma_seller ON proforma_invoices(seller_employee_id)",
+                "CREATE INDEX IF NOT EXISTS idx_proforma_converted_sale ON proforma_invoices(converted_sale_invoice)",
+                "CREATE INDEX IF NOT EXISTS idx_proforma_converted_service ON proforma_invoices(converted_service_invoice)",
                 "CREATE INDEX IF NOT EXISTS idx_proforma_status_dt ON proforma_invoices(status, proforma_datetime DESC, id DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_proforma_items_pf ON proforma_items(proforma_id, line_no)",
                 "CREATE INDEX IF NOT EXISTS idx_proforma_items_prod ON proforma_items(product_id)",
                 "CREATE INDEX IF NOT EXISTS idx_proforma_items_batch ON proforma_items(batch_id)",
+                "CREATE INDEX IF NOT EXISTS idx_proforma_items_service ON proforma_items(service_id)",
                 "CREATE INDEX IF NOT EXISTS idx_service_records_cust_dt ON service_records(customer_id, service_datetime DESC, id DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_service_records_cust_phone ON service_records(customer_phone)",
+                "CREATE INDEX IF NOT EXISTS idx_service_records_settlement ON service_records(settlement_status, paid_amount)",
+                "CREATE INDEX IF NOT EXISTS idx_service_records_payment_type ON service_records(payment_type, service_datetime DESC, id DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_inv_headers_party ON invoice_headers(party_id)",
+                "CREATE INDEX IF NOT EXISTS idx_inv_headers_settlement ON invoice_headers(settlement_status, paid_amount)",
                 "CREATE INDEX IF NOT EXISTS idx_audit_logs_activity ON audit_logs(COALESCE(updated_at, created_at) DESC, id DESC)",
             ):
                 conn.execute(index_sql)
@@ -4519,6 +4512,11 @@ class DatabaseManager:
         supplier_name=None,
         purchase_time=None,
         expected_row_version=None,
+        settlement_subtype=None,
+        payment_type=None,
+        check_due_date=None,
+        check_status=None,
+        extra_cost_mode=None,
     ):
         """Update a shipment under a write lock while preserving sold/returned stock."""
         batch_id = self._batch_integer(batch_id, "شناسه محموله", minimum=1)
@@ -4567,7 +4565,8 @@ class DatabaseManager:
                            extra_cost_total, upgrade_cost_unit, unit_cost_price,
                            suggested_sell_price, profit_pct, paid_amount,
                            settlement_status, serial_numbers, colors_json, initial_specs,
-                           final_specs, supplier_name_snapshot, notes, created_at, updated_at, row_version
+                           final_specs, supplier_name_snapshot, notes, created_at, updated_at, row_version,
+                           payment_type, settlement_subtype, check_due_date, check_status, purchase_invoice_code
                     FROM batches WHERE id=?
                     """,
                     (batch_id,),
@@ -4626,6 +4625,26 @@ class DatabaseManager:
                 old_pd = str(old["purchase_date"] or "").strip()
                 if " " in old_pd:
                     new_purchase_date = f"{new_purchase_date} {old_pd.split(' ', 1)[1].strip()}"
+            new_payment_type = (
+                str(payment_type).strip()
+                if payment_type is not None and str(payment_type).strip() in ("cash", "check", "installment", "partial")
+                else str(old["payment_type"] or "cash")
+            )
+            new_subtype = (
+                str(settlement_subtype).strip()
+                if settlement_subtype is not None and str(settlement_subtype).strip()
+                else str(old["settlement_subtype"] or "تسویه نقدی")
+            )
+            new_check_due = (
+                str(check_due_date).strip()
+                if check_due_date is not None
+                else str(old["check_due_date"] or "")
+            )
+            new_check_status = (
+                str(check_status).strip()
+                if check_status is not None
+                else str(old["check_status"] or "")
+            )
             conn.execute(
                 """
                 UPDATE batches SET
@@ -4634,7 +4653,7 @@ class DatabaseManager:
                     unit_purchase_price=?, extra_cost_total=?, unit_cost_price=?,
                     suggested_sell_price=?, profit_pct=?, settlement_status=?, paid_amount=?,
                     serial_numbers=?, initial_specs=?, notes=?, supplier_name_snapshot=?,
-                    colors_json=?
+                    colors_json=?, payment_type=?, settlement_subtype=?, check_due_date=?, check_status=?
                 WHERE id=?
                 """,
                 (
@@ -4644,9 +4663,17 @@ class DatabaseManager:
                     extra_cost_total, unit_cost_price, suggested_sell_price, profit_pct,
                     status, paid_amount_val, serial_numbers,
                     initial_specs if initial_specs is not None else old["initial_specs"],
-                    notes, supplier_snapshot, new_colors_json, batch_id,
+                    notes, supplier_snapshot, new_colors_json,
+                    new_payment_type, new_subtype, new_check_due, new_check_status, batch_id,
                 ),
             )
+            if extra_cost_mode is not None and str(extra_cost_mode).strip() in ("proportional", "equal", "separate"):
+                pinv = str(old["purchase_invoice_code"] or old["batch_code"] or "").strip()
+                if pinv:
+                    conn.execute(
+                        "UPDATE invoice_headers SET extra_cost_mode=?, extra_cost_total=? WHERE invoice_kind='batch' AND invoice_number=?",
+                        (str(extra_cost_mode).strip(), int(extra_cost_total), pinv),
+                    )
             conn.execute(
                 "DELETE FROM payments WHERE ref_type='batch' AND ref_id=?",
                 (batch_id,),

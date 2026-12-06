@@ -87,10 +87,10 @@ def _format_catalog_specs(specs: dict, category: str, catalog_config: dict) -> s
 
 
 
-def _style_worksheet_professional(ws, title: str, headers: list, data_rows: list):
-    """طراحی حرفه‌ای و چشم‌نواز جدول‌های اکسل با راست‌چین کامل، رنگ‌بندی متناوب و عرض خودکار"""
+def _style_worksheet_professional(ws, title: str, headers: list, data_rows: list, is_rtl: bool = True):
+    """طراحی حرفه‌ای و چشم‌نواز جدول‌های اکسل با راست‌چین/چپ‌چین کامل، رنگ‌بندی متناوب و عرض خودکار"""
     openpyxl, Font, Alignment, PatternFill, Border, Side = _get_openpyxl()
-    ws.views.sheetView[0].rightToLeft = True
+    ws.views.sheetView[0].rightToLeft = is_rtl
     col_count = max(1, len(headers))
 
     # ردیف ۱: سربرگ اصلی
@@ -98,7 +98,7 @@ def _style_worksheet_professional(ws, title: str, headers: list, data_rows: list
     title_cell = ws.cell(1, 1, title)
     title_cell.font = Font(name="Tahoma", size=13, bold=True, color="FFFFFF")
     title_cell.fill = PatternFill("solid", fgColor="1E3A8A")
-    title_cell.alignment = Alignment(horizontal="center", vertical="center", readingOrder=2)
+    title_cell.alignment = Alignment(horizontal="center", vertical="center", readingOrder=(2 if is_rtl else 1))
     ws.row_dimensions[1].height = 32
 
     # ردیف ۲: عناوین ستون‌ها
@@ -192,8 +192,12 @@ def export_safe_inventory_excel(
     file_path: str,
     shop_name: str = "",
     included_columns=None,
+    lang: str = "",
 ):
     """Export one row per stocked shipment with configurable product/shipment fields."""
+    from utils.i18n import get_active_language, tr
+    active_lang = (lang or get_active_language() or "fa").strip().lower()
+    is_rtl = active_lang != "en"
     column_definitions = INVENTORY_EXPORT_AVAILABLE_COLUMNS
     labels = dict(column_definitions)
     if included_columns is None:
@@ -208,7 +212,7 @@ def export_safe_inventory_excel(
     if not selected_columns:
         raise ValueError("Select at least one inventory export column.")
 
-    headers = [labels[key] for key in selected_columns]
+    headers = [tr(labels[key], lang=active_lang) for key in selected_columns]
     catalog_config = db.get_product_catalog_config()
     with db.get_connection() as conn:
         rows = conn.execute("""
@@ -375,9 +379,12 @@ def export_safe_inventory_excel(
     openpyxl, Font, Alignment, PatternFill, Border, Side = _get_openpyxl()
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.title = "موجودی همکار"
-    report_title = _rtl_report_title(shop_name, "خروجی موجودی همکار")
-    _style_worksheet_professional(ws, report_title, headers, data_rows)
+    ws.title = "موجودی همکار" if is_rtl else "Partner Inventory"
+    report_title = _rtl_report_title(
+        shop_name,
+        "خروجی موجودی همکار" if is_rtl else "Partner Inventory Export",
+    )
+    _style_worksheet_professional(ws, report_title, headers, data_rows, is_rtl=is_rtl)
     wb.save(file_path)
 
 
@@ -401,7 +408,7 @@ def export_table_to_excel(
     title_cell = ws.cell(1, 1, report_title)
     title_cell.font = Font(name="Tahoma", size=13, bold=True, color="FFFFFF")
     title_cell.fill = PatternFill("solid", fgColor="1E3A8A")
-    title_cell.alignment = Alignment(horizontal="center", vertical="center", readingOrder=2)
+    title_cell.alignment = Alignment(horizontal="center", vertical="center", readingOrder=(2 if is_rtl else 1))
     ws.row_dimensions[1].height = 32
 
     start_data_row = 3
@@ -410,7 +417,7 @@ def export_table_to_excel(
         sum_cell = ws.cell(2, 1, _clean_excel_value(summary_text))
         sum_cell.font = Font(name="Tahoma", size=10, bold=True, color="1E3A8A")
         sum_cell.fill = PatternFill("solid", fgColor="DBEAFE")
-        sum_cell.alignment = Alignment(horizontal="center", vertical="center", readingOrder=2)
+        sum_cell.alignment = Alignment(horizontal="center", vertical="center", readingOrder=(2 if is_rtl else 1))
         ws.row_dimensions[2].height = 22
         start_data_row = 4
 

@@ -297,10 +297,11 @@ def cmd_verify_license(args):
             print(f"  Warning: Could not acquire local hardware fingerprint: {e}")
 
     if target_fp:
+        from database import get_live_app_version
         res = verifier.validate_license(
             envelope=envelope,
             current_hardware_fingerprint=target_fp,
-            current_app_version="5.0.1",
+            current_app_version=get_live_app_version(),
         )
         print("-" * 70)
         print(f"  Evaluation Status:  {res.status.value}")
