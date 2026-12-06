@@ -4403,6 +4403,8 @@
     "شفاف",
     "چندرنگ (RGB)"
   ],
+  "color_field_title": "رنگ‌ها:",
+  "color_button_text": "انتخاب رنگ",
   "service_types": [
     "نرم‌افزاری",
     "سخت‌افزاری"

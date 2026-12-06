@@ -407,5 +407,28 @@ def test_v515_calendar_bounds_and_ui_requirements(tmp_path, monkeypatch):
             t = btn.text().strip()
             if "چاپ" in t and "پیش" not in t and "نوع" not in t:
                 assert t in ("چاپ", "🖨️ چاپ", "چاپ / خروجی"), f"Unexpected long Print button title: {t}"
+
+        # Part 4 REQ-07الف: Bilingual language switching (fa <-> en) & widget tree direction
+        from utils.i18n import apply_language_to_widget_tree
+        assert tr("Record Sale", lang="fa") == "ثبت فروش"
+        apply_language_to_widget_tree(win, "en")
+        assert win.layoutDirection() == Qt.LeftToRight
+        apply_language_to_widget_tree(win, "fa")
+        assert win.layoutDirection() == Qt.RightToLeft
     finally:
         win.close()
+
+
+def test_v515_zero_default_taxonomy_when_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(db_mod, "get_default_taxonomy_path", lambda: str(tmp_path / "missing_taxonomy.json"))
+    empty_db = db_mod.DatabaseManager(str(tmp_path / "empty_tax.db"))
+    cfg = empty_db.get_product_catalog_config()
+    assert cfg["categories"] == []
+    assert cfg["subcategories"] == {}
+    assert cfg["attributes"] == {}
+    assert cfg["colors"] == []
+    assert cfg["service_types"] == []
+
+    tax_disk = json.loads(pathlib.Path("default_taxonomy.json").read_text(encoding="utf-8"))
+    assert "color_field_title" in tax_disk
+    assert "color_button_text" in tax_disk

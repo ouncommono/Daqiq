@@ -244,6 +244,23 @@ TRANSLATIONS_EN: Dict[str, str] = {
     "فی (تومان)": "Unit Price",
     "مبلغ کل (تومان)": "Line Total",
     "توضیحات:": "Notes:",
+    "زبان برنامه:": "Language:",
+    "موقعیت زمانی (Timezone):": "Timezone:",
+    "ساعت اینترنتی (NTP):": "Internet Time (NTP):",
+    "همگام‌سازی خودکار ساعت اینترنتی (NTP)": "Auto-sync Internet Time (NTP)",
+    "همگام‌سازی اکنون": "Sync Now",
+    "جزئیات تسویه و روش پرداخت": "Settlement & Payment Details",
+    "نقدی": "Cash",
+    "چکی": "Check",
+    "اقساطی": "Installment",
+    "ترکیبی": "Mixed",
+    "تسویه شده": "Settled",
+    "تسویه نشده": "Unsettled",
+    "تسویه ناقص": "Partial Settlement",
+    "در انتظار وصول": "Pending Clearance",
+    "در انتظار پرداخت": "Pending Payment",
+    "موعد پرداخت": "Due Today",
+    "تاخیر در پرداخت": "Overdue",
 }
 
 # Build reverse lookup (EN -> FA) for lossless switching back to Persian

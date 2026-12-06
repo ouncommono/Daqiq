@@ -4092,7 +4092,7 @@ class MainWindow(QMainWindow):
 
     def _create_table_print_button(self, table, key: str) -> QPushButton:
         btn_print = QPushButton("🖨️ چاپ")
-        btn_print.setObjectName("btnSecondary")
+        btn_print.setObjectName("btnPurple")
         btn_print.setMinimumHeight(34)
         btn_print.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         btn_print.setToolTip("پیش‌نمایش و چاپ سیاه‌وسفید A4 / A5 ردیف‌های انتخاب‌شده")

@@ -180,7 +180,12 @@ def apply_dialog_theme(dialog, is_dark=None, *, parent=None, db=None, include_me
         dialog.is_dark_theme = dark
     dialog.setAttribute(Qt.WA_StyledBackground, True)
     dialog.setAutoFillBackground(True)
-    dialog.setLayoutDirection(Qt.RightToLeft)
+    try:
+        from utils.i18n import get_active_language
+        _dlg_dir = Qt.LeftToRight if get_active_language() == "en" else Qt.RightToLeft
+    except Exception:
+        _dlg_dir = Qt.RightToLeft
+    dialog.setLayoutDirection(_dlg_dir)
     dialog.setPalette(build_theme_palette(dark))
 
     if dark:
@@ -1104,7 +1109,12 @@ class JalaliCalendarDialog(QDialog):
         super().__init__(parent)
         self.cal_format = _resolve_ancestor_calendar(parent, cal_format)
         self.setWindowTitle(_CALENDAR_TITLES.get(self.cal_format, "انتخاب تاریخ"))
-        self.setLayoutDirection(Qt.RightToLeft)
+        try:
+            from utils.i18n import get_active_language
+            _cal_dir = Qt.LeftToRight if get_active_language() == "en" else Qt.RightToLeft
+        except Exception:
+            _cal_dir = Qt.RightToLeft
+        self.setLayoutDirection(_cal_dir)
         self.setFixedSize(470, 438)
         self.selected_date = initial_date_str
 
@@ -1372,7 +1382,12 @@ class JalaliDateEdit(QWidget):
         self._explicit_calendar_format = (
             CALENDAR_LOOKUP.get(calendar_format, CALENDAR_JALALI) if calendar_format else None
         )
-        self.setLayoutDirection(Qt.RightToLeft)
+        try:
+            from utils.i18n import get_active_language
+            _dt_dir = Qt.LeftToRight if get_active_language() == "en" else Qt.RightToLeft
+        except Exception:
+            _dt_dir = Qt.RightToLeft
+        self.setLayoutDirection(_dt_dir)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(2)
@@ -2289,7 +2304,12 @@ class SettlementConfigDialog(QDialog):
         self.db = db
         self.total_amount = max(0, int(total_amount or 0))
         self.is_purchase = bool(is_purchase)
-        self.setLayoutDirection(Qt.RightToLeft)
+        try:
+            from utils.i18n import get_active_language
+            _st_dir = Qt.LeftToRight if get_active_language() == "en" else Qt.RightToLeft
+        except Exception:
+            _st_dir = Qt.RightToLeft
+        self.setLayoutDirection(_st_dir)
         self.setWindowTitle("جزئیات تسویه و روش پرداخت")
         self.setMinimumWidth(680)
         self.setMinimumHeight(520)
