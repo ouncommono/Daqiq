@@ -358,7 +358,7 @@ def test_v501_req06_purchase_installments_and_subtabs(tmp_path, monkeypatch, qap
         assert win.customers_subtabs.count() == 2
         assert win.employees_subtabs.count() == 2
         assert win.settings_subtabs.count() == 5
-        assert win.chk_batch_inst_first_paid.isChecked() is True
+        assert hasattr(win, "btn_batch_settlement_dlg") and not hasattr(win, "chk_batch_inst_first_paid")
     finally:
         win.close()
         qapp.processEvents()

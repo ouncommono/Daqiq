@@ -411,10 +411,9 @@ def test_v503_ui_forms_sidebar_cart_edit_and_security_guards(qapp, tmp_path, mon
                 assert btn.text().startswith("\u200f")
         assert win.btn_renew_banner.minimumWidth() >= 144 and win.btn_renew_banner.width() >= 144
 
-        # REQ-11: Installment defaults = 4 across Sale / Purchase / Service
-        assert win.sp_inst_count.value() == 4
-        assert win.sp_batch_inst_count.value() == 4
-        assert win.sp_srv_inst_count.value() == 4
+        # REQ-11 / v5.1.5 REQ-01چ: Old inline installment boxes deleted; SettlementConfigDialog handles installments
+        assert hasattr(win, "btn_sale_settlement_dlg") and hasattr(win, "btn_batch_settlement_dlg") and hasattr(win, "btn_srv_settlement_dlg")
+        assert not hasattr(win, "sp_inst_count") and not hasattr(win, "sp_batch_inst_count") and not hasattr(win, "sp_srv_inst_count")
 
         # REQ-04 / REQ-05: Proforma settlement controls & 3-mode extra cost hidden at 0
         assert hasattr(win, "cb_pf_status")

@@ -11574,8 +11574,8 @@ class MainWindow(QMainWindow):
         self.tbl_supplier_batches.setMinimumHeight(220)
         v_sb.addWidget(self.tbl_supplier_batches)
         sb_bar = QHBoxLayout()
-        self.btn_print_sup_batches = QPushButton("🖨️ چاپ فاکتورهای تأمین‌کننده")
-        self.btn_print_sup_batches.setObjectName("btnSecondary")
+        self.btn_print_sup_batches = QPushButton("🖨️ چاپ")
+        self.btn_print_sup_batches.setObjectName("btnPurple")
         self.btn_print_sup_batches.clicked.connect(
             lambda: self._print_detail_table(
                 self.tbl_supplier_batches,
@@ -12096,8 +12096,8 @@ class MainWindow(QMainWindow):
         self.tbl_cust_sales.setMinimumHeight(220)
         v_sales.addWidget(self.tbl_cust_sales)
         cs_bar = QHBoxLayout()
-        self.btn_print_cust_sales = QPushButton("🖨️ چاپ فاکتورهای مشتری")
-        self.btn_print_cust_sales.setObjectName("btnSecondary")
+        self.btn_print_cust_sales = QPushButton("🖨️ چاپ")
+        self.btn_print_cust_sales.setObjectName("btnPurple")
         self.btn_print_cust_sales.clicked.connect(
             lambda: self._print_detail_table(
                 self.tbl_cust_sales,
@@ -12770,8 +12770,8 @@ class MainWindow(QMainWindow):
         btn_chart_png = QPushButton("🖼️ ذخیره تصویر PNG")
         btn_chart_png.setObjectName("btnSecondary")
         btn_chart_png.clicked.connect(self._export_chart_png)
-        btn_chart_print = QPushButton("🖨️ چاپ / خروجی Word")
-        btn_chart_print.setObjectName("btnSuccess")
+        btn_chart_print = QPushButton("🖨️ چاپ")
+        btn_chart_print.setObjectName("btnPurple")
         btn_chart_print.clicked.connect(self._print_current_chart_report)
         chart_btns.addWidget(btn_chart_refresh)
         chart_btns.addWidget(btn_chart_png)

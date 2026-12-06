@@ -290,5 +290,11 @@ def test_v515_calendar_bounds_and_ui_requirements(tmp_path, monkeypatch):
         for cols in main_mod.REPORT_AVAILABLE_COLUMNS.values():
             for c in cols:
                 assert "(+)" not in c and "(-)" not in c
+
+        # Part 4 REQ-07ث: Every Print button title is strictly 'چاپ' / '🖨️ چاپ'
+        for btn in win.findChildren(QPushButton):
+            t = btn.text().strip()
+            if "چاپ" in t and "پیش" not in t and "نوع" not in t:
+                assert t in ("چاپ", "🖨️ چاپ", "چاپ / خروجی"), f"Unexpected long Print button title: {t}"
     finally:
         win.close()

@@ -730,6 +730,12 @@ class LicenseDialog(QDialog):
         self.lbl_key_fp.setToolTip("برای کپی کردن شناسه امنیتی برنامه کلیک کنید")
         self.lbl_key_fp.mousePressEvent = self._copy_key_fingerprint
         main_layout.addWidget(self.lbl_key_fp)
+        try:
+            from utils.i18n import apply_language_to_widget_tree, get_active_language
+            if get_active_language() == "en":
+                apply_language_to_widget_tree(self, "en")
+        except Exception:
+            pass
 
     def _sync_header_symmetry(self):
         """Match left and right header column widths so title remains centered."""
