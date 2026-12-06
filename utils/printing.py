@@ -1657,6 +1657,16 @@ def export_spec_to_docx(
     usable_w_mm = max(80.0, float(w_mm) - 18.0)
 
     is_rtl = str(getattr(spec, "language", "fa") or "fa").strip().lower() != "en"
+    body_font = "B Nazanin" if is_rtl else "Segoe UI"
+    head_font = "B Titr" if is_rtl else "Segoe UI"
+    phone_lbl = "تلفن" if is_rtl else "Phone"
+    print_date_lbl = "تاریخ چاپ" if is_rtl else "Print Date"
+    notes_lbl = "توضیحات" if is_rtl else "Notes"
+
+    def _p_dir(p):
+        if is_rtl:
+            _set_paragraph_rtl(p)
+
     # Header band matching PDF (.header-box: outer 1.5px border, no inner cell borders; .doc-title: boxed #EFEFEF)
     hdr_tbl = doc.add_table(rows=1, cols=3)
     _set_table_rtl_and_borders(hdr_tbl, rtl=is_rtl)
@@ -1687,14 +1697,14 @@ def export_spec_to_docx(
     c1.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
     c2.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
     p0 = c0.paragraphs[0]
-    _set_paragraph_rtl(p0)
+    _p_dir(p0)
     p0.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    _write_docx_runs_with_date_isolation(p0, spec.shop_name, font_name="B Titr", size_pt=head_pt, bold=True)
+    _write_docx_runs_with_date_isolation(p0, spec.shop_name, font_name=head_font, size_pt=head_pt, bold=True)
     if spec.shop_phone:
         p0_sub = c0.add_paragraph()
-        _set_paragraph_rtl(p0_sub)
+        _p_dir(p0_sub)
         p0_sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        _write_docx_runs_with_date_isolation(p0_sub, f"تلفن: {spec.shop_phone}", font_name="B Nazanin", size_pt=meta_pt, bold=True)
+        _write_docx_runs_with_date_isolation(p0_sub, f"{phone_lbl}: {spec.shop_phone}", font_name=body_font, size_pt=meta_pt, bold=True)
 
     _shade_cell(c1, "EFEFEF")
     c1_tcPr = c1._tc.get_or_add_tcPr()
@@ -1709,20 +1719,20 @@ def export_spec_to_docx(
         )
     )
     p1 = c1.paragraphs[0]
-    _set_paragraph_rtl(p1)
+    _p_dir(p1)
     p1.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    _write_docx_runs_with_date_isolation(p1, spec.title, font_name="B Titr", size_pt=head_pt, bold=True)
+    _write_docx_runs_with_date_isolation(p1, spec.title, font_name=head_font, size_pt=head_pt, bold=True)
 
     p2 = c2.paragraphs[0]
-    _set_paragraph_rtl(p2)
+    _p_dir(p2)
     p2.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    _write_docx_runs_with_date_isolation(p2, f"تاریخ چاپ: {spec.print_time or '-'}", font_name="B Nazanin", size_pt=meta_pt, bold=True)
+    _write_docx_runs_with_date_isolation(p2, f"{print_date_lbl}: {spec.print_time or '-'}", font_name=body_font, size_pt=meta_pt, bold=True)
 
     # Metadata strip
     if spec.meta_pairs:
         _add_gap(4.0)
         m_tbl = doc.add_table(rows=1, cols=len(spec.meta_pairs))
-        _set_table_rtl_and_borders(m_tbl)
+        _set_table_rtl_and_borders(m_tbl, rtl=is_rtl)
         meta_pct = 100.0 / max(1, len(spec.meta_pairs))
         _apply_table_col_grid(m_tbl, usable_w_mm, [meta_pct] * len(spec.meta_pairs))
         for idx, (mk, mv) in enumerate(spec.meta_pairs):
@@ -1732,14 +1742,14 @@ def export_spec_to_docx(
             cell.width = Mm(usable_w_mm * meta_pct / 100.0)
             _shade_cell(cell, "FAFAFA")
             p = cell.paragraphs[0]
-            _set_paragraph_rtl(p)
+            _p_dir(p)
             p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            _write_docx_runs_with_date_isolation(p, f"{mk}: {mv}", font_name="B Nazanin", size_pt=meta_pt, bold=True)
+            _write_docx_runs_with_date_isolation(p, f"{mk}: {mv}", font_name=body_font, size_pt=meta_pt, bold=True)
 
     # Chart snapshot if present
     if spec.chart_png_bytes:
         cp = doc.add_paragraph()
-        _set_paragraph_rtl(cp)
+        _p_dir(cp)
         cp.alignment = WD_ALIGN_PARAGRAPH.CENTER
         cp.add_run().add_picture(io.BytesIO(spec.chart_png_bytes), width=Mm(max(90, w_mm - 26)))
 
@@ -1747,7 +1757,7 @@ def export_spec_to_docx(
     if spec.headers:
         _add_gap(4.0)
         tbl = doc.add_table(rows=1 + len(spec.rows), cols=len(spec.headers))
-        _set_table_rtl_and_borders(tbl)
+        _set_table_rtl_and_borders(tbl, rtl=is_rtl)
         equal_pct = 100.0 / max(1, len(spec.headers))
         grid_pcts = [
             float(spec.col_widths_pct[i]) if (spec.col_widths_pct and i < len(spec.col_widths_pct)) else equal_pct
@@ -1767,9 +1777,9 @@ def export_spec_to_docx(
             cell.width = Mm(usable_w_mm * pct / 100.0)
             _shade_cell(cell, "EFEFEF")
             p = cell.paragraphs[0]
-            _set_paragraph_rtl(p)
+            _p_dir(p)
             p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            _write_docx_runs_with_date_isolation(p, str(h_text), font_name="B Titr", size_pt=body_pt, bold=True)
+            _write_docx_runs_with_date_isolation(p, str(h_text), font_name=head_font, size_pt=body_pt, bold=True)
 
         for r_idx, row_vals in enumerate(spec.rows, 1):
             row_obj = tbl.rows[r_idx]
@@ -1786,9 +1796,9 @@ def export_spec_to_docx(
                 if r_idx % 2 == 0:
                     _shade_cell(cell, "FAFAFA")
                 p = cell.paragraphs[0]
-                _set_paragraph_rtl(p)
+                _p_dir(p)
                 p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                _write_docx_runs_with_date_isolation(p, str(val), font_name="B Nazanin", size_pt=body_pt, bold=True)
+                _write_docx_runs_with_date_isolation(p, str(val), font_name=body_font, size_pt=body_pt, bold=True)
 
     # Summary block
     if spec.summary_pairs:
@@ -1796,8 +1806,8 @@ def export_spec_to_docx(
         sp_p.paragraph_format.space_before = Pt(4)
         sp_p.paragraph_format.space_after = Pt(2)
         s_tbl = doc.add_table(rows=len(spec.summary_pairs), cols=2)
-        _set_table_rtl_and_borders(s_tbl, width_pct=3100)
-        s_tbl.alignment = WD_TABLE_ALIGNMENT.LEFT
+        _set_table_rtl_and_borders(s_tbl, width_pct=3100, rtl=is_rtl)
+        s_tbl.alignment = WD_TABLE_ALIGNMENT.LEFT if is_rtl else WD_TABLE_ALIGNMENT.RIGHT
         s_w_mm = usable_w_mm * 0.62
         _apply_table_col_grid(s_tbl, s_w_mm, [48.0, 52.0])
         for idx, (sk, sv) in enumerate(spec.summary_pairs):
@@ -1812,27 +1822,27 @@ def export_spec_to_docx(
             vc.width = Mm(s_w_mm * 0.52)
             _shade_cell(lc, "EFEFEF")
             lp = lc.paragraphs[0]
-            _set_paragraph_rtl(lp)
+            _p_dir(lp)
             lp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            _write_docx_runs_with_date_isolation(lp, sk, font_name="B Nazanin", size_pt=body_pt, bold=True)
+            _write_docx_runs_with_date_isolation(lp, sk, font_name=body_font, size_pt=body_pt, bold=True)
             vp = vc.paragraphs[0]
-            _set_paragraph_rtl(vp)
+            _p_dir(vp)
             vp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            _write_docx_runs_with_date_isolation(vp, sv, font_name="B Nazanin", size_pt=body_pt, bold=True)
+            _write_docx_runs_with_date_isolation(vp, sv, font_name=body_font, size_pt=body_pt, bold=True)
 
     if spec.notes:
         _add_gap(4.0)
         n_tbl = doc.add_table(rows=1, cols=1)
-        _set_table_rtl_and_borders(n_tbl)
+        _set_table_rtl_and_borders(n_tbl, rtl=is_rtl)
         _apply_table_col_grid(n_tbl, usable_w_mm, [100.0])
         nc = n_tbl.rows[0].cells[0]
         _set_cell_pct_width(nc, 100.0)
         nc.width = Mm(usable_w_mm)
         _shade_cell(nc, "FAFAFA")
         np = nc.paragraphs[0]
-        _set_paragraph_rtl(np)
-        np.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-        _write_docx_runs_with_date_isolation(np, f"توضیحات: {spec.notes}", font_name="B Nazanin", size_pt=meta_pt, bold=True)
+        _p_dir(np)
+        np.alignment = WD_ALIGN_PARAGRAPH.RIGHT if is_rtl else WD_ALIGN_PARAGRAPH.LEFT
+        _write_docx_runs_with_date_isolation(np, f"{notes_lbl}: {spec.notes}", font_name=body_font, size_pt=meta_pt, bold=True)
 
     if spec.signatures:
         sig_p = doc.add_paragraph()
@@ -1867,22 +1877,22 @@ def export_spec_to_docx(
             _set_cell_pct_width(cell, 50.0)
             cell.width = Mm(usable_w_mm * 0.50)
             p = cell.paragraphs[0]
-            _set_paragraph_rtl(p)
+            _p_dir(p)
             p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            _format_persian_run(p.add_run(f"{s_lbl}\n\n"), font_name="B Nazanin", size_pt=body_pt, bold=True)
+            _format_persian_run(p.add_run(f"{s_lbl}\n\n"), font_name=body_font, size_pt=body_pt, bold=True)
 
     # Word page number footer
     ftr = sec.footer
     fp = ftr.paragraphs[0]
-    _set_paragraph_rtl(fp)
+    _p_dir(fp)
     fp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    _format_persian_run(fp.add_run("صفحه "), font_name="B Nazanin", size_pt=8.5, bold=True)
+    _format_persian_run(fp.add_run("صفحه " if is_rtl else "Page "), font_name=body_font, size_pt=8.5, bold=True)
     r_pg = fp.add_run()
-    _format_persian_run(r_pg, font_name="B Nazanin", size_pt=8.5, bold=True)
+    _format_persian_run(r_pg, font_name=body_font, size_pt=8.5, bold=True)
     _add_page_number_field(r_pg)
-    _format_persian_run(fp.add_run(" از "), font_name="B Nazanin", size_pt=8.5, bold=True)
+    _format_persian_run(fp.add_run(" از " if is_rtl else " of "), font_name=body_font, size_pt=8.5, bold=True)
     r_num = fp.add_run()
-    _format_persian_run(r_num, font_name="B Nazanin", size_pt=8.5, bold=True)
+    _format_persian_run(r_num, font_name=body_font, size_pt=8.5, bold=True)
     _add_numpages_field(r_num)
 
     out_path = os.path.abspath(docx_path)

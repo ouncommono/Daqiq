@@ -518,9 +518,9 @@ def test_v500_ui_layout_forms_colors_reports_and_entitlements(qapp, tmp_path, mo
         assert win.ed_sale_customer.text() == ""
         assert win.dt_sale_date.y() < win.ed_war_company.y()
         assert win.dt_sale_date.y() < win.dt_war_start.y()
-        assert win.cb_sale_subtype.findText("تسویه اقساطی") >= 0
-        assert win.chk_inst_first_paid.isChecked() is True
-        assert win.dt_inst_start.get_date() == win.get_today_date_str()
+        assert hasattr(win, "btn_sale_settlement_dlg") and win.cb_sale_status.count() == 2
+        assert not hasattr(win, "chk_inst_first_paid")
+        assert not hasattr(win, "dt_inst_start")
         win._clear_sale_form()
         assert win.cb_sale_prod.count() >= 1 and win.cb_sale_prod.currentIndex() == 0
         assert win.cb_sale_batch.count() >= 1 and win.cb_sale_batch.currentIndex() == -1

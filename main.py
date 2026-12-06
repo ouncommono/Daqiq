@@ -2053,7 +2053,6 @@ class MainWindow(QMainWindow):
             "dt_upg_date",
             "dt_rep_from",
             "dt_rep_to",
-            "dt_inst_start",
             "dt_inst_pay_date",
             "dt_chart_from",
             "dt_chart_to",
@@ -5536,84 +5535,98 @@ class MainWindow(QMainWindow):
             cancel_btn.setVisible(show_actions)
         return keep_idx
 
+    def _get_settlement_meta(self, kind: str) -> dict:
+        store = getattr(self, "_settlement_dialog_meta", None)
+        if store is None:
+            store = {}
+            self._settlement_dialog_meta = store
+        return dict(store.get(kind) or {})
+
+    def _set_settlement_meta(self, kind: str, detail: dict):
+        store = getattr(self, "_settlement_dialog_meta", None)
+        if store is None:
+            store = {}
+            self._settlement_dialog_meta = store
+        if not detail:
+            store[kind] = {}
+            return
+        pt = str(detail.get("payment_type") or "cash").strip().lower()
+        sub_lbl = str(detail.get("settlement_subtype") or "").strip()
+        if not sub_lbl:
+            sub_lbl = "اقساطی" if pt == "installment" else ("چکی" if pt == "check" else "نقدی")
+        inst_plan = detail.get("installment_plan")
+        if not isinstance(inst_plan, dict) and pt == "installment":
+            inst_plan = {
+                "down_payment": int(detail.get("paid_amount") or 0),
+                "count": max(1, int(detail.get("installment_count") or 4)),
+                "interval_days": max(1, int(detail.get("installment_interval_days") or 30)),
+                "start_due_date": str(detail.get("installment_start_due") or self.get_today_date_str()),
+                "cal_type": self.get_active_calendar(),
+                "first_installment_paid": bool(int(detail.get("first_installment_paid") or 0)),
+            }
+        store[kind] = {
+            "settlement_status": str(detail.get("settlement_status") or "تسویه شده"),
+            "settlement_subtype": sub_lbl,
+            "payment_type": pt,
+            "paid_amount": int(detail.get("paid_amount") or 0),
+            "cash_due_date": str(detail.get("cash_due_date") or ""),
+            "cash_finalized": bool(detail.get("cash_finalized", True)),
+            "check_due_date": str(detail.get("check_due_date") or ""),
+            "check_status": str(detail.get("check_status") or ("pending" if pt == "check" else "")),
+            "checks": list(detail.get("checks") or []),
+            "installment_plan": inst_plan,
+            "split_breakdown": dict(detail.get("split_breakdown") or {}),
+            "mixed_components": list(detail.get("mixed_components") or []),
+            "variance_choice": str(detail.get("variance_choice") or ""),
+        }
+
     def _open_settlement_dialog(self, kind: str, *, exec_dialog: bool = True):
         """Open dedicated Settlement & Paid-Amount pop-up dialog uniformly for batch/sale/pf/srv."""
         spec_map = {
             "batch": {
                 "total_fn": self._batch_cart_grand_total,
                 "cb_status": getattr(self, "cb_batch_status", None),
-                "cb_subtype": getattr(self, "cb_batch_subtype", None),
                 "pr_paid": getattr(self, "pr_batch_paid", None),
-                "dt_chk": getattr(self, "dt_batch_chk_due", None),
-                "cb_chk": getattr(self, "cb_batch_chk_status", None),
-                "sp_cnt": getattr(self, "sp_batch_inst_count", None),
-                "sp_int": getattr(self, "sp_batch_inst_interval", None),
-                "dt_start": getattr(self, "dt_batch_inst_start", None),
-                "chk_first": getattr(self, "chk_batch_inst_first_paid", None),
                 "is_purchase": True,
             },
             "sale": {
                 "total_fn": self._sale_cart_grand_total,
                 "cb_status": getattr(self, "cb_sale_status", None),
-                "cb_subtype": getattr(self, "cb_sale_subtype", None),
                 "pr_paid": getattr(self, "pr_sale_paid", None),
-                "dt_chk": getattr(self, "dt_sale_chk_due", None),
-                "cb_chk": getattr(self, "cb_sale_chk_status", None),
-                "sp_cnt": getattr(self, "sp_inst_count", None),
-                "sp_int": getattr(self, "sp_inst_interval", None),
-                "dt_start": getattr(self, "dt_inst_start", None),
-                "chk_first": getattr(self, "chk_inst_first_paid", None),
                 "is_purchase": False,
             },
             "pf": {
                 "total_fn": self._pf_cart_grand_total,
                 "cb_status": getattr(self, "cb_pf_status", None),
-                "cb_subtype": getattr(self, "cb_pf_subtype", None),
                 "pr_paid": getattr(self, "pr_pf_paid", None),
-                "dt_chk": getattr(self, "dt_pf_chk_due", None),
-                "cb_chk": None,
-                "sp_cnt": getattr(self, "sp_pf_inst_count", None),
-                "sp_int": getattr(self, "sp_pf_inst_interval", None),
-                "dt_start": getattr(self, "dt_pf_inst_start", None),
-                "chk_first": getattr(self, "chk_pf_inst_first_paid", None),
                 "is_purchase": False,
             },
             "srv": {
                 "total_fn": self._srv_cart_fee_total,
                 "cb_status": getattr(self, "cb_srv_status", None),
-                "cb_subtype": getattr(self, "cb_srv_subtype", None),
                 "pr_paid": getattr(self, "pr_srv_paid", None),
-                "dt_chk": getattr(self, "dt_srv_chk_due", None),
-                "cb_chk": getattr(self, "cb_srv_chk_status", None),
-                "sp_cnt": getattr(self, "sp_srv_inst_count", None),
-                "sp_int": getattr(self, "sp_srv_inst_interval", None),
-                "dt_start": getattr(self, "dt_srv_inst_start", None),
-                "chk_first": getattr(self, "chk_srv_inst_first_paid", None),
                 "is_purchase": False,
             },
         }
         cfg = spec_map.get(kind)
         if not cfg:
             return None
-        meta_store = getattr(self, "_settlement_dialog_meta", None)
-        if meta_store is None:
-            meta_store = {}
-            self._settlement_dialog_meta = meta_store
-        prev_meta = meta_store.get(kind, {})
+        prev_meta = self._get_settlement_meta(kind)
+        inst_plan = prev_meta.get("installment_plan") if isinstance(prev_meta.get("installment_plan"), dict) else {}
         dlg = SettlementConfigDialog(
             self.db,
             total_amount=int(cfg["total_fn"]() or 0),
             settlement_status=(cfg["cb_status"].currentText() if cfg["cb_status"] else "تسویه شده"),
-            settlement_subtype=(prev_meta.get("settlement_subtype") or (cfg["cb_subtype"].currentText() if cfg["cb_subtype"] else "نقدی")),
+            settlement_subtype=prev_meta.get("settlement_subtype", "نقدی"),
             paid_amount=(cfg["pr_paid"].get_value() if cfg["pr_paid"] else 0),
             cash_due_date=prev_meta.get("cash_due_date", ""),
             cash_finalized=prev_meta.get("cash_finalized", True),
-            check_due_date=(cfg["dt_chk"].get_date() if cfg["dt_chk"] else ""),
-            check_status=(cfg["cb_chk"].currentData() if cfg["cb_chk"] else "pending"),
-            installment_count=(int(cfg["sp_cnt"].value()) if cfg["sp_cnt"] else 4),
-            installment_interval=(int(cfg["sp_int"].value()) if cfg["sp_int"] else 30),
-            installment_start=(cfg["dt_start"].get_date() if cfg["dt_start"] else ""),
-            first_installment_paid=(bool(cfg["chk_first"].isChecked()) if cfg["chk_first"] else True),
+            check_due_date=prev_meta.get("check_due_date", ""),
+            check_status=prev_meta.get("check_status", "pending"),
+            installment_count=max(1, int(inst_plan.get("count") or 4)),
+            installment_interval=max(1, int(inst_plan.get("interval_days") or 30)),
+            installment_start=str(inst_plan.get("start_due_date") or ""),
+            first_installment_paid=bool(inst_plan.get("first_installment_paid", True)),
             checks_list=prev_meta.get("checks"),
             split_breakdown=prev_meta.get("split_breakdown"),
             mixed_components=prev_meta.get("mixed_components"),
@@ -5633,31 +5646,14 @@ class MainWindow(QMainWindow):
         self._settlement_dialog_meta[kind] = dict(res)
         if cfg is None:
             return
-        st_lbl = str(res.get("settlement_status") or "تسویه‌شده")
-        sub_lbl = str(res.get("settlement_subtype") or "تسویه نقدی")
-        ui_sub = "تسویه اقساطی" if "اقساط" in sub_lbl else ("تسویه چکی" if "چک" in sub_lbl else "تسویه نقدی")
+        st_lbl = str(res.get("settlement_status") or "تسویه شده")
+        ui_combo_lbl = "تسویه نشده" if st_lbl.replace("\u200c", " ").strip() == "تسویه نشده" else "تسویه شده"
         if cfg["cb_status"] is not None:
-            cfg["cb_status"].setCurrentText(st_lbl)
-        if cfg["cb_subtype"] is not None and not st_lbl.startswith("تسویه‌نشده"):
-            cfg["cb_subtype"].setCurrentText(ui_sub)
+            cfg["cb_status"].blockSignals(True)
+            cfg["cb_status"].setCurrentText(ui_combo_lbl)
+            cfg["cb_status"].blockSignals(False)
         if cfg["pr_paid"] is not None:
             cfg["pr_paid"].set_value(int(res.get("paid_amount") or 0))
-        if cfg["dt_chk"] is not None and res.get("check_due_date"):
-            cfg["dt_chk"].set_date(str(res["check_due_date"]))
-        if cfg["cb_chk"] is not None and res.get("check_status"):
-            idx_c = cfg["cb_chk"].findData(res["check_status"])
-            if idx_c >= 0:
-                cfg["cb_chk"].setCurrentIndex(idx_c)
-        inst_plan = res.get("installment_plan")
-        if isinstance(inst_plan, dict):
-            if cfg["sp_cnt"] is not None:
-                cfg["sp_cnt"].setValue(max(1, int(inst_plan.get("count") or 4)))
-            if cfg["sp_int"] is not None:
-                cfg["sp_int"].setValue(max(1, int(inst_plan.get("interval_days") or 30)))
-            if cfg["dt_start"] is not None and inst_plan.get("start_due_date"):
-                cfg["dt_start"].set_date(str(inst_plan["start_due_date"]))
-            if cfg["chk_first"] is not None:
-                cfg["chk_first"].setChecked(bool(inst_plan.get("first_installment_paid")))
         self._mark_cart_dirty(kind)
 
     def _set_cart_dirty_state(self, kind: str, dirty: bool):
@@ -5896,56 +5892,6 @@ class MainWindow(QMainWindow):
         self.cb_batch_status.addItems(["تسویه شده", "تسویه نشده"])
         self.cb_batch_status.currentTextChanged.connect(self._on_batch_status_changed)
 
-        self.cb_batch_subtype = QComboBox()
-        self.cb_batch_subtype.addItems(["تسویه نقدی", "تسویه چکی", "تسویه اقساطی"])
-        self.cb_batch_subtype.setVisible(False)
-        self.cb_batch_subtype.currentTextChanged.connect(self._on_batch_subtype_changed)
-
-        self.batch_check_panel = QWidget()
-        b_chk_l = QHBoxLayout(self.batch_check_panel)
-        b_chk_l.setContentsMargins(0, 2, 0, 2)
-        b_chk_l.setSpacing(8)
-        self.dt_batch_chk_due = JalaliDateEdit(default_today=True)
-        self.cb_batch_chk_status = QComboBox()
-        for lbl_st, code_st in (("در انتظار وصول", "pending"), ("وصول شده", "cleared"), ("برگشتی", "bounced")):
-            self.cb_batch_chk_status.addItem(lbl_st, code_st)
-        b_chk_l.addWidget(QLabel("تاریخ سررسید چک:"))
-        b_chk_l.addWidget(self.dt_batch_chk_due)
-        b_chk_l.addWidget(QLabel("وضعیت چک:"))
-        b_chk_l.addWidget(self.cb_batch_chk_status)
-        b_chk_l.addStretch(1)
-        self.batch_check_panel.setVisible(False)
-
-        self.batch_inst_plan_box = QWidget()
-        bi_l = QHBoxLayout(self.batch_inst_plan_box)
-        bi_l.setContentsMargins(0, 2, 0, 2)
-        bi_l.setSpacing(8)
-        self.sp_batch_inst_count = QSpinBox()
-        self.sp_batch_inst_count.setRange(1, 60)
-        self.sp_batch_inst_count.setValue(4)
-        self.sp_batch_inst_count.valueChanged.connect(self._update_batch_installment_preview)
-        self.sp_batch_inst_interval = QSpinBox()
-        self.sp_batch_inst_interval.setRange(1, 365)
-        self.sp_batch_inst_interval.setValue(30)
-        self.sp_batch_inst_interval.valueChanged.connect(self._update_batch_installment_preview)
-        self.dt_batch_inst_start = JalaliDateEdit(default_today=True)
-        self.dt_batch_inst_start.dateChanged.connect(self._update_batch_installment_preview)
-        self.chk_batch_inst_first_paid = QCheckBox("قسط اول هنگام ثبت پرداخت شد")
-        self.chk_batch_inst_first_paid.setChecked(True)
-        self.chk_batch_inst_first_paid.toggled.connect(self._update_batch_installment_preview)
-        self.pr_batch_paid.valueChanged.connect(self._update_batch_installment_preview)
-        self.lbl_batch_inst_preview = QLabel("")
-        self.lbl_batch_inst_preview.setObjectName("settingsHint")
-        bi_l.addWidget(QLabel("تعداد اقساط:"))
-        bi_l.addWidget(self.sp_batch_inst_count)
-        bi_l.addWidget(QLabel("فاصله (روز):"))
-        bi_l.addWidget(self.sp_batch_inst_interval)
-        bi_l.addWidget(QLabel("سررسید قسط اول:"))
-        bi_l.addWidget(self.dt_batch_inst_start)
-        bi_l.addWidget(self.chk_batch_inst_first_paid)
-        bi_l.addWidget(self.lbl_batch_inst_preview, 1)
-        self.batch_inst_plan_box.setVisible(False)
-
         self._batch_cart_items = []
         self._editing_batch_cart_idx = None
         self.batch_cart_box = QGroupBox("اقلام افزوده‌شده به فاکتور خرید فعلی")
@@ -6052,11 +5998,9 @@ class MainWindow(QMainWindow):
 
         grid.addWidget(QLabel("مشخصات فنی / توضیحات:"), 5, 0)
         grid.addWidget(self.ed_batch_serial, 5, 1, 1, 5)
-        grid.addWidget(self.batch_check_panel, 6, 0, 1, 6)
-        grid.addWidget(self.batch_inst_plan_box, 7, 0, 1, 6)
         self.lbl_batch_diff_summary = QLabel("مبلغ کل فاکتور خرید: 0 تومان   |   تخفیف / تشدید: 0 تومان")
         self.lbl_batch_diff_summary.setObjectName("saleSummary")
-        grid.addWidget(self.lbl_batch_diff_summary, 8, 0, 1, 6)
+        grid.addWidget(self.lbl_batch_diff_summary, 6, 0, 1, 6)
         self.pr_batch_paid.valueChanged.connect(self._recalc_batch_live_summary)
 
         layout.addWidget(gb)
@@ -6264,22 +6208,7 @@ class MainWindow(QMainWindow):
         self.pr_batch_suggest.set_value(0)
         self.pr_batch_paid.set_value(0)
         self.cb_batch_status.setCurrentIndex(0)
-        if hasattr(self, "cb_batch_subtype"):
-            self.cb_batch_subtype.setCurrentIndex(0)
-        if hasattr(self, "batch_check_panel"):
-            self.batch_check_panel.setVisible(False)
-        if hasattr(self, "dt_batch_chk_due"):
-            self.dt_batch_chk_due.set_date(self.get_today_date_str())
-        if hasattr(self, "cb_batch_chk_status"):
-            self.cb_batch_chk_status.setCurrentIndex(0)
-        if hasattr(self, "batch_inst_plan_box"):
-            self.batch_inst_plan_box.setVisible(False)
-        if hasattr(self, "sp_batch_inst_count"):
-            self.sp_batch_inst_count.setValue(4)
-        if hasattr(self, "chk_batch_inst_first_paid"):
-            self.chk_batch_inst_first_paid.setChecked(True)
-        if hasattr(self, "dt_batch_inst_start"):
-            self.dt_batch_inst_start.set_date(self.get_today_date_str())
+        self._set_settlement_meta("batch", {})
         # REQ-01: Do NOT wipe self._batch_cart_items when user clicks «پاک کردن فرم»
         self._refresh_batch_cart_ui()
         self._populate_color_checklist(
@@ -6489,62 +6418,15 @@ class MainWindow(QMainWindow):
                 self._batch_cart_items.pop(row_idx)
         self._refresh_batch_cart_ui()
 
-    def _on_batch_subtype_changed(self, subtype_text):
-        st_clean = self.cb_batch_status.currentText().strip()
-        sub = str(subtype_text or "").strip()
-        active = not st_clean.startswith("تسویه‌نشده")
-        is_chk = active and sub == "تسویه چکی"
-        is_inst = active and sub == "تسویه اقساطی"
-        if is_inst and not self._require_license_feature("supplier_installments"):
-            self.cb_batch_subtype.blockSignals(True)
-            self.cb_batch_subtype.setCurrentIndex(0)
-            self.cb_batch_subtype.blockSignals(False)
-            is_inst = False
-        if hasattr(self, "batch_check_panel"):
-            self.batch_check_panel.setVisible(False)
-        if hasattr(self, "batch_inst_plan_box"):
-            self.batch_inst_plan_box.setVisible(False)
-        if is_inst:
-            self._update_batch_installment_preview()
-
-    def _update_batch_installment_preview(self, *_):
-        if (
-            not hasattr(self, "cb_batch_status")
-            or self.cb_batch_status.currentText().strip().startswith("تسویه‌نشده")
-            or self.cb_batch_subtype.currentText().strip() != "تسویه اقساطی"
-        ):
-            return
-        total_bill = self._batch_cart_grand_total()
-        down = min(total_bill, self.pr_batch_paid.get_value())
-        financed = max(0, total_bill - down)
-        cnt = max(1, int(self.sp_batch_inst_count.value()))
-        base_amt, rem = divmod(financed, cnt)
-        last_amt = base_amt + rem
-        first_paid = hasattr(self, "chk_batch_inst_first_paid") and self.chk_batch_inst_first_paid.isChecked()
-        first_note = " (قسط اول پرداخت‌شده)" if first_paid and financed > 0 else ""
-        if financed <= 0:
-            self.lbl_batch_inst_preview.setText("باقی‌مانده‌ای برای تقسیط وجود ندارد.")
-        elif rem == 0:
-            self.lbl_batch_inst_preview.setText(f"مبلغ تقسیط: {financed:,} ت | {cnt} قسط × {base_amt:,} ت{first_note}")
-        else:
-            self.lbl_batch_inst_preview.setText(
-                f"مبلغ تقسیط: {financed:,} ت | {cnt - 1} قسط {base_amt:,} ت + قسط آخر {last_amt:,} ت{first_note}"
-            )
-
     def _on_batch_status_changed(self, st):
         st_clean = str(st or "").strip().replace("\u200c", " ")
         is_unsettled = st_clean == "تسویه نشده"
-        if hasattr(self, "cb_batch_subtype"):
-            self.cb_batch_subtype.setVisible(False)
-            if is_unsettled:
-                self.cb_batch_subtype.blockSignals(True)
-                self.cb_batch_subtype.setCurrentIndex(0)
-                self.cb_batch_subtype.blockSignals(False)
         tot = self._batch_cart_grand_total()
         if st_clean == "تسویه شده":
             self.pr_batch_paid.set_value(tot)
         elif is_unsettled:
             self.pr_batch_paid.set_value(0)
+            self._set_settlement_meta("batch", {})
         self._recalc_batch_live_summary()
 
     def _recalc_batch_suggested(self):
@@ -6584,10 +6466,8 @@ class MainWindow(QMainWindow):
             return
         if st.startswith("تسویه‌شده"):
             self.pr_batch_paid.set_value(self._batch_cart_grand_total())
-        elif st.startswith("تسویه‌نشده"):
+        elif st.startswith("تسویه‌نشده") or st.replace("\u200c", " ").strip() == "تسویه نشده":
             self.pr_batch_paid.set_value(0)
-        if self.cb_batch_subtype.currentText() == "تسویه اقساطی" and st != "تسویه‌نشده":
-            self._update_batch_installment_preview()
 
     def _save_new_batch(self):
         hdr_extra = self.pr_batch_extra.get_value()
@@ -6632,42 +6512,32 @@ class MainWindow(QMainWindow):
             )
             status_val = self.cb_batch_status.currentText().strip()
             is_unsettled = status_val.startswith("تسویه‌نشده")
-            subtype_val = (
-                self.cb_batch_subtype.currentText().strip()
-                if (not is_unsettled) and hasattr(self, "cb_batch_subtype")
-                else ""
-            )
-            is_installment = (not is_unsettled) and (subtype_val == "تسویه اقساطی")
+            meta = self._get_settlement_meta("batch")
+            if meta.get("settlement_status"):
+                status_val = str(meta.get("settlement_status"))
+            is_unsettled = status_val.replace("\u200c", " ").strip() == "تسویه نشده"
+            subtype_val = str(meta.get("settlement_subtype") or "نقدی") if not is_unsettled else ""
+            is_installment = (not is_unsettled) and ("اقساط" in subtype_val)
             if is_installment and not self._require_license_feature("supplier_installments"):
                 return
-            is_check = (not is_unsettled) and (subtype_val == "تسویه چکی")
+            is_check = (not is_unsettled) and ("چک" in subtype_val)
             if is_check and not self._require_license_feature("checks_manage"):
                 return
-            chk_due = (
-                self.dt_batch_chk_due.get_date()
-                if is_check and hasattr(self, "dt_batch_chk_due")
-                else ""
-            )
-            chk_status = (
-                (self.cb_batch_chk_status.currentData() or "pending")
-                if is_check and hasattr(self, "cb_batch_chk_status")
-                else ""
-            )
-            inst_plan_payload = None
-            if is_installment:
+            chk_due = str(meta.get("check_due_date") or "") if is_check else ""
+            chk_status = str(meta.get("check_status") or "pending") if is_check else ""
+            inst_plan_payload = meta.get("installment_plan") if is_installment else None
+            if is_installment and not isinstance(inst_plan_payload, dict):
                 inst_plan_payload = {
                     "down_payment": self.pr_batch_paid.get_value(),
-                    "count": int(self.sp_batch_inst_count.value()),
-                    "interval_days": int(self.sp_batch_inst_interval.value()),
-                    "start_due_date": self.dt_batch_inst_start.get_date() or purchase_date_only or self.get_today_date_str(),
+                    "count": 4,
+                    "interval_days": 30,
+                    "start_due_date": purchase_date_only or self.get_today_date_str(),
                     "cal_type": self.get_active_calendar(),
-                    "first_installment_paid": bool(
-                        hasattr(self, "chk_batch_inst_first_paid") and self.chk_batch_inst_first_paid.isChecked()
-                    ),
+                    "first_installment_paid": True,
                 }
-            payment_type = (
-                "installment" if is_installment
-                else ("check" if is_check else ("partial" if status_val == "تسویه جزئی" else "cash"))
+            payment_type = str(
+                meta.get("payment_type")
+                or ("installment" if is_installment else ("check" if is_check else ("partial" if status_val == "تسویه جزئی" else "cash")))
             )
             paid_val = self.pr_batch_paid.get_value()
             op_name = str(self.active_employee.get("name") or "") if self.active_employee else "مدیر سیستم"
@@ -6894,18 +6764,7 @@ class MainWindow(QMainWindow):
         self.cb_batch_status.setCurrentText(st_lbl)
         self.cb_batch_status.blockSignals(False)
         self._on_batch_status_changed(st_lbl)
-        sub_lbl = detail.get("settlement_subtype") or (
-            "تسویه اقساطی" if detail.get("payment_type") == "installment"
-            else ("تسویه چکی" if detail.get("payment_type") == "check" else "تسویه نقدی")
-        )
-        if hasattr(self, "cb_batch_subtype"):
-            self.cb_batch_subtype.setCurrentText(sub_lbl)
-        if hasattr(self, "dt_batch_chk_due") and detail.get("check_due_date"):
-            self.dt_batch_chk_due.set_date(detail["check_due_date"])
-        if hasattr(self, "cb_batch_chk_status") and detail.get("check_status"):
-            idx_cs = self.cb_batch_chk_status.findData(detail["check_status"])
-            if idx_cs >= 0:
-                self.cb_batch_chk_status.setCurrentIndex(idx_cs)
+        self._set_settlement_meta("batch", detail)
         self.pr_batch_paid.set_value(int(detail.get("paid_amount") or 0))
         batch_serial_text = str(picked.get("initial_specs") or picked.get("notes") or "")
         self.ed_batch_serial_number.setText(picked.get("serial_numbers") or "")
@@ -6971,28 +6830,27 @@ class MainWindow(QMainWindow):
                 )
                 status_val = self.cb_batch_status.currentText().strip()
                 is_unsettled = status_val.startswith("تسویه‌نشده")
-                subtype_val = (
-                    self.cb_batch_subtype.currentText().strip()
-                    if (not is_unsettled) and hasattr(self, "cb_batch_subtype")
-                    else ""
-                )
-                is_inst = (not is_unsettled) and (subtype_val == "تسویه اقساطی")
+                meta = self._get_settlement_meta("batch")
+                if meta.get("settlement_status"):
+                    status_val = str(meta.get("settlement_status"))
+                is_unsettled = status_val.replace("\u200c", " ").strip() == "تسویه نشده"
+                subtype_val = str(meta.get("settlement_subtype") or "نقدی") if not is_unsettled else ""
+                is_inst = (not is_unsettled) and ("اقساط" in subtype_val)
                 if is_inst and not self._require_license_feature("supplier_installments"):
                     return
-                is_chk = (not is_unsettled) and (subtype_val == "تسویه چکی")
+                is_chk = (not is_unsettled) and ("چک" in subtype_val)
                 if is_chk and not self._require_license_feature("checks_manage"):
                     return
-                inst_plan = (
-                    {
+                inst_plan = meta.get("installment_plan") if is_inst else None
+                if is_inst and not isinstance(inst_plan, dict):
+                    inst_plan = {
                         "down_payment": self.pr_batch_paid.get_value(),
-                        "count": int(self.sp_batch_inst_count.value()),
-                        "interval_days": int(self.sp_batch_inst_interval.value()),
-                        "start_due_date": self.dt_batch_inst_start.get_date() or purchase_date_only or self.get_today_date_str(),
+                        "count": 4,
+                        "interval_days": 30,
+                        "start_due_date": purchase_date_only or self.get_today_date_str(),
                         "cal_type": self.get_active_calendar(),
-                        "first_installment_paid": bool(hasattr(self, "chk_batch_inst_first_paid") and self.chk_batch_inst_first_paid.isChecked()),
+                        "first_installment_paid": True,
                     }
-                    if is_inst else None
-                )
                 op_name = str(self.active_employee.get("name") or "") if self.active_employee else "مدیر سیستم"
                 ukwargs = {
                     "supplier_id": supplier_id,
@@ -7002,9 +6860,9 @@ class MainWindow(QMainWindow):
                     "settlement_status": status_val,
                     "settlement_subtype": subtype_val,
                     "paid_amount": self.pr_batch_paid.get_value(),
-                    "payment_type": ("installment" if is_inst else ("check" if is_chk else ("partial" if status_val == "تسویه جزئی" else "cash"))),
-                    "check_due_date": self.dt_batch_chk_due.get_date() if (is_chk and hasattr(self, "dt_batch_chk_due")) else "",
-                    "check_status": (self.cb_batch_chk_status.currentData() or "pending") if (is_chk and hasattr(self, "cb_batch_chk_status")) else "",
+                    "payment_type": str(meta.get("payment_type") or ("installment" if is_inst else ("check" if is_chk else ("partial" if status_val == "تسویه جزئی" else "cash")))),
+                    "check_due_date": str(meta.get("check_due_date") or "") if is_chk else "",
+                    "check_status": str(meta.get("check_status") or "pending") if is_chk else "",
                     "installment_plan": inst_plan,
                     "extra_cost_total": hdr_extra,
                     "extra_cost_mode": (
@@ -7277,26 +7135,6 @@ class MainWindow(QMainWindow):
         self.cb_sale_status.addItems(["تسویه شده", "تسویه نشده"])
         self.cb_sale_status.currentTextChanged.connect(self._on_sale_status_changed)
 
-        self.cb_sale_subtype = QComboBox()
-        self.cb_sale_subtype.addItems(["تسویه نقدی", "تسویه چکی", "تسویه اقساطی"])
-        self.cb_sale_subtype.setVisible(False)
-        self.cb_sale_subtype.currentTextChanged.connect(self._on_sale_subtype_changed)
-
-        self.sale_check_panel = QWidget()
-        s_chk_l = QHBoxLayout(self.sale_check_panel)
-        s_chk_l.setContentsMargins(0, 2, 0, 2)
-        s_chk_l.setSpacing(8)
-        self.dt_sale_chk_due = JalaliDateEdit(default_today=True)
-        self.cb_sale_chk_status = QComboBox()
-        for lbl_st, code_st in (("در انتظار وصول", "pending"), ("وصول شده", "cleared"), ("برگشتی", "bounced")):
-            self.cb_sale_chk_status.addItem(lbl_st, code_st)
-        s_chk_l.addWidget(QLabel("تاریخ سررسید چک:"))
-        s_chk_l.addWidget(self.dt_sale_chk_due)
-        s_chk_l.addWidget(QLabel("وضعیت چک:"))
-        s_chk_l.addWidget(self.cb_sale_chk_status)
-        s_chk_l.addStretch(1)
-        self.sale_check_panel.setVisible(False)
-
         self.pr_sale_actual.valueChanged.connect(self._recalc_sale_live)
         self.pr_sale_extra.valueChanged.connect(self._recalc_sale_live)
 
@@ -7411,36 +7249,6 @@ class MainWindow(QMainWindow):
         grid.addWidget(QLabel("مشخصات فنی فروخته‌شده:"), 6, 2)
         grid.addWidget(self.ed_sale_specs, 6, 3, 1, 3)
 
-        self.inst_plan_box = QWidget()
-        inst_l = QHBoxLayout(self.inst_plan_box)
-        inst_l.setContentsMargins(0, 2, 0, 2)
-        inst_l.setSpacing(8)
-        self.sp_inst_count = QSpinBox()
-        self.sp_inst_count.setRange(1, 60)
-        self.sp_inst_count.setValue(4)
-        self.sp_inst_count.valueChanged.connect(self._update_installment_preview)
-        self.sp_inst_interval = QSpinBox()
-        self.sp_inst_interval.setRange(1, 365)
-        self.sp_inst_interval.setValue(30)
-        self.sp_inst_interval.valueChanged.connect(self._update_installment_preview)
-        self.dt_inst_start = JalaliDateEdit(default_today=True)
-        self.dt_inst_start.dateChanged.connect(self._update_installment_preview)
-        self.chk_inst_first_paid = QCheckBox("قسط اول هنگام خرید پرداخت شد")
-        self.chk_inst_first_paid.setChecked(True)
-        self.chk_inst_first_paid.toggled.connect(self._update_installment_preview)
-        self.pr_sale_paid.valueChanged.connect(self._update_installment_preview)
-        self.lbl_inst_preview = QLabel("")
-        self.lbl_inst_preview.setObjectName("settingsHint")
-        inst_l.addWidget(QLabel("تعداد اقساط:"))
-        inst_l.addWidget(self.sp_inst_count)
-        inst_l.addWidget(QLabel("فاصله (روز):"))
-        inst_l.addWidget(self.sp_inst_interval)
-        inst_l.addWidget(QLabel("سررسید قسط اول:"))
-        inst_l.addWidget(self.dt_inst_start)
-        inst_l.addWidget(self.chk_inst_first_paid)
-        inst_l.addWidget(self.lbl_inst_preview, 1)
-        self.inst_plan_box.setVisible(False)
-
         self._sale_cart_items = []
         self._editing_sale_cart_idx = None
         self.sale_cart_box = QGroupBox("اقلام افزوده‌شده به فاکتور فروش فعلی")
@@ -7474,9 +7282,7 @@ class MainWindow(QMainWindow):
         s_cart_l.addLayout(s_cart_foot)
         self.sale_cart_box.setVisible(False)
 
-        grid.addWidget(self.sale_check_panel, 7, 0, 1, 6)
-        grid.addWidget(self.inst_plan_box, 8, 0, 1, 6)
-        grid.addWidget(self.lbl_sale_summary, 9, 0, 1, 6)
+        grid.addWidget(self.lbl_sale_summary, 7, 0, 1, 6)
 
         layout.addWidget(gb)
 
@@ -7892,22 +7698,7 @@ class MainWindow(QMainWindow):
             self.btn_s_cart_update.setVisible(False)
         self.pr_sale_paid.set_value(0)
         self.cb_sale_status.setCurrentIndex(0)
-        if hasattr(self, "cb_sale_subtype"):
-            self.cb_sale_subtype.setCurrentIndex(0)
-        if hasattr(self, "sale_check_panel"):
-            self.sale_check_panel.setVisible(False)
-        if hasattr(self, "dt_sale_chk_due"):
-            self.dt_sale_chk_due.set_date(self.get_today_date_str())
-        if hasattr(self, "cb_sale_chk_status"):
-            self.cb_sale_chk_status.setCurrentIndex(0)
-        if hasattr(self, "inst_plan_box"):
-            self.inst_plan_box.setVisible(False)
-        if hasattr(self, "sp_inst_count"):
-            self.sp_inst_count.setValue(4)
-        if hasattr(self, "chk_inst_first_paid"):
-            self.chk_inst_first_paid.setChecked(True)
-        if hasattr(self, "dt_inst_start"):
-            self.dt_inst_start.set_date(self.get_today_date_str())
+        self._set_settlement_meta("sale", {})
         # REQ-01: Never wipe staged _sale_cart_items inside «پاک کردن فرم»
         self._refresh_sale_cart_ui()
         self.ed_war_company.clear()
@@ -8175,47 +7966,6 @@ class MainWindow(QMainWindow):
                 self._sale_cart_items.pop(r)
         self._refresh_sale_cart_ui()
 
-    def _on_sale_subtype_changed(self, subtype_text):
-        st_clean = self.cb_sale_status.currentText().strip()
-        sub = str(subtype_text or "").strip()
-        active = not st_clean.startswith("تسویه‌نشده")
-        is_chk = active and sub == "تسویه چکی"
-        is_inst = active and sub == "تسویه اقساطی"
-        if is_inst and not self._require_license_feature("installments"):
-            self.cb_sale_subtype.blockSignals(True)
-            self.cb_sale_subtype.setCurrentIndex(0)
-            self.cb_sale_subtype.blockSignals(False)
-            is_inst = False
-        if hasattr(self, "sale_check_panel"):
-            self.sale_check_panel.setVisible(False)
-        if hasattr(self, "inst_plan_box"):
-            self.inst_plan_box.setVisible(False)
-        if is_inst:
-            self._update_installment_preview()
-
-    def _update_installment_preview(self, *_):
-        if (
-            self.cb_sale_status.currentText().strip().startswith("تسویه‌نشده")
-            or self.cb_sale_subtype.currentText().strip() != "تسویه اقساطی"
-        ):
-            return
-        total_bill = self._sale_cart_grand_total()
-        down = min(total_bill, self.pr_sale_paid.get_value())
-        financed = max(0, total_bill - down)
-        cnt = max(1, int(self.sp_inst_count.value()))
-        base_amt, rem = divmod(financed, cnt)
-        last_amt = base_amt + rem
-        first_paid = hasattr(self, "chk_inst_first_paid") and self.chk_inst_first_paid.isChecked()
-        first_note = " (قسط اول پرداخت‌شده)" if first_paid and financed > 0 else ""
-        if financed <= 0:
-            self.lbl_inst_preview.setText("باقی‌مانده‌ای برای تقسیط وجود ندارد.")
-        elif rem == 0:
-            self.lbl_inst_preview.setText(f"مبلغ تقسیط: {financed:,} ت | {cnt} قسط × {base_amt:,} ت{first_note}")
-        else:
-            self.lbl_inst_preview.setText(
-                f"مبلغ تقسیط: {financed:,} ت | {cnt - 1} قسط {base_amt:,} ت + قسط آخر {last_amt:,} ت{first_note}"
-            )
-
     def _on_sale_paid_edited(self, *_):
         if self.cb_sale_status.currentText().strip().startswith("تسویه‌شده"):
             self._sale_paid_manual = True
@@ -8225,17 +7975,12 @@ class MainWindow(QMainWindow):
         self._sale_paid_manual = False
         st_clean = str(st or "").strip().replace("\u200c", " ")
         is_unsettled = st_clean == "تسویه نشده"
-        if hasattr(self, "cb_sale_subtype"):
-            self.cb_sale_subtype.setVisible(False)
-            if is_unsettled:
-                self.cb_sale_subtype.blockSignals(True)
-                self.cb_sale_subtype.setCurrentIndex(0)
-                self.cb_sale_subtype.blockSignals(False)
         tot = self._sale_cart_grand_total()
         if st_clean == "تسویه شده":
             self.pr_sale_paid.set_value(tot)
         elif is_unsettled:
             self.pr_sale_paid.set_value(0)
+            self._set_settlement_meta("sale", {})
         self._recalc_sale_live()
 
     def _recalc_sale_live(self):
@@ -8246,11 +7991,8 @@ class MainWindow(QMainWindow):
         qty = self.cb_sale_qty.get_qty()
 
         cur_status = self.cb_sale_status.currentText().strip()
-        cur_sub = self.cb_sale_subtype.currentText().strip() if hasattr(self, "cb_sale_subtype") else ""
         total_bill = self._sale_cart_grand_total()
-        if (not cur_status.startswith("تسویه‌نشده")) and cur_sub == "تسویه اقساطی":
-            self._update_installment_preview()
-        elif cur_status.startswith("تسویه‌شده"):
+        if cur_status.startswith("تسویه‌شده") or cur_status == "تسویه شده":
             if not getattr(self, "_sale_paid_manual", False):
                 self.pr_sale_paid.blockSignals(True)
                 self.pr_sale_paid.set_value(total_bill)
@@ -8443,35 +8185,32 @@ class MainWindow(QMainWindow):
         kept_phone = self.ed_sale_phone.text().strip()
         selected_cust_id = getattr(self, "_selected_sale_customer_id", None)
 
-        is_unsettled = kept_status.startswith("تسویه‌نشده")
-        subtype_val = (
-            self.cb_sale_subtype.currentText().strip()
-            if (not is_unsettled) and hasattr(self, "cb_sale_subtype")
-            else ""
-        )
-        is_installment = (not is_unsettled) and (subtype_val == "تسویه اقساطی")
+        meta = self._get_settlement_meta("sale")
+        if meta.get("settlement_status"):
+            kept_status = str(meta.get("settlement_status"))
+        is_unsettled = kept_status.replace("\u200c", " ").strip() == "تسویه نشده"
+        subtype_val = str(meta.get("settlement_subtype") or "نقدی") if not is_unsettled else ""
+        is_installment = (not is_unsettled) and ("اقساط" in subtype_val)
         if is_installment and not self._require_license_feature("installments"):
             return
         if any(int(it.get("actual_unit_price", 0)) != int(it.get("suggested_unit_price", 0)) for it in cart):
             if not self._require_license_feature("price_edit"):
                 return
-        is_check = (not is_unsettled) and (subtype_val == "تسویه چکی")
+        is_check = (not is_unsettled) and ("چک" in subtype_val)
         if is_check and not self._require_license_feature("checks_manage"):
             return
-        chk_due = self.dt_sale_chk_due.get_date() if (is_check and hasattr(self, "dt_sale_chk_due")) else ""
-        chk_status = (self.cb_sale_chk_status.currentData() or "pending") if (is_check and hasattr(self, "cb_sale_chk_status")) else ""
+        chk_due = str(meta.get("check_due_date") or "") if is_check else ""
+        chk_status = str(meta.get("check_status") or "pending") if is_check else ""
 
-        inst_plan_payload = None
-        if is_installment:
+        inst_plan_payload = meta.get("installment_plan") if is_installment else None
+        if is_installment and not isinstance(inst_plan_payload, dict):
             inst_plan_payload = {
                 "down_payment": self.pr_sale_paid.get_value(),
-                "count": int(self.sp_inst_count.value()),
-                "interval_days": int(self.sp_inst_interval.value()),
-                "start_due_date": self.dt_inst_start.get_date() or sale_d or self.get_today_date_str(),
+                "count": 4,
+                "interval_days": 30,
+                "start_due_date": sale_d or self.get_today_date_str(),
                 "cal_type": self.get_active_calendar(),
-                "first_installment_paid": bool(
-                    hasattr(self, "chk_inst_first_paid") and self.chk_inst_first_paid.isChecked()
-                ),
+                "first_installment_paid": True,
             }
         db_settlement_status = kept_status
         hdr_extra = self.pr_sale_extra.get_value() if hasattr(self, "pr_sale_extra") else 0
@@ -8790,18 +8529,7 @@ class MainWindow(QMainWindow):
         self.cb_sale_status.setCurrentText(st_text)
         self.cb_sale_status.blockSignals(False)
         self._on_sale_status_changed(st_text)
-        sub_text = detail.get("settlement_subtype") or (
-            "تسویه اقساطی" if detail.get("payment_type") == "installment"
-            else ("تسویه چکی" if detail.get("payment_type") == "check" else "تسویه نقدی")
-        )
-        if hasattr(self, "cb_sale_subtype"):
-            self.cb_sale_subtype.setCurrentText(sub_text)
-        if hasattr(self, "dt_sale_chk_due") and detail.get("check_due_date"):
-            self.dt_sale_chk_due.set_date(detail["check_due_date"])
-        if hasattr(self, "cb_sale_chk_status") and detail.get("check_status"):
-            idx_cs = self.cb_sale_chk_status.findData(detail["check_status"])
-            if idx_cs >= 0:
-                self.cb_sale_chk_status.setCurrentIndex(idx_cs)
+        self._set_settlement_meta("sale", detail)
         self.pr_sale_paid.set_value(int(detail.get("paid_amount") or 0))
         self.ed_sale_serial.setText(sale.get("serial_number") or "")
         self.ed_sale_specs.setText(sale.get("specifications") or "")
@@ -8858,26 +8586,26 @@ class MainWindow(QMainWindow):
             try:
                 sale_d = self.dt_sale_date.get_date() if hasattr(self, "dt_sale_date") else ""
                 now_dt = f"{sale_d} {self.get_now_time_str()}".strip() if sale_d else self.get_now_datetime_str()
-                st_text = self.cb_sale_status.currentText().strip()
-                is_unsettled = st_text.startswith("تسویه‌نشده")
-                sub_val = self.cb_sale_subtype.currentText().strip() if ((not is_unsettled) and hasattr(self, "cb_sale_subtype")) else ""
-                is_inst = (not is_unsettled) and (sub_val == "تسویه اقساطی")
+                meta = self._get_settlement_meta("sale")
+                st_text = str(meta.get("settlement_status") or self.cb_sale_status.currentText().strip())
+                is_unsettled = st_text.replace("\u200c", " ").strip() == "تسویه نشده"
+                sub_val = str(meta.get("settlement_subtype") or "نقدی") if not is_unsettled else ""
+                is_inst = (not is_unsettled) and ("اقساط" in sub_val)
                 if is_inst and not self._require_license_feature("installments"):
                     return
-                is_chk = (not is_unsettled) and (sub_val == "تسویه چکی")
+                is_chk = (not is_unsettled) and ("چک" in sub_val)
                 if is_chk and not self._require_license_feature("checks_manage"):
                     return
-                inst_plan = (
-                    {
+                inst_plan = meta.get("installment_plan") if is_inst else None
+                if is_inst and not isinstance(inst_plan, dict):
+                    inst_plan = {
                         "down_payment": self.pr_sale_paid.get_value(),
-                        "count": int(self.sp_inst_count.value()),
-                        "interval_days": int(self.sp_inst_interval.value()),
-                        "start_due_date": self.dt_inst_start.get_date() or sale_d or self.get_today_date_str(),
+                        "count": 4,
+                        "interval_days": 30,
+                        "start_due_date": sale_d or self.get_today_date_str(),
                         "cal_type": self.get_active_calendar(),
-                        "first_installment_paid": bool(hasattr(self, "chk_inst_first_paid") and self.chk_inst_first_paid.isChecked()),
+                        "first_installment_paid": True,
                     }
-                    if is_inst else None
-                )
                 op_name = str(self.active_employee.get("name") or "") if self.active_employee else "مدیر سیستم"
                 ukwargs = {
                     "seller_employee_id": self.cb_sale_seller.currentData(),
@@ -8888,9 +8616,9 @@ class MainWindow(QMainWindow):
                     "settlement_status": st_text,
                     "settlement_subtype": sub_val,
                     "paid_amount": self.pr_sale_paid.get_value(),
-                    "payment_type": ("installment" if is_inst else ("check" if is_chk else ("partial" if st_text == "تسویه جزئی" else "cash"))),
-                    "check_due_date": self.dt_sale_chk_due.get_date() if (is_chk and hasattr(self, "dt_sale_chk_due")) else "",
-                    "check_status": (self.cb_sale_chk_status.currentData() or "pending") if (is_chk and hasattr(self, "cb_sale_chk_status")) else "",
+                    "payment_type": str(meta.get("payment_type") or ("installment" if is_inst else ("check" if is_chk else ("partial" if st_text == "تسویه جزئی" else "cash")))),
+                    "check_due_date": str(meta.get("check_due_date") or "") if is_chk else "",
+                    "check_status": str(meta.get("check_status") or "pending") if is_chk else "",
                     "installment_plan": inst_plan,
                     "extra_cost_total": hdr_extra,
                     "extra_cost_mode": (
@@ -9099,10 +8827,6 @@ class MainWindow(QMainWindow):
         self.cb_pf_status = QComboBox()
         self.cb_pf_status.addItems(["تسویه شده", "تسویه نشده"])
         self.cb_pf_status.currentTextChanged.connect(self._on_pf_status_changed)
-        self.cb_pf_subtype = QComboBox()
-        self.cb_pf_subtype.addItems(["تسویه نقدی", "تسویه چکی", "تسویه اقساطی"])
-        self.cb_pf_subtype.setVisible(False)
-        self.cb_pf_subtype.currentTextChanged.connect(self._on_pf_subtype_changed)
         pf_st_wrap = QWidget()
         pf_st_h = QHBoxLayout(pf_st_wrap)
         pf_st_h.setContentsMargins(0, 0, 0, 0)
@@ -9115,44 +8839,6 @@ class MainWindow(QMainWindow):
         pf_st_h.addWidget(self.btn_pf_settlement_dlg)
 
         self.pr_pf_paid = PriceInput(self.db)
-        self.pr_pf_paid.valueChanged.connect(self._update_pf_installment_preview)
-
-        self.pf_check_panel = QFrame()
-        pf_chk_l = QHBoxLayout(self.pf_check_panel)
-        pf_chk_l.setContentsMargins(0, 0, 0, 0)
-        pf_chk_l.setSpacing(8)
-        self.dt_pf_chk_due = JalaliDateEdit(default_today=True)
-        pf_chk_l.addWidget(QLabel("سررسید چک:"))
-        pf_chk_l.addWidget(self.dt_pf_chk_due)
-        pf_chk_l.addStretch()
-        self.pf_check_panel.setVisible(False)
-
-        self.pf_inst_plan_box = QGroupBox("شرایط اقساط پیش‌فاکتور")
-        pf_il = QHBoxLayout(self.pf_inst_plan_box)
-        pf_il.setContentsMargins(8, 10, 8, 8)
-        pf_il.setSpacing(8)
-        self.sp_pf_inst_count = QSpinBox()
-        self.sp_pf_inst_count.setRange(1, 60)
-        self.sp_pf_inst_count.setValue(4)
-        self.sp_pf_inst_count.valueChanged.connect(self._update_pf_installment_preview)
-        self.sp_pf_inst_interval = QSpinBox()
-        self.sp_pf_inst_interval.setRange(1, 365)
-        self.sp_pf_inst_interval.setValue(30)
-        self.dt_pf_inst_start = JalaliDateEdit(default_today=True)
-        self.chk_pf_inst_first_paid = QCheckBox("قسط اول دریافت شد")
-        self.chk_pf_inst_first_paid.setChecked(True)
-        self.chk_pf_inst_first_paid.toggled.connect(self._update_pf_installment_preview)
-        self.lbl_pf_inst_preview = QLabel("")
-        self.lbl_pf_inst_preview.setObjectName("settingsHint")
-        pf_il.addWidget(QLabel("تعداد اقساط:"))
-        pf_il.addWidget(self.sp_pf_inst_count)
-        pf_il.addWidget(QLabel("فاصله (روز):"))
-        pf_il.addWidget(self.sp_pf_inst_interval)
-        pf_il.addWidget(QLabel("سررسید قسط اول:"))
-        pf_il.addWidget(self.dt_pf_inst_start)
-        pf_il.addWidget(self.chk_pf_inst_first_paid)
-        pf_il.addWidget(self.lbl_pf_inst_preview, 1)
-        self.pf_inst_plan_box.setVisible(False)
 
         self.dt_pf_date = JalaliDateEdit(default_today=True)
         self.dt_pf_date.dateChanged.connect(self._on_pf_date_changed)
@@ -9178,8 +8864,6 @@ class MainWindow(QMainWindow):
         for _sig in (
             self.pr_pf_paid.valueChanged,
             self.cb_pf_status.currentIndexChanged,
-            self.cb_pf_subtype.currentIndexChanged,
-            self.dt_pf_chk_due.dateChanged,
             self.ed_pf_notes.textChanged,
             self.ed_pf_war_company.textChanged,
             self.dt_pf_war_start.dateChanged,
@@ -9241,8 +8925,6 @@ class MainWindow(QMainWindow):
 
         grid.addWidget(QLabel("مشخصات فنی:"), 7, 0)
         grid.addWidget(self.ed_pf_specs, 7, 1, 1, 5)
-        grid.addWidget(self.pf_check_panel, 8, 0, 1, 6)
-        grid.addWidget(self.pf_inst_plan_box, 9, 0, 1, 6)
 
         self._editing_pf_cart_idx = None
         self.pf_cart_box = QGroupBox("اقلام افزوده‌شده به پیش‌فاکتور فعلی")
@@ -9509,62 +9191,15 @@ class MainWindow(QMainWindow):
             return sum(int(it["qty"]) * int(it["actual_unit_price"]) for it in self._pf_cart_items) + hdr_extra
         return (self.pr_pf_actual.get_value() * self.cb_pf_qty.get_qty()) + hdr_extra
 
-    def _on_pf_subtype_changed(self, subtype_text):
-        st_clean = self.cb_pf_status.currentText().strip()
-        sub = str(subtype_text or "").strip()
-        active = not st_clean.startswith("تسویه‌نشده")
-        is_chk = active and sub == "تسویه چکی"
-        is_inst = active and sub == "تسویه اقساطی"
-        if is_inst and not self._require_license_feature("installments"):
-            self.cb_pf_subtype.blockSignals(True)
-            self.cb_pf_subtype.setCurrentIndex(0)
-            self.cb_pf_subtype.blockSignals(False)
-            is_inst = False
-        if hasattr(self, "pf_check_panel"):
-            self.pf_check_panel.setVisible(False)
-        if hasattr(self, "pf_inst_plan_box"):
-            self.pf_inst_plan_box.setVisible(False)
-        if is_inst:
-            self._update_pf_installment_preview()
-
-    def _update_pf_installment_preview(self, *_):
-        if (
-            not hasattr(self, "cb_pf_status")
-            or self.cb_pf_status.currentText().strip().startswith("تسویه‌نشده")
-            or self.cb_pf_subtype.currentText().strip() != "تسویه اقساطی"
-        ):
-            return
-        total_bill = self._pf_cart_grand_total()
-        down = min(total_bill, self.pr_pf_paid.get_value())
-        financed = max(0, total_bill - down)
-        cnt = max(1, int(self.sp_pf_inst_count.value()))
-        base_amt, rem = divmod(financed, cnt)
-        last_amt = base_amt + rem
-        first_paid = hasattr(self, "chk_pf_inst_first_paid") and self.chk_pf_inst_first_paid.isChecked()
-        first_note = " (قسط اول پرداخت‌شده)" if first_paid and financed > 0 else ""
-        if financed <= 0:
-            self.lbl_pf_inst_preview.setText("باقی‌مانده‌ای برای تقسیط وجود ندارد.")
-        elif rem == 0:
-            self.lbl_pf_inst_preview.setText(f"مبلغ تقسیط: {financed:,} ت | {cnt} قسط × {base_amt:,} ت{first_note}")
-        else:
-            self.lbl_pf_inst_preview.setText(
-                f"مبلغ تقسیط: {financed:,} ت | {cnt - 1} قسط {base_amt:,} ت + قسط آخر {last_amt:,} ت{first_note}"
-            )
-
     def _on_pf_status_changed(self, st):
         st_clean = str(st or "").strip().replace("\u200c", " ")
         is_unsettled = st_clean == "تسویه نشده"
-        if hasattr(self, "cb_pf_subtype"):
-            self.cb_pf_subtype.setVisible(False)
-            if is_unsettled:
-                self.cb_pf_subtype.blockSignals(True)
-                self.cb_pf_subtype.setCurrentIndex(0)
-                self.cb_pf_subtype.blockSignals(False)
         tot = self._pf_cart_grand_total()
         if st_clean == "تسویه شده":
             self.pr_pf_paid.set_value(tot)
         elif is_unsettled:
             self.pr_pf_paid.set_value(0)
+            self._set_settlement_meta("pf", {})
         self._recalc_pf_live()
 
     def _recalc_pf_live(self):
@@ -9700,19 +9335,10 @@ class MainWindow(QMainWindow):
                 idx_st = self.cb_pf_status.findText(st_val)
                 self.cb_pf_status.setCurrentIndex(idx_st if idx_st >= 0 else 0)
                 self.cb_pf_status.blockSignals(False)
-                if hasattr(self, "cb_pf_subtype"):
-                    is_set = st_val.startswith("تسویه‌شده")
-                    self.cb_pf_subtype.setVisible(is_set)
-                    sub_val = str(it.get("settlement_subtype") or "تسویه نقدی").strip()
-                    self.cb_pf_subtype.blockSignals(True)
-                    idx_sub = self.cb_pf_subtype.findText(sub_val)
-                    self.cb_pf_subtype.setCurrentIndex(idx_sub if idx_sub >= 0 else 0)
-                    self.cb_pf_subtype.blockSignals(False)
+                self._set_settlement_meta("pf", it)
                 self.pr_pf_paid.blockSignals(True)
                 self.pr_pf_paid.set_value(int(it.get("paid_amount") if it.get("paid_amount") is not None else int(it.get("qty") or 1) * int(it.get("actual_unit_price") or 0)))
                 self.pr_pf_paid.blockSignals(False)
-                if hasattr(self, "dt_pf_chk_due") and it.get("check_due_date"):
-                    self.dt_pf_chk_due.set_date(str(it.get("check_due_date")))
         finally:
             self._cart_loading["pf"] = False
         self._set_cart_dirty_state("pf", False)
@@ -9726,13 +9352,14 @@ class MainWindow(QMainWindow):
                 "payment_type": "cash",
                 "check_due_date": "",
             }
-        st_val = self.cb_pf_status.currentText().strip() or "تسویه‌شده"
-        is_unsettled = st_val.startswith("تسویه‌نشده")
-        sub_val = self.cb_pf_subtype.currentText().strip() if (hasattr(self, "cb_pf_subtype") and not is_unsettled) else ""
-        if (not is_unsettled) and sub_val == "تسویه اقساطی":
+        meta = self._get_settlement_meta("pf")
+        st_val = str(meta.get("settlement_status") or self.cb_pf_status.currentText().strip() or "تسویه شده")
+        is_unsettled = st_val.replace("\u200c", " ").strip() == "تسویه نشده"
+        sub_val = str(meta.get("settlement_subtype") or "نقدی") if not is_unsettled else ""
+        if (not is_unsettled) and "اقساط" in sub_val:
             pt = "installment"
             paid = min(line_tot, self.pr_pf_paid.get_value())
-        elif (not is_unsettled) and sub_val == "تسویه چکی":
+        elif (not is_unsettled) and "چک" in sub_val:
             pt = "check"
             paid = line_tot
         elif is_unsettled:
@@ -9741,12 +9368,12 @@ class MainWindow(QMainWindow):
         elif st_val == "تسویه جزئی":
             pt = "partial"
             paid = min(line_tot, self.pr_pf_paid.get_value())
-            sub_val = sub_val or "تسویه نقدی"
+            sub_val = sub_val or "نقدی"
         else:
-            pt = "cash"
+            pt = str(meta.get("payment_type") or "cash")
             paid = min(line_tot, self.pr_pf_paid.get_value() or line_tot)
-            sub_val = "تسویه نقدی"
-        chk_due = self.dt_pf_chk_due.get_date() if (pt == "check" and hasattr(self, "dt_pf_chk_due")) else ""
+            sub_val = sub_val or "نقدی"
+        chk_due = str(meta.get("check_due_date") or "") if pt == "check" else ""
         return {
             "settlement_status": st_val,
             "settlement_subtype": sub_val,
@@ -9905,9 +9532,7 @@ class MainWindow(QMainWindow):
             self.cb_pf_extra_mode.setVisible(False)
         if hasattr(self, "cb_pf_status"):
             self.cb_pf_status.setCurrentIndex(0)
-        if hasattr(self, "cb_pf_subtype"):
-            self.cb_pf_subtype.setCurrentIndex(0)
-            self.cb_pf_subtype.setVisible(True)
+        self._set_settlement_meta("pf", {})
         if hasattr(self, "pr_pf_paid"):
             self.pr_pf_paid.set_value(0)
         self._editing_pf_cart_idx = None
@@ -9975,34 +9600,32 @@ class MainWindow(QMainWindow):
                 "check_status": "",
                 "installment_plan": None,
             }
-        st_val = self.cb_pf_status.currentText().strip() or "تسویه‌شده"
-        is_unsettled = st_val.startswith("تسویه‌نشده")
-        sub_val = self.cb_pf_subtype.currentText().strip() if (hasattr(self, "cb_pf_subtype") and not is_unsettled) else ""
-        is_inst = (not is_unsettled) and (sub_val == "تسویه اقساطی")
-        ptype = (
-            "installment" if is_inst
-            else ("check" if ((not is_unsettled) and sub_val == "تسویه چکی") else ("partial" if st_val in ("تسویه جزئی", "تسویه‌نشده") else "cash"))
-        )
-        paid_val = 0 if st_val == "تسویه‌نشده" else self.pr_pf_paid.get_value()
-        inst_plan = (
-            {
+        meta = self._get_settlement_meta("pf")
+        st_val = str(meta.get("settlement_status") or self.cb_pf_status.currentText().strip() or "تسویه شده")
+        is_unsettled = st_val.replace("\u200c", " ").strip() == "تسویه نشده"
+        sub_val = str(meta.get("settlement_subtype") or "نقدی") if not is_unsettled else ""
+        is_inst = (not is_unsettled) and ("اقساط" in sub_val)
+        is_chk = (not is_unsettled) and ("چک" in sub_val)
+        ptype = str(meta.get("payment_type") or ("installment" if is_inst else ("check" if is_chk else ("partial" if is_unsettled or st_val == "تسویه جزئی" else "cash"))))
+        paid_val = 0 if is_unsettled else self.pr_pf_paid.get_value()
+        inst_plan = meta.get("installment_plan") if is_inst else None
+        if is_inst and not isinstance(inst_plan, dict):
+            inst_plan = {
                 "down_payment": paid_val,
-                "count": int(self.sp_pf_inst_count.value()),
-                "interval_days": int(self.sp_pf_inst_interval.value()),
-                "start_due_date": self.dt_pf_inst_start.get_date() or pf_d,
-                "first_installment_paid": self.chk_pf_inst_first_paid.isChecked(),
+                "count": 4,
+                "interval_days": 30,
+                "start_due_date": pf_d,
+                "first_installment_paid": True,
             }
-            if is_inst else None
-        )
         return {
             "extra_cost_total": hdr_extra,
             "extra_cost_mode": extra_mode,
             "payment_type": ptype,
             "settlement_status": st_val,
             "settlement_subtype": sub_val,
-            "paid_amount": paid_val if (is_inst or st_val in ("تسویه جزئی", "تسویه‌نشده") or paid_val > 0) else None,
-            "check_due_date": self.dt_pf_chk_due.get_date() if (ptype == "check" and hasattr(self, "dt_pf_chk_due")) else "",
-            "check_status": "pending" if ptype == "check" else "",
+            "paid_amount": paid_val if (is_inst or is_unsettled or st_val == "تسویه جزئی" or paid_val > 0) else None,
+            "check_due_date": str(meta.get("check_due_date") or "") if ptype == "check" else "",
+            "check_status": str(meta.get("check_status") or "pending") if ptype == "check" else "",
             "installment_plan": inst_plan,
         }
 
@@ -10120,34 +9743,10 @@ class MainWindow(QMainWindow):
             idx_hst = self.cb_pf_status.findText(hdr_st)
             self.cb_pf_status.setCurrentIndex(idx_hst if idx_hst >= 0 else 0)
             self.cb_pf_status.blockSignals(False)
-            if hasattr(self, "cb_pf_subtype"):
-                self.cb_pf_subtype.setVisible(not hdr_st.startswith("تسویه‌نشده"))
-                hdr_sub = str(
-                    detail.get("settlement_subtype")
-                    or (
-                        "تسویه اقساطی" if detail.get("payment_type") == "installment"
-                        else ("تسویه چکی" if detail.get("payment_type") == "check" else "تسویه نقدی")
-                    )
-                )
-                self.cb_pf_subtype.blockSignals(True)
-                idx_hsub = self.cb_pf_subtype.findText(hdr_sub)
-                self.cb_pf_subtype.setCurrentIndex(idx_hsub if idx_hsub >= 0 else 0)
-                self.cb_pf_subtype.blockSignals(False)
+            self._set_settlement_meta("pf", detail)
             self.pr_pf_paid.blockSignals(True)
             self.pr_pf_paid.set_value(int(detail.get("paid_amount") or 0))
             self.pr_pf_paid.blockSignals(False)
-            if hasattr(self, "pf_check_panel"):
-                is_chk = (not hdr_st.startswith("تسویه‌نشده")) and (self.cb_pf_subtype.currentText().strip() == "تسویه چکی" if hasattr(self, "cb_pf_subtype") else False)
-                self.pf_check_panel.setVisible(False)
-                if detail.get("check_due_date"):
-                    self.dt_pf_chk_due.set_date(str(detail.get("check_due_date")))
-            if hasattr(self, "pf_inst_plan_box"):
-                self.pf_inst_plan_box.setVisible(False)
-                self.sp_pf_inst_count.setValue(max(1, int(detail.get("installment_count") or 4)))
-                self.sp_pf_inst_interval.setValue(max(1, int(detail.get("installment_interval_days") or 30)))
-                if detail.get("installment_start_due"):
-                    self.dt_pf_inst_start.set_date(str(detail.get("installment_start_due")))
-                self.chk_pf_inst_first_paid.setChecked(bool(int(detail.get("first_installment_paid") or 0)))
         self._pf_cart_items = []
         for it in detail.get("items", []):
             kind = str(it.get("item_kind") or "product")
@@ -10425,56 +10024,8 @@ class MainWindow(QMainWindow):
         self.cb_srv_status = QComboBox()
         self.cb_srv_status.addItems(["تسویه شده", "تسویه نشده"])
         self.cb_srv_status.currentTextChanged.connect(self._on_srv_status_changed)
-        self.cb_srv_subtype = QComboBox()
-        self.cb_srv_subtype.addItems(["تسویه نقدی", "تسویه چکی", "تسویه اقساطی"])
-        self.cb_srv_subtype.setVisible(False)
-        self.cb_srv_subtype.currentTextChanged.connect(self._on_srv_subtype_changed)
-        self.srv_check_panel = QWidget()
-        srv_chk_l = QHBoxLayout(self.srv_check_panel)
-        srv_chk_l.setContentsMargins(0, 2, 0, 2)
-        srv_chk_l.setSpacing(6)
-        self.dt_srv_chk_due = JalaliDateEdit(default_today=True)
-        self.cb_srv_chk_status = QComboBox()
-        for lbl_st, code_st in (("در انتظار وصول", "pending"), ("وصول شده", "cleared"), ("برگشتی", "bounced")):
-            self.cb_srv_chk_status.addItem(lbl_st, code_st)
-        srv_chk_l.addWidget(QLabel("سررسید چک:"))
-        srv_chk_l.addWidget(self.dt_srv_chk_due)
-        srv_chk_l.addWidget(QLabel("وضعیت چک:"))
-        srv_chk_l.addWidget(self.cb_srv_chk_status)
-        srv_chk_l.addStretch(1)
-        self.srv_check_panel.setVisible(False)
-
-        self.srv_inst_plan_box = QWidget()
-        svi_l = QHBoxLayout(self.srv_inst_plan_box)
-        svi_l.setContentsMargins(0, 2, 0, 2)
-        svi_l.setSpacing(8)
-        self.sp_srv_inst_count = QSpinBox()
-        self.sp_srv_inst_count.setRange(1, 60)
-        self.sp_srv_inst_count.setValue(4)
-        self.sp_srv_inst_count.valueChanged.connect(self._update_srv_installment_preview)
-        self.sp_srv_inst_interval = QSpinBox()
-        self.sp_srv_inst_interval.setRange(1, 365)
-        self.sp_srv_inst_interval.setValue(30)
-        self.sp_srv_inst_interval.valueChanged.connect(self._update_srv_installment_preview)
-        self.dt_srv_inst_start = JalaliDateEdit(default_today=True)
-        self.dt_srv_inst_start.dateChanged.connect(self._update_srv_installment_preview)
-        self.chk_srv_inst_first_paid = QCheckBox("قسط اول هنگام ثبت پرداخت شد")
-        self.chk_srv_inst_first_paid.setChecked(True)
-        self.chk_srv_inst_first_paid.toggled.connect(self._update_srv_installment_preview)
-        self.lbl_srv_inst_preview = QLabel("")
-        self.lbl_srv_inst_preview.setObjectName("settingsHint")
-        svi_l.addWidget(QLabel("تعداد اقساط:"))
-        svi_l.addWidget(self.sp_srv_inst_count)
-        svi_l.addWidget(QLabel("فاصله (روز):"))
-        svi_l.addWidget(self.sp_srv_inst_interval)
-        svi_l.addWidget(QLabel("سررسید قسط اول:"))
-        svi_l.addWidget(self.dt_srv_inst_start)
-        svi_l.addWidget(self.chk_srv_inst_first_paid)
-        svi_l.addWidget(self.lbl_srv_inst_preview, 1)
-        self.srv_inst_plan_box.setVisible(False)
 
         self.pr_srv_paid = PriceInput(self.db)
-        self.pr_srv_paid.valueChanged.connect(self._update_srv_installment_preview)
         self.ed_srv_desc = SmartLineEdit("توضیحات خدمات انجام شده...")
 
         self._srv_cart_items = []
@@ -10564,9 +10115,7 @@ class MainWindow(QMainWindow):
         grid_rec.addWidget(self.pr_srv_paid, 3, 1)
         grid_rec.addWidget(QLabel("شرح خدمات:"), 3, 2)
         grid_rec.addWidget(self.ed_srv_desc, 3, 3, 1, 3)
-        grid_rec.addWidget(self.srv_check_panel, 4, 0, 1, 6)
-        grid_rec.addWidget(self.srv_inst_plan_box, 5, 0, 1, 6)
-        grid_rec.addWidget(self.lbl_srv_diff_summary, 6, 0, 1, 6)
+        grid_rec.addWidget(self.lbl_srv_diff_summary, 4, 0, 1, 6)
         v_rec_page.addWidget(gb_rec)
 
         btn_rec_row = QHBoxLayout()
@@ -10757,20 +10306,7 @@ class MainWindow(QMainWindow):
             self.ed_srv_phone.clear()
         self.ed_srv_desc.clear()
         self.cb_srv_status.setCurrentIndex(0)
-        if hasattr(self, "cb_srv_subtype"):
-            self.cb_srv_subtype.setCurrentIndex(0)
-        if hasattr(self, "srv_check_panel"):
-            self.srv_check_panel.setVisible(False)
-        if hasattr(self, "dt_srv_chk_due"):
-            self.dt_srv_chk_due.set_date(self.get_today_date_str())
-        if hasattr(self, "srv_inst_plan_box"):
-            self.srv_inst_plan_box.setVisible(False)
-        if hasattr(self, "sp_srv_inst_count"):
-            self.sp_srv_inst_count.setValue(4)
-        if hasattr(self, "chk_srv_inst_first_paid"):
-            self.chk_srv_inst_first_paid.setChecked(True)
-        if hasattr(self, "dt_srv_inst_start"):
-            self.dt_srv_inst_start.set_date(self.get_today_date_str())
+        self._set_settlement_meta("srv", {})
         if hasattr(self, "pr_srv_extra"):
             self.pr_srv_extra.set_value(0)
         if hasattr(self, "cb_srv_extra_mode"):
@@ -10950,49 +10486,6 @@ class MainWindow(QMainWindow):
                 self._srv_cart_items.pop(r)
         self._refresh_srv_cart_ui()
 
-    def _update_srv_installment_preview(self, *_):
-        if (
-            not hasattr(self, "cb_srv_status")
-            or not hasattr(self, "cb_srv_subtype")
-            or self.cb_srv_status.currentText().strip().startswith("تسویه‌نشده")
-            or self.cb_srv_subtype.currentText().strip() != "تسویه اقساطی"
-        ):
-            return
-        total_bill = self._srv_cart_fee_total()
-        down = min(total_bill, self.pr_srv_paid.get_value())
-        financed = max(0, total_bill - down)
-        cnt = max(1, int(self.sp_srv_inst_count.value()))
-        base_amt, rem = divmod(financed, cnt)
-        last_amt = base_amt + rem
-        first_paid = hasattr(self, "chk_srv_inst_first_paid") and self.chk_srv_inst_first_paid.isChecked()
-        first_note = " (قسط اول پرداخت‌شده)" if first_paid and financed > 0 else ""
-        if financed <= 0:
-            self.lbl_srv_inst_preview.setText("باقی‌مانده‌ای برای تقسیط وجود ندارد.")
-        elif rem == 0:
-            self.lbl_srv_inst_preview.setText(f"مبلغ تقسیط: {financed:,} ت | {cnt} قسط × {base_amt:,} ت{first_note}")
-        else:
-            self.lbl_srv_inst_preview.setText(
-                f"مبلغ تقسیط: {financed:,} ت | {cnt - 1} قسط {base_amt:,} ت + قسط آخر {last_amt:,} ت{first_note}"
-            )
-
-    def _on_srv_subtype_changed(self, subtype_text):
-        st_clean = self.cb_srv_status.currentText().strip()
-        sub = str(subtype_text or "").strip()
-        active = not st_clean.startswith("تسویه‌نشده")
-        is_chk = active and sub == "تسویه چکی"
-        is_inst = active and sub == "تسویه اقساطی"
-        if is_inst and not self._require_license_feature("service_installments"):
-            self.cb_srv_subtype.blockSignals(True)
-            self.cb_srv_subtype.setCurrentIndex(0)
-            self.cb_srv_subtype.blockSignals(False)
-            is_inst = False
-        if hasattr(self, "srv_check_panel"):
-            self.srv_check_panel.setVisible(False)
-        if hasattr(self, "srv_inst_plan_box"):
-            self.srv_inst_plan_box.setVisible(False)
-        if is_inst:
-            self._update_srv_installment_preview()
-
     def _recalc_srv_live_summary(self):
         if getattr(self, "_in_srv_recalc", False):
             return
@@ -11000,10 +10493,8 @@ class MainWindow(QMainWindow):
         try:
             base_fee = self._srv_cart_fee_total()
             if hasattr(self, "cb_srv_status"):
-                st_cur = self.cb_srv_status.currentText().strip()
-                if not st_cur.startswith("تسویه‌نشده") and self.cb_srv_subtype.currentText().strip() == "تسویه اقساطی":
-                    self._update_srv_installment_preview()
-                elif st_cur.startswith("تسویه‌نشده"):
+                st_cur = self.cb_srv_status.currentText().strip().replace("\u200c", " ")
+                if st_cur == "تسویه نشده":
                     self.pr_srv_paid.blockSignals(True)
                     self.pr_srv_paid.set_value(0)
                     self.pr_srv_paid.blockSignals(False)
@@ -11034,17 +10525,12 @@ class MainWindow(QMainWindow):
     def _on_srv_status_changed(self, st):
         st_clean = str(st or "").strip().replace("\u200c", " ")
         is_unsettled = st_clean == "تسویه نشده"
-        if hasattr(self, "cb_srv_subtype"):
-            self.cb_srv_subtype.setVisible(False)
-            if is_unsettled:
-                self.cb_srv_subtype.blockSignals(True)
-                self.cb_srv_subtype.setCurrentIndex(0)
-                self.cb_srv_subtype.blockSignals(False)
         tot = self._srv_cart_fee_total()
         if st_clean == "تسویه شده":
             self.pr_srv_paid.set_value(tot)
         elif is_unsettled:
             self.pr_srv_paid.set_value(0)
+            self._set_settlement_meta("srv", {})
         self._recalc_srv_live_summary()
 
     def _add_services_to_proforma(self):
@@ -11245,40 +10731,28 @@ class MainWindow(QMainWindow):
             return
         inv_no = self.ed_srv_inv.text().strip() if hasattr(self, "ed_srv_inv") else ""
         now_dt = self.get_now_datetime_str()
-        status_val = self.cb_srv_status.currentText().strip()
-        is_unsettled = status_val.startswith("تسویه‌نشده")
-        subtype_val = (
-            self.cb_srv_subtype.currentText().strip()
-            if (not is_unsettled) and hasattr(self, "cb_srv_subtype")
-            else ""
-        )
-        is_installment = (not is_unsettled) and (subtype_val == "تسویه اقساطی")
+        meta = self._get_settlement_meta("srv")
+        status_val = str(meta.get("settlement_status") or self.cb_srv_status.currentText().strip())
+        is_unsettled = status_val.replace("\u200c", " ").strip() == "تسویه نشده"
+        subtype_val = str(meta.get("settlement_subtype") or "نقدی") if not is_unsettled else ""
+        is_installment = (not is_unsettled) and ("اقساط" in subtype_val)
         if is_installment and not self._require_license_feature("service_installments"):
             return
-        is_chk = (not is_unsettled) and (subtype_val == "تسویه چکی")
+        is_chk = (not is_unsettled) and ("چک" in subtype_val)
         if is_chk and not self._require_license_feature("checks_manage"):
             return
-        chk_due = (
-            self.dt_srv_chk_due.get_date()
-            if is_chk and hasattr(self, "dt_srv_chk_due")
-            else ""
-        )
-        chk_status = (
-            (self.cb_srv_chk_status.currentData() or "pending")
-            if is_chk and hasattr(self, "cb_srv_chk_status")
-            else ""
-        )
-        inst_plan = (
-            {
+        chk_due = str(meta.get("check_due_date") or "") if is_chk else ""
+        chk_status = str(meta.get("check_status") or "pending") if is_chk else ""
+        inst_plan = meta.get("installment_plan") if is_installment else None
+        if is_installment and not isinstance(inst_plan, dict):
+            inst_plan = {
                 "down_payment": self.pr_srv_paid.get_value(),
-                "count": int(self.sp_srv_inst_count.value()),
-                "interval_days": int(self.sp_srv_inst_interval.value()),
-                "start_due_date": self.dt_srv_inst_start.get_date() or self.get_today_date_str(),
+                "count": 4,
+                "interval_days": 30,
+                "start_due_date": self.get_today_date_str(),
                 "cal_type": self.get_active_calendar(),
-                "first_installment_paid": bool(hasattr(self, "chk_srv_inst_first_paid") and self.chk_srv_inst_first_paid.isChecked()),
+                "first_installment_paid": True,
             }
-            if is_installment else None
-        )
         op_name = str(self.active_employee.get("name") or "") if self.active_employee else "مدیر سیستم"
         res_mode = None
         exp_ver = None
@@ -11424,18 +10898,7 @@ class MainWindow(QMainWindow):
         self.cb_srv_status.setCurrentText(st_lbl)
         self.cb_srv_status.blockSignals(False)
         self._on_srv_status_changed(st_lbl)
-        sub_lbl = detail.get("settlement_subtype") or (
-            "تسویه اقساطی" if detail.get("payment_type") == "installment"
-            else ("تسویه چکی" if detail.get("payment_type") == "check" else "تسویه نقدی")
-        )
-        if hasattr(self, "cb_srv_subtype"):
-            self.cb_srv_subtype.setCurrentText(sub_lbl)
-        if hasattr(self, "dt_srv_chk_due") and detail.get("check_due_date"):
-            self.dt_srv_chk_due.set_date(detail["check_due_date"])
-        if hasattr(self, "cb_srv_chk_status") and detail.get("check_status"):
-            idx_cs = self.cb_srv_chk_status.findData(detail["check_status"])
-            if idx_cs != -1:
-                self.cb_srv_chk_status.setCurrentIndex(idx_cs)
+        self._set_settlement_meta("srv", detail)
         self.pr_srv_paid.set_value(int(detail.get("paid_amount") or 0))
         self.ed_srv_desc.setText(str(picked.get("description") or ""))
         self._refresh_srv_cart_ui()
@@ -11449,10 +10912,11 @@ class MainWindow(QMainWindow):
         inv_no = getattr(self, "_editing_service_invoice_number", None) or (
             self.ed_srv_inv.text().strip() if hasattr(self, "ed_srv_inv") else ""
         )
-        status_val = self.cb_srv_status.currentText().strip()
-        is_unsettled = status_val.startswith("تسویه‌نشده")
-        sub_val = self.cb_srv_subtype.currentText().strip() if ((not is_unsettled) and hasattr(self, "cb_srv_subtype")) else ""
-        is_inst = (not is_unsettled) and (sub_val == "تسویه اقساطی")
+        meta = self._get_settlement_meta("srv")
+        status_val = str(meta.get("settlement_status") or self.cb_srv_status.currentText().strip())
+        is_unsettled = status_val.replace("\u200c", " ").strip() == "تسویه نشده"
+        sub_val = str(meta.get("settlement_subtype") or "نقدی") if not is_unsettled else ""
+        is_inst = (not is_unsettled) and ("اقساط" in sub_val)
         if is_inst and not self._require_license_feature("service_installments"):
             return
         if getattr(self, "_srv_cart_items", None) or is_inst or hdr_extra > 0:
@@ -11471,20 +10935,19 @@ class MainWindow(QMainWindow):
                     "side_cost": self.pr_srv_side.get_value(),
                     "description": self.ed_srv_desc.text().strip(),
                 }]
-            is_chk = (not is_unsettled) and (sub_val == "تسویه چکی")
+            is_chk = (not is_unsettled) and ("چک" in sub_val)
             if is_chk and not self._require_license_feature("checks_manage"):
                 return
-            inst_plan = (
-                {
+            inst_plan = meta.get("installment_plan") if is_inst else None
+            if is_inst and not isinstance(inst_plan, dict):
+                inst_plan = {
                     "down_payment": self.pr_srv_paid.get_value(),
-                    "count": int(self.sp_srv_inst_count.value()),
-                    "interval_days": int(self.sp_srv_inst_interval.value()),
-                    "start_due_date": self.dt_srv_inst_start.get_date() or self.get_today_date_str(),
+                    "count": 4,
+                    "interval_days": 30,
+                    "start_due_date": self.get_today_date_str(),
                     "cal_type": self.get_active_calendar(),
-                    "first_installment_paid": bool(hasattr(self, "chk_srv_inst_first_paid") and self.chk_srv_inst_first_paid.isChecked()),
+                    "first_installment_paid": True,
                 }
-                if is_inst else None
-            )
             op_name = str(self.active_employee.get("name") or "") if self.active_employee else "مدیر سیستم"
             ukwargs = {
                 "seller_employee_id": self.cb_srv_seller.currentData(),
@@ -11496,9 +10959,9 @@ class MainWindow(QMainWindow):
                 "settlement_status": status_val,
                 "settlement_subtype": sub_val,
                 "paid_amount": self.pr_srv_paid.get_value(),
-                "payment_type": ("installment" if is_inst else ("check" if is_chk else ("partial" if status_val == "تسویه جزئی" else "cash"))),
-                "check_due_date": self.dt_srv_chk_due.get_date() if (is_chk and hasattr(self, "dt_srv_chk_due")) else "",
-                "check_status": (self.cb_srv_chk_status.currentData() or "pending") if (is_chk and hasattr(self, "cb_srv_chk_status")) else "",
+                "payment_type": str(meta.get("payment_type") or ("installment" if is_inst else ("check" if is_chk else ("partial" if status_val == "تسویه جزئی" else "cash")))),
+                "check_due_date": str(meta.get("check_due_date") or "") if is_chk else "",
+                "check_status": str(meta.get("check_status") or "pending") if is_chk else "",
                 "installment_plan": inst_plan,
                 "extra_cost_total": hdr_extra,
                 "extra_cost_mode": (

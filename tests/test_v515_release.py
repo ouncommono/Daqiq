@@ -17,7 +17,7 @@ from licensing.device_identity import create_device_request_dict
 from utils import datetime_format
 from utils.i18n import get_active_language, set_active_language, tr
 from utils.ntp_sync import sync_ntp_time
-from utils.printing import PrintDocumentSpec, render_spec_to_html
+from utils.printing import PrintDocumentSpec, export_spec_to_docx, render_spec_to_html
 from utils.settlement_engine import (
     allocate_incidental_cost_per_unit,
     evaluate_amount_variance,
@@ -189,11 +189,25 @@ def test_v515_utc_timestamps_ntp_and_bilingual_printing(tmp_path):
             title="Sales Invoice",
             headers=["Item", "Qty", "Amount"],
             rows=[["ASUS VivoBook 15", "2", "15,000,000"]],
+            notes="Test LTR note",
             language="en",
         )
         html_en = render_spec_to_html(spec_en)
         assert "<html lang='en' dir='ltr'>" in html_en
         assert "15,000,000" in html_en
+        docx_path = str(tmp_path / "en_invoice.docx")
+        export_spec_to_docx(spec_en, docx_path)
+        import zipfile
+        with zipfile.ZipFile(docx_path, "r") as zf:
+            doc_xml = zf.read("word/document.xml").decode("utf-8", errors="ignore")
+            ftr_xml = zf.read("word/footer1.xml").decode("utf-8", errors="ignore")
+        import re as _re
+        plain_doc = _re.sub(r"<[^>]+>", "", doc_xml)
+        plain_ftr = _re.sub(r"<[^>]+>", "", ftr_xml)
+        assert "bidiVisual" not in doc_xml
+        assert "Print Date:" in plain_doc
+        assert "Notes: Test LTR note" in plain_doc
+        assert "Page " in plain_ftr and " of " in plain_ftr
     finally:
         set_active_language(prev_lang)
 
@@ -267,8 +281,12 @@ def test_v515_calendar_bounds_and_ui_requirements(tmp_path, monkeypatch):
         # Cash ledger print buttons & zero (+/-) in report headers & hidden inline panels
         assert hasattr(win, "btn_print_sup_cash")
         assert hasattr(win, "btn_print_cust_cash")
-        assert not win.sale_check_panel.isVisible()
-        assert not win.inst_plan_box.isVisible()
+        assert not hasattr(win, "sale_check_panel")
+        assert not hasattr(win, "inst_plan_box")
+        assert not hasattr(win, "cb_sale_subtype")
+        assert not hasattr(win, "cb_batch_subtype")
+        assert not hasattr(win, "cb_pf_subtype")
+        assert not hasattr(win, "cb_srv_subtype")
         for cols in main_mod.REPORT_AVAILABLE_COLUMNS.values():
             for c in cols:
                 assert "(+)" not in c and "(-)" not in c
