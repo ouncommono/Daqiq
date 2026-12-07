@@ -19,6 +19,7 @@ from decimal import Decimal, ROUND_HALF_EVEN
 from utils import datetime_format
 from utils.datetime_format import chronological_sort_key
 
+APP_VERSION = "4.8.4"
 # SQLite database schema version written into PRAGMA user_version and settings.schema_version.
 # Preserved as 484 for 100% zero-breaking compatibility with existing commercial retail DBs.
 SCHEMA_VERSION = 484
@@ -167,8 +168,6 @@ def get_live_app_version() -> str:
         except OSError:
             pass
     return "5.1.5"
-
-APP_VERSION = get_live_app_version()
 
 SQLITE_INTEGER_MIN = -(1 << 63)
 SQLITE_INTEGER_MAX = (1 << 63) - 1
@@ -1894,6 +1893,23 @@ class DatabaseManager:
                     FOREIGN KEY(service_id) REFERENCES service_catalog(id) ON DELETE SET NULL
                 )
             """)
+
+            # Targeted additive upgrade for v5.0.3 -> v5.1.0 databases (per-item proforma settlement columns).
+            if existing_tables and "proforma_items" in existing_tables:
+                pfi_cols = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(proforma_items)").fetchall()
+                }
+                for col_name, col_def in (
+                    ("settlement_status", "TEXT NOT NULL DEFAULT 'تسویه‌شده'"),
+                    ("settlement_subtype", "TEXT NOT NULL DEFAULT 'تسویه نقدی'"),
+                    ("paid_amount", "INTEGER NOT NULL DEFAULT 0 CHECK (paid_amount >= 0)"),
+                    ("payment_type", "TEXT NOT NULL DEFAULT 'cash' CHECK (payment_type IN ('cash', 'check', 'installment', 'partial'))"),
+                    ("check_due_date", "TEXT DEFAULT ''"),
+                    ("check_status", "TEXT DEFAULT ''"),
+                ):
+                    if col_name not in pfi_cols:
+                        conn.execute(f"ALTER TABLE proforma_items ADD COLUMN {col_name} {col_def}")
 
             validate_schema_column_order(conn)
 
@@ -4421,6 +4437,8 @@ class DatabaseManager:
                 if hdr_row and int(hdr_row["row_version"] or 1) != int(expected_existing_version):
                     raise ConcurrencyConflictError(
                         "این فاکتور خرید هم‌زمان توسط کاربر دیگری تغییر کرده است.",
+                        record_id=pinv,
+                        expected_version=int(expected_existing_version),
                         actual_version=int(hdr_row["row_version"] or 1),
                         live_row=dict(hdr_row),
                     )
@@ -5480,15 +5498,17 @@ class DatabaseManager:
                 if l_pt == "check":
                     self._record_check_tx(
                         conn,
+                        direction="receivable",
                         ref_type="sale",
                         ref_id=srow["id"],
                         invoice_number=invoice_number,
+                        customer_id=int(customer_id) if customer_id is not None else None,
                         party_name=customer_name,
+                        party_phone=customer_phone,
                         amount=l_tot,
-                        due_date=l_chk_due or sale_date_only,
+                        due_date=l_chk_due or sale_d_only,
                         status=l_chk_st or "pending",
-                        operator_name=op_name,
-                        now_str=mod_at,
+                        operator_name=operator_name,
                     )
             final_status = (
                 "تسویه‌شده" if final_paid_total >= total_invoice_amount
@@ -6459,15 +6479,17 @@ class DatabaseManager:
                 if l_pt == "check":
                     self._record_check_tx(
                         conn,
+                        direction="receivable",
                         ref_type="service",
                         ref_id=row_info["id"],
                         invoice_number=invoice_number,
+                        customer_id=int(customer_id) if customer_id is not None else None,
                         party_name=customer_name,
+                        party_phone=customer_phone,
                         amount=l_tot,
                         due_date=l_chk_due or srv_date_only,
                         status=l_chk_st or "pending",
-                        operator_name=op_name,
-                        now_str=mod_at,
+                        operator_name=operator_name,
                     )
             final_status = (
                 "تسویه‌شده" if final_paid_total >= total_invoice_bill
@@ -8479,9 +8501,9 @@ class DatabaseManager:
                 elif ref_type == "service":
                     if inv_st:
                         if clean_st == "bounced":
-                            conn.execute("UPDATE service_records SET check_status=?, settlement_status=?, paid_amount=0 WHERE invoice_number=?", (clean_st, inv_st, inv_no))
+                            conn.execute("UPDATE service_records SET check_status=?, settlement_status=?, paid_amount=0, net_profit=0-side_cost WHERE invoice_number=?", (clean_st, inv_st, inv_no))
                         else:
-                            conn.execute("UPDATE service_records SET check_status=?, settlement_status=?, paid_amount=MAX(paid_amount, ?) WHERE invoice_number=?", (clean_st, inv_st, chk_amt, inv_no))
+                            conn.execute("UPDATE service_records SET check_status=?, settlement_status=?, paid_amount=MAX(paid_amount, ?), net_profit=MAX(paid_amount, ?)-side_cost WHERE invoice_number=?", (clean_st, inv_st, chk_amt, chk_amt, inv_no))
                     else:
                         conn.execute("UPDATE service_records SET check_status=? WHERE invoice_number=?", (clean_st, inv_no))
                 if inv_st:
@@ -8524,13 +8546,15 @@ class DatabaseManager:
         new_pt = str(payment_type or "cash").strip().lower()
         if new_pt not in ("cash", "check", "installment", "partial"):
             new_pt = "cash"
-        raw_st = str(settlement_status or "تسویه‌شده").strip().replace("\u200c", " ")
-        if raw_st == "تسویه نشده":
+        norm_st = normalize_settlement_status_label(settlement_status or "تسویه شده")
+        if norm_st == "تسویه نشده":
             new_st = "تسویه‌نشده"
-        elif raw_st in ("تسویه ناقص", "تسویه جزئی"):
+        elif norm_st == "تسویه ناقص":
             new_st = "تسویه جزئی"
-        else:
+        elif norm_st == "تسویه شده":
             new_st = "تسویه‌شده"
+        else:
+            new_st = norm_st
         new_sub = resolve_detailed_settlement_subtype(
             new_pt, new_st, str(settlement_subtype or ""), is_purchase=is_purchase
         )
@@ -8565,8 +8589,8 @@ class DatabaseManager:
                     )
                 elif ref_type == "service":
                     conn.execute(
-                        "UPDATE service_records SET settlement_status=?, settlement_subtype=?, payment_type=?, paid_amount=?, check_status=? WHERE invoice_number=?",
-                        (new_st, new_sub, new_pt, new_paid, chk_st, inv_no),
+                        "UPDATE service_records SET settlement_status=?, settlement_subtype=?, payment_type=?, paid_amount=?, net_profit=?-side_cost, check_status=? WHERE invoice_number=?",
+                        (new_st, new_sub, new_pt, new_paid, new_paid, chk_st, inv_no),
                     )
                     conn.execute(
                         "UPDATE invoice_headers SET settlement_status=?, settlement_subtype=?, paid_amount=?, check_status=?, last_modified_by=?, last_modified_at=? WHERE invoice_kind='service' AND invoice_number=?",

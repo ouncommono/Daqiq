@@ -472,8 +472,13 @@ def build_purchase_voucher_spec(
 ) -> PrintDocumentSpec:
     """Clean B&W Purchase / Stock-In Receipt («رسید خرید و ثبت محموله»)."""
     shop = shop_info or {}
-    shop_name = str(shop.get("shop_name") or "فروشگاه دقیق").strip()
-    print_time = to_persian_digits(str(shop.get("print_time") or "-").strip())
+    try:
+        from utils.i18n import get_active_language
+        _top_lang = get_active_language()
+    except Exception:
+        _top_lang = "fa"
+    shop_name = str(shop.get("shop_name") or ("Daqiq Store" if _top_lang == "en" else "فروشگاه دقیق")).strip()
+    print_time = fmt_digits_for_lang(str(shop.get("print_time") or "-").strip(), _top_lang)
 
     headers = ["ردیف", "شناسه فاکتور خرید", "شناسه فاکتور تأمین‌کننده", "تاریخ و ساعت", "تأمین‌کننده", "کالا", "تعداد", "قیمت خرید واحد", "جمع کل (تومان)"]
     rows: List[List[str]] = []
@@ -554,8 +559,13 @@ def build_service_or_upgrade_spec(
 ) -> PrintDocumentSpec:
     """Customer-safe B&W Service Receipt («فاکتور خدمات فنی») or Hardware Upgrade Receipt («رسید ارتقای کالا»)."""
     shop = shop_info or {}
-    shop_name = str(shop.get("shop_name") or "فروشگاه دقیق").strip()
-    print_time = to_persian_digits(str(shop.get("print_time") or "-").strip())
+    try:
+        from utils.i18n import get_active_language
+        _top_lang = get_active_language()
+    except Exception:
+        _top_lang = "fa"
+    shop_name = str(shop.get("shop_name") or ("Daqiq Store" if _top_lang == "en" else "فروشگاه دقیق")).strip()
+    print_time = fmt_digits_for_lang(str(shop.get("print_time") or "-").strip(), _top_lang)
 
     if kind == "upgrades":
         headers = ["ردیف", "تاریخ", "شرح کالا / ارتقا", "جزئیات جدید", "تعداد", "مبلغ (تومان)"]
@@ -683,8 +693,13 @@ def build_section_table_spec(
     dashboard_low, dashboard_employees, products, suppliers, service_catalog,
     employees, customers, reports, and charts."""
     shop = shop_info or {}
-    shop_name = str(shop.get("shop_name") or "فروشگاه دقیق").strip()
-    print_time = to_persian_digits(str(shop.get("print_time") or "-").strip())
+    try:
+        from utils.i18n import get_active_language
+        _top_lang = get_active_language()
+    except Exception:
+        _top_lang = "fa"
+    shop_name = str(shop.get("shop_name") or ("Daqiq Store" if _top_lang == "en" else "فروشگاه دقیق")).strip()
+    print_time = fmt_digits_for_lang(str(shop.get("print_time") or "-").strip(), _top_lang)
     col_map = {str(h).strip(): i for i, h in enumerate(raw_headers)}
 
     def _get(row: Sequence[str], *candidates: str, default: str = "-") -> str:
@@ -1001,7 +1016,7 @@ def render_spec_to_html(spec: PrintDocumentSpec, *, is_a5: bool = True) -> str:
     is_rtl = str(getattr(spec, "language", "fa") or "fa").strip().lower() != "en"
     html_lang = "fa" if is_rtl else "en"
     html_dir = "rtl" if is_rtl else "ltr"
-    body_pt = "8.8pt" if is_a5 else "9.8pt"
+    body_pt = "9pt" if is_a5 else "10pt"
     title_pt = "11.5pt" if is_a5 else "13pt"
     meta_pt = "8pt" if is_a5 else "8.8pt"
     cell_pad = "3.5px 5px" if is_a5 else "5px 7px"
@@ -1348,11 +1363,12 @@ def configure_printer(
 def render_html_to_printer(html_content: str, printer: QPrinter) -> None:
     """Render HTML cleanly at native printer DPI across dynamic pages with running bilingual page footers."""
     doc = QTextDocument()
+    _hdr_probe = html_content.split("<body", 1)[0]
     is_ltr = (
-        "dir='ltr'" in html_content
-        or 'dir="ltr"' in html_content
-        or "lang='en'" in html_content
-        or 'lang="en"' in html_content
+        "lang='en'" in _hdr_probe
+        or 'lang="en"' in _hdr_probe
+        or "dir='ltr'" in _hdr_probe
+        or 'dir="ltr"' in _hdr_probe
     )
     font_family = "Segoe UI" if is_ltr else "B Nazanin"
     text_dir = Qt.LeftToRight if is_ltr else Qt.RightToLeft
@@ -1685,7 +1701,7 @@ def export_spec_to_docx(
 
     is_a5 = str(paper_size or "A5").strip().upper() == "A5"
     is_land = str(orientation or "").strip().lower() == "landscape"
-    body_pt = 8.8 if is_a5 else 9.8
+    body_pt = 9.0 if is_a5 else 10.0
     head_pt = 11.5 if is_a5 else 13.0
     meta_pt = 8.0 if is_a5 else 8.8
 
@@ -1799,7 +1815,7 @@ def export_spec_to_docx(
             p = cell.paragraphs[0]
             _p_dir(p)
             p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            _write_docx_runs_with_date_isolation(p, f"{mk}: {mv}", font_name=body_font, size_pt=meta_pt, bold=True)
+            _write_docx_runs_with_date_isolation(p, f"{mk}: {mv}", font_name=body_font, size_pt=meta_pt, bold=False)
 
     # Chart snapshot if present
     if spec.chart_png_bytes:
@@ -1853,7 +1869,7 @@ def export_spec_to_docx(
                 p = cell.paragraphs[0]
                 _p_dir(p)
                 p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                _write_docx_runs_with_date_isolation(p, str(val), font_name=body_font, size_pt=body_pt, bold=True)
+                _write_docx_runs_with_date_isolation(p, str(val), font_name=body_font, size_pt=body_pt, bold=False)
 
     # Summary block
     if spec.summary_pairs:
@@ -1897,7 +1913,7 @@ def export_spec_to_docx(
         np = nc.paragraphs[0]
         _p_dir(np)
         np.alignment = WD_ALIGN_PARAGRAPH.RIGHT if is_rtl else WD_ALIGN_PARAGRAPH.LEFT
-        _write_docx_runs_with_date_isolation(np, f"{notes_lbl}: {spec.notes}", font_name=body_font, size_pt=meta_pt, bold=True)
+        _write_docx_runs_with_date_isolation(np, f"{notes_lbl}: {spec.notes}", font_name=body_font, size_pt=meta_pt, bold=False)
 
     if spec.signatures:
         sig_p = doc.add_paragraph()

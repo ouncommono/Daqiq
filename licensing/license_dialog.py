@@ -1308,7 +1308,7 @@ class LicenseDialog(QDialog):
     def _copy_fingerprint(self):
         """Copy the hardware fingerprint to system clipboard."""
         fp = self.ed_hw_fp.text().strip()
-        if fp and not fp.startswith("خطا"):
+        if fp and not fp.startswith("خطا") and not fp.startswith("Error"):
             app = QApplication.instance()
             if app:
                 app.clipboard().setText(fp)

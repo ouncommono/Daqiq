@@ -1753,7 +1753,7 @@ class DatabaseBootstrapDialog(QDialog):
                 )
                 return
             if not _is_valid_sqlite_database_file(path):
-                _live_ver = get_live_app_version()
+                _live_ver = _load_app_version()
                 QMessageBox.critical(
                     self,
                     "پایگاه دادهٔ نامعتبر",
@@ -2059,8 +2059,11 @@ class MainWindow(QMainWindow):
             "dt_rep_from",
             "dt_rep_to",
             "dt_inst_pay_date",
+            "dt_sup_inst_pay_date",
             "dt_chart_from",
             "dt_chart_to",
+            "dt_emp_perf_from",
+            "dt_emp_perf_to",
         ):
             widget = getattr(self, attr, None)
             if widget is not None and hasattr(widget, "set_calendar_format"):
@@ -7983,7 +7986,7 @@ class MainWindow(QMainWindow):
         self._refresh_sale_cart_ui()
 
     def _on_sale_paid_edited(self, *_):
-        if self.cb_sale_status.currentText().strip().startswith("تسویه‌شده"):
+        if normalize_settlement_status_label(self.cb_sale_status.currentText()).startswith("تسویه شده"):
             self._sale_paid_manual = True
         self._recalc_sale_live()
 
@@ -10695,6 +10698,8 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "خطا در ثبت خدمت", str(exc))
 
     def _edit_selected_service_tariff(self):
+        if not self._require_license_write_allowed():
+            return
         if not self.selected_srv_cat_id:
             QMessageBox.warning(self, "انتخاب خدمت", "ابتدا یک خدمت را از جدول فهرست خدمات انتخاب کنید.")
             return
@@ -14335,7 +14340,7 @@ class MainWindow(QMainWindow):
                             "سود کل فروش": f"{r['total_profit']:,}",
                             "مبلغ کل فاکتور": f"{(int(r['total_amount'] or 0) + int(r['extra_cost_share'] or 0)):,}",
                             "دریافتی فروش": f"{r['paid_amount']:,}",
-                            "مانده حساب فروش": f"{receivable_balance(r['total_amount'], r['paid_amount'], r['settlement_status']):,}",
+                            "مانده حساب فروش": f"{receivable_balance(int(r['total_amount'] or 0) + int(r['extra_cost_share'] or 0), r['paid_amount'], r['settlement_status']):,}",
                             "وضعیت تسویه فروش": r["settlement_status"],
                             "نحوه تسویه فروش": resolve_detailed_settlement_subtype(
                                 r["payment_type"] if "payment_type" in r.keys() else "",
@@ -14364,7 +14369,7 @@ class MainWindow(QMainWindow):
         self.tbl_report.setSortingEnabled(False)
         self.tbl_report.clear()
         self.tbl_report.setColumnCount(len(headers))
-        _rep_lang = self.get_active_language() if hasattr(self, "get_active_language") else "fa"
+        _rep_lang = get_active_language()
         self.tbl_report.setHorizontalHeaderLabels([tr(h, lang=_rep_lang) for h in headers])
         for idx, h_text in enumerate(headers):
             h_item = self.tbl_report.horizontalHeaderItem(idx)
@@ -15484,11 +15489,11 @@ class MainWindow(QMainWindow):
                 self, "خطا در تنظیم ستون‌ها", "دست‌کم یک ستون باید برای خروجی اکسل انتخاب شود."
             )
             return
-        self._save_report_export_config_internal()
+        self._commit_report_export_settings()
         if hasattr(self, "_update_report_live"):
             self._update_report_live()
         QMessageBox.information(
-            self, "ویرایش لیست گزارش", f"تنظیمات ستون‌ها و ترتیب خروجی اکسل برای «{report_type}» در پیش‌نویس ذخیره شد (برای ثبت نهایی «ذخیره تنظیمات» را بزنید)."
+            self, "ویرایش لیست گزارش", f"تنظیمات ستون‌ها و ترتیب خروجی اکسل برای «{report_type}» ذخیره شد."
         )
 
     # =========================================================================
@@ -19784,10 +19789,14 @@ class MainWindow(QMainWindow):
                 r["customer_name"] or "-",
                 f"{r['service_fee']:,}",
                 (
-                    f"{service_financial_breakdown(r['service_fee'], r['paid_amount'], r['settlement_status'])[0]:+,}"
-                    if service_financial_breakdown(
-                        r["service_fee"], r["paid_amount"], r["settlement_status"]
-                    )[0] else "0"
+                    f"تشدید: {int(srv_diff):,}"
+                    if (srv_diff := (
+                        int(r["paid_amount"] or 0)
+                        - (int(r["service_fee"] or 0) + int(r.get("extra_cost_share") or 0))
+                        if normalize_settlement_status_label(r["settlement_status"]) == "تسویه شده"
+                        else 0
+                    )) > 0
+                    else (f"تخفیف: {abs(int(srv_diff)):,}" if srv_diff < 0 else "0")
                 ),
                 f"{r['side_cost']:,}",
                 f"{r['net_profit']:,}",

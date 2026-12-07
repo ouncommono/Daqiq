@@ -180,9 +180,11 @@ def apply_dialog_theme(dialog, is_dark=None, *, parent=None, db=None, include_me
         dialog.is_dark_theme = dark
     dialog.setAttribute(Qt.WA_StyledBackground, True)
     dialog.setAutoFillBackground(True)
+    is_en = False
     try:
         from utils.i18n import get_active_language
-        _dlg_dir = Qt.LeftToRight if get_active_language() == "en" else Qt.RightToLeft
+        is_en = get_active_language() == "en"
+        _dlg_dir = Qt.LeftToRight if is_en else Qt.RightToLeft
     except Exception:
         _dlg_dir = Qt.RightToLeft
     dialog.setLayoutDirection(_dlg_dir)
@@ -239,8 +241,7 @@ def apply_dialog_theme(dialog, is_dark=None, *, parent=None, db=None, include_me
         }}
         QGroupBox::title {{
             subcontrol-origin: margin;
-            subcontrol-position: top right;
-            right: 12px;
+            subcontrol-position: {"top left; left: 12px;" if is_en else "top right; right: 12px;"}
             padding: 0 8px;
             color: {muted};
         }}

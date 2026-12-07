@@ -127,11 +127,13 @@ def evaluate_settlement_status(
     # 1-پ: Cash (immediate or future-dated)
     if method == METHOD_CASH:
         if cash_finalized and not cash_due_date:
+            rem = max(0, total - paid) if paid > 0 else 0
+            st = STATUS_PARTIAL if (0 < paid < total) else STATUS_SETTLED
             return {
-                "status": STATUS_SETTLED,
+                "status": st,
                 "method": METHOD_CASH,
                 "paid_amount": paid if paid > 0 else total,
-                "remaining_debt": max(0, total - paid) if paid > 0 else 0,
+                "remaining_debt": rem,
                 "overdue_count": 0,
                 "due_today_count": 0,
             }
