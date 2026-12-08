@@ -140,34 +140,35 @@ def to_ascii_digits(text: Any) -> str:
     return str(text).translate(_PERSIAN_TO_ASCII)
 
 
-def default_print_filename(prefix: str = "Daqiq", ext: str = "pdf", calendar_mode: str = "jalali") -> str:
-    """Generate a descriptive timestamped export filename (Daqiq_<Date>_<Time>.<ext>)."""
-    import datetime as _dt
-    try:
-        import jdatetime as _jdt
-    except Exception:
-        _jdt = None
-    now_g = _dt.datetime.now()
-    if str(calendar_mode or "jalali").lower() == "jalali" and _jdt is not None:
-        now_j = _jdt.datetime.fromgregorian(datetime=now_g)
-        date_part = now_j.strftime("%Y-%m-%d")
-    else:
-        date_part = now_g.strftime("%Y-%m-%d")
-    time_part = now_g.strftime("%H-%M-%S")
+def default_print_filename(
+    prefix: str = "Daqiq",
+    ext: str = "pdf",
+    calendar_mode: str = "jalali",
+    tz_name: Optional[str] = None,
+) -> str:
+    """Generate a descriptive timestamped export filename using active calendar/timezone/NTP clock."""
+    from utils import datetime_format as _dtf
+
+    date_part = _dtf.get_today_date(cal_type=str(calendar_mode or "jalali"), tz_name=tz_name).replace("/", "-")
+    time_part = _dtf.get_now_time(time_fmt="24h", tz_name=tz_name).replace(":", "-")
     safe_prefix = re.sub(r"[^A-Za-z0-9_\-]+", "_", str(prefix or "Daqiq")).strip("_") or "Daqiq"
     clean_ext = str(ext or "pdf").lstrip(".")
     return f"{safe_prefix}_{date_part}_{time_part}.{clean_ext}"
 
 
-def _fmt_int_fa(val: Any) -> str:
+def _fmt_int_lang(val: Any, language: str = "fa") -> str:
     if val is None or isinstance(val, bool):
-        return "۰"
+        return fmt_digits_for_lang("0", language)
     if isinstance(val, (int, float)):
-        return to_persian_digits(f"{int(round(val)):,}")
+        return fmt_digits_for_lang(f"{int(round(val)):,}", language)
     clean = to_ascii_digits(str(val)).replace(",", "").strip()
     if clean.lstrip("-").isdigit():
-        return to_persian_digits(f"{int(clean):,}")
-    return to_persian_digits(str(val).strip() or "۰")
+        return fmt_digits_for_lang(f"{int(clean):,}", language)
+    return fmt_digits_for_lang(str(val).strip() or "0", language)
+
+
+def _fmt_int_fa(val: Any) -> str:
+    return _fmt_int_lang(val, "fa")
 
 
 def _esc(val: Any) -> str:
@@ -223,24 +224,31 @@ def build_sales_invoice_spec(
 ) -> PrintDocumentSpec:
     """Customer-only concise Sales Invoice («فاکتور فروش»): zero internal cost, profit, batch, or tech jargon."""
     shop = shop_info or {}
-    shop_name = str(shop.get("shop_name") or "فروشگاه دقیق").strip()
+    try:
+        from utils.i18n import get_active_language
+        _lang = get_active_language()
+    except Exception:
+        _lang = "fa"
+    is_en = _lang == "en"
+    unit_lbl = "Toman" if is_en else "تومان"
+    shop_name = str(shop.get("shop_name") or ("Daqiq Store" if is_en else "فروشگاه دقیق")).strip()
     shop_phone = str(shop.get("phone") or "").strip()
-    print_time = to_persian_digits(str(shop.get("print_time") or "-").strip())
+    print_time = fmt_digits_for_lang(str(shop.get("print_time") or "-").strip(), _lang)
 
     first = records[0] if records else {}
-    inv_nos = list(dict.fromkeys(str(r.get("invoice_number") or "").strip() for r in records if str(r.get("invoice_number") or "").strip()))
-    inv_display = "، ".join(inv_nos) if inv_nos else "-"
+    inv_nos = list(dict.fromkeys(to_ascii_digits(str(r.get("invoice_number") or "").strip()) for r in records if str(r.get("invoice_number") or "").strip()))
+    inv_display = (", " if is_en else "، ").join(inv_nos) if inv_nos else "-"
     customer = str(first.get("customer_name") or "").strip()
     cust_phone = str(first.get("customer_phone") or "").strip()
     seller_name = str(first.get("seller_name") or first.get("employee_name") or "").strip()
-    sale_dt = to_persian_digits(str(first.get("sale_datetime") or print_time or "-").strip())
+    sale_dt = fmt_digits_for_lang(str(first.get("sale_datetime") or print_time or "-").strip(), _lang)
 
     meta: List[Tuple[str, str]] = [
-        ("شماره فاکتور", inv_display),
-        ("تاریخ و ساعت", sale_dt),
-        ("خریدار", customer if customer and customer != "-" else "-"),
-        ("تلفن خریدار", to_persian_digits(cust_phone) if cust_phone and cust_phone != "-" else "-"),
-        ("فروشنده", seller_name if seller_name and seller_name != "-" else "-"),
+        ("Invoice No." if is_en else "شماره فاکتور", inv_display),
+        ("Date & Time" if is_en else "تاریخ و ساعت", sale_dt),
+        ("Customer" if is_en else "خریدار", customer if customer and customer != "-" else "-"),
+        ("Customer Phone" if is_en else "تلفن خریدار", fmt_digits_for_lang(cust_phone, _lang) if cust_phone and cust_phone != "-" else "-"),
+        ("Seller" if is_en else "فروشنده", seller_name if seller_name and seller_name != "-" else "-"),
     ]
 
     rows: List[List[str]] = []
@@ -256,17 +264,17 @@ def build_sales_invoice_spec(
 
     for r in records:
         w = str(r.get("warranty_text") or "").strip()
-        if w and w not in ("ندارد", "-", "بدون گارانتی"):
+        if w and w not in ("ندارد", "-", "بدون گارانتی", "None"):
             has_warranty = True
 
-    headers = ["ردیف", "شرح کالا"]
+    headers = ["Row" if is_en else "ردیف", "Item Description" if is_en else "شرح کالا"]
     right_cols = {1}
     if has_warranty:
-        headers.append("گارانتی")
+        headers.append("Warranty" if is_en else "گارانتی")
         widths = [7, 41, 16, 8, 14, 14]
     else:
         widths = [7, 51, 10, 16, 16]
-    headers.extend(["تعداد", "فی (تومان)", "مبلغ کل (تومان)"])
+    headers.extend(["Qty" if is_en else "تعداد", f"Unit Price ({unit_lbl})" if is_en else "فی (تومان)", f"Total ({unit_lbl})" if is_en else "مبلغ کل (تومان)"])
 
     for idx, item in enumerate(records, 1):
         qty = int(item.get("qty") or 0)
@@ -292,20 +300,19 @@ def build_sales_invoice_spec(
         ):
             any_installment = True
 
-        # Concise customer-facing item label (brand + model only, never category/batch/internal codes)
         bm = " ".join(
             v for v in (str(item.get("brand") or "").strip(), str(item.get("model") or "").strip())
             if v
         )
-        raw_title = str(item.get("product_title") or item.get("description") or "کالا").strip()
+        raw_title = str(item.get("product_title") or item.get("description") or ("Item" if is_en else "کالا")).strip()
         if not bm and "|" in raw_title:
             raw_title = raw_title.split("|", 1)[1].strip() or raw_title
-        title = bm or raw_title
-        row = [to_persian_digits(idx), title]
+        title = to_ascii_digits(bm or raw_title)
+        row = [fmt_digits_for_lang(idx, _lang), title]
         if has_warranty:
             w = str(item.get("warranty_text") or "").strip()
-            row.append(to_persian_digits(w if w and w != "-" else "ندارد"))
-        row.extend([_fmt_int_fa(qty), _fmt_int_fa(unit_price), _fmt_int_fa(line_total)])
+            row.append(fmt_digits_for_lang(w if w and w != "-" else ("None" if is_en else "ندارد"), _lang))
+        row.extend([_fmt_int_lang(qty, _lang), _fmt_int_lang(unit_price, _lang), _fmt_int_lang(line_total, _lang)])
         rows.append(row)
 
         n = str(item.get("notes") or "").strip()
@@ -318,11 +325,11 @@ def build_sales_invoice_spec(
 
     summary: List[Tuple[str, str]] = []
     if grand_discount > 0:
-        summary.append(("تخفیف کل", f"{_fmt_int_fa(grand_discount)} تومان"))
+        summary.append(("Total Discount" if is_en else "تخفیف کل", f"{_fmt_int_lang(grand_discount, _lang)} {unit_lbl}"))
     if total_extra_hdr > 0:
-        summary.append(("جمع کل اقلام", f"{_fmt_int_fa(grand_total)} تومان"))
-        summary.append(("هزینه جانبی فاکتور", f"{_fmt_int_fa(total_extra_hdr)} تومان"))
-    summary.append(("جمع کل قابل پرداخت", f"{_fmt_int_fa(grand_payable)} تومان"))
+        summary.append(("Items Subtotal" if is_en else "جمع کل اقلام", f"{_fmt_int_lang(grand_total, _lang)} {unit_lbl}"))
+        summary.append(("Invoice Incidental Cost" if is_en else "هزینه جانبی فاکتور", f"{_fmt_int_lang(total_extra_hdr, _lang)} {unit_lbl}"))
+    summary.append(("Total Payable" if is_en else "جمع کل قابل پرداخت", f"{_fmt_int_lang(grand_payable, _lang)} {unit_lbl}"))
     remaining = max(0, grand_payable - grand_paid)
     first_item = records[0] if records else {}
     sub_lbl = str(first_item.get("settlement_subtype") or "").strip()
@@ -333,38 +340,42 @@ def build_sales_invoice_spec(
     )
     chk_due = str(first_item.get("check_due_date") or "").strip()
     chk_st = str(first_item.get("check_status") or "").strip()
-    chk_st_fa = {"pending": "در انتظار وصول", "cleared": "وصول شده", "bounced": "برگشتی"}.get(chk_st, "")
+    chk_st_lbl = (
+        {"pending": "Pending", "cleared": "Cleared", "bounced": "Bounced"}.get(chk_st, "")
+        if is_en
+        else {"pending": "در انتظار وصول", "cleared": "وصول شده", "bounced": "برگشتی"}.get(chk_st, "")
+    )
     pay_adj = grand_paid - grand_payable if (st_lbl == "تسویه‌شده" and grand_paid > 0 and grand_paid != grand_payable) else 0
     if pay_adj != 0:
-        lbl_adj = "تخفیف تسویه" if pay_adj < 0 else "تشدید تسویه"
-        summary.append((lbl_adj, f"{_fmt_int_fa(abs(pay_adj))} تومان"))
+        lbl_adj = ("Settlement Discount" if pay_adj < 0 else "Settlement Surcharge") if is_en else ("تخفیف تسویه" if pay_adj < 0 else "تشدید تسویه")
+        summary.append((lbl_adj, f"{_fmt_int_lang(abs(pay_adj), _lang)} {unit_lbl}"))
     if is_chk:
-        chk_parts = [sub_lbl or ("تسویه جزئی (چکی)" if remaining > 0 else "تسویه چکی")]
+        chk_parts = [sub_lbl or (("Partial (Check)" if remaining > 0 else "Check Settlement") if is_en else ("تسویه جزئی (چکی)" if remaining > 0 else "تسویه چکی"))]
         if chk_due:
-            chk_parts.append(f"سررسید: {to_persian_digits(chk_due)}")
-        if chk_st_fa:
-            chk_parts.append(chk_st_fa)
-        summary.append(("نحوه پرداخت", " — ".join(chk_parts)))
-        summary.append(("مبلغ پرداخت‌شده", f"{_fmt_int_fa(grand_paid)} تومان"))
+            chk_parts.append(f"{'Due' if is_en else 'سررسید'}: {fmt_digits_for_lang(chk_due, _lang)}")
+        if chk_st_lbl:
+            chk_parts.append(chk_st_lbl)
+        summary.append(("Payment Method" if is_en else "نحوه پرداخت", " — ".join(chk_parts)))
+        summary.append(("Paid Amount" if is_en else "مبلغ پرداخت‌شده", f"{_fmt_int_lang(grand_paid, _lang)} {unit_lbl}"))
         if remaining > 0:
-            summary.append(("مانده حساب", f"{_fmt_int_fa(remaining)} تومان"))
+            summary.append(("Remaining Balance" if is_en else "مانده حساب", f"{_fmt_int_lang(remaining, _lang)} {unit_lbl}"))
     elif any_installment:
-        summary.append(("نحوه پرداخت", sub_lbl or "تسویه جزئی (اقساطی)"))
-        summary.append(("مبلغ پرداخت‌شده / پیش‌پرداخت", f"{_fmt_int_fa(grand_paid)} تومان"))
-        summary.append(("مانده حساب", f"{_fmt_int_fa(remaining)} تومان"))
+        summary.append(("Payment Method" if is_en else "نحوه پرداخت", sub_lbl or ("Partial (Installment)" if is_en else "تسویه جزئی (اقساطی)")))
+        summary.append(("Paid / Down Payment" if is_en else "مبلغ پرداخت‌شده / پیش‌پرداخت", f"{_fmt_int_lang(grand_paid, _lang)} {unit_lbl}"))
+        summary.append(("Remaining Balance" if is_en else "مانده حساب", f"{_fmt_int_lang(remaining, _lang)} {unit_lbl}"))
     elif remaining > 0 and st_lbl != "تسویه‌شده":
-        summary.append(("وضعیت پرداخت", sub_lbl or st_lbl))
-        summary.append(("مبلغ پرداخت‌شده", f"{_fmt_int_fa(grand_paid)} تومان"))
-        summary.append(("مانده حساب", f"{_fmt_int_fa(remaining)} تومان"))
+        summary.append(("Payment Status" if is_en else "وضعیت پرداخت", sub_lbl or st_lbl))
+        summary.append(("Paid Amount" if is_en else "مبلغ پرداخت‌شده", f"{_fmt_int_lang(grand_paid, _lang)} {unit_lbl}"))
+        summary.append(("Remaining Balance" if is_en else "مانده حساب", f"{_fmt_int_lang(remaining, _lang)} {unit_lbl}"))
     else:
-        summary.append(("وضعیت پرداخت", sub_lbl or "تسویه نقدی"))
-        summary.append(("مبلغ پرداخت‌شده", f"{_fmt_int_fa(grand_paid)} تومان"))
+        summary.append(("Payment Status" if is_en else "وضعیت پرداخت", sub_lbl or ("Cash Settlement" if is_en else "تسویه نقدی")))
+        summary.append(("Paid Amount" if is_en else "مبلغ پرداخت‌شده", f"{_fmt_int_lang(grand_paid, _lang)} {unit_lbl}"))
 
     return PrintDocumentSpec(
         section_key="sales",
-        title="فاکتور فروش",
+        title="Sales Invoice" if is_en else "فاکتور فروش",
         shop_name=shop_name,
-        shop_phone=to_persian_digits(shop_phone),
+        shop_phone=fmt_digits_for_lang(shop_phone, _lang),
         print_time=print_time,
         meta_pairs=meta,
         headers=headers,
@@ -373,7 +384,7 @@ def build_sales_invoice_spec(
         col_widths_pct=widths,
         summary_pairs=summary,
         notes=" | ".join(dict.fromkeys(clean_notes)),
-        signatures=("مهر و امضای فروشنده", "امضای خریدار"),
+        signatures=("Seller Stamp & Signature", "Customer Signature") if is_en else ("مهر و امضای فروشنده", "امضای خریدار"),
         customer_privacy_strict=True,
     )
 
@@ -384,29 +395,40 @@ def build_proforma_invoice_spec(
 ) -> PrintDocumentSpec:
     """Customer-only Proforma Invoice («پیش‌فاکتور فروش»): displays ONLY brand + model without cost/profit."""
     shop = shop_info or {}
-    shop_name = str(shop.get("shop_name") or "فروشگاه دقیق").strip()
+    try:
+        from utils.i18n import get_active_language
+        _lang = get_active_language()
+    except Exception:
+        _lang = "fa"
+    is_en = _lang == "en"
+    unit_lbl = "Toman" if is_en else "تومان"
+    shop_name = str(shop.get("shop_name") or ("Daqiq Store" if is_en else "فروشگاه دقیق")).strip()
     shop_phone = str(shop.get("phone") or "").strip()
-    print_time = to_persian_digits(str(shop.get("print_time") or "-").strip())
+    print_time = fmt_digits_for_lang(str(shop.get("print_time") or "-").strip(), _lang)
 
     first = records[0] if records else {}
-    pf_nos = list(dict.fromkeys(str(r.get("proforma_number") or "").strip() for r in records if str(r.get("proforma_number") or "").strip()))
-    pf_display = "، ".join(pf_nos) if pf_nos else "-"
+    pf_nos = list(dict.fromkeys(to_ascii_digits(str(r.get("proforma_number") or "").strip()) for r in records if str(r.get("proforma_number") or "").strip()))
+    pf_display = (", " if is_en else "، ").join(pf_nos) if pf_nos else "-"
     customer = str(first.get("customer_name") or "").strip()
     cust_phone = str(first.get("customer_phone") or "").strip()
     seller_name = str(first.get("seller_name") or first.get("employee_name") or "").strip()
-    pf_dt = to_persian_digits(str(first.get("proforma_datetime") or print_time or "-").strip())
-    valid_until = to_persian_digits(str(first.get("valid_until") or "").strip())
+    pf_dt = fmt_digits_for_lang(str(first.get("proforma_datetime") or print_time or "-").strip(), _lang)
+    valid_until = fmt_digits_for_lang(str(first.get("valid_until") or "").strip(), _lang)
 
     meta: List[Tuple[str, str]] = [
-        ("شماره پیش‌فاکتور", pf_display),
-        ("تاریخ صدور", pf_dt),
-        ("تاریخ اعتبار", valid_until if valid_until and valid_until != "-" else "-"),
-        ("خریدار", customer if customer and customer != "-" else "-"),
-        ("تلفن خریدار", to_persian_digits(cust_phone) if cust_phone and cust_phone != "-" else "-"),
-        ("فروشنده", seller_name if seller_name and seller_name != "-" else "-"),
+        ("Proforma No." if is_en else "شماره پیش‌فاکتور", pf_display),
+        ("Issue Date" if is_en else "تاریخ صدور", pf_dt),
+        ("Valid Until" if is_en else "تاریخ اعتبار", valid_until if valid_until and valid_until != "-" else "-"),
+        ("Customer" if is_en else "خریدار", customer if customer and customer != "-" else "-"),
+        ("Customer Phone" if is_en else "تلفن خریدار", fmt_digits_for_lang(cust_phone, _lang) if cust_phone and cust_phone != "-" else "-"),
+        ("Seller" if is_en else "فروشنده", seller_name if seller_name and seller_name != "-" else "-"),
     ]
 
-    headers = ["ردیف", "شرح کالا", "تعداد", "فی (تومان)", "مبلغ کل (تومان)"]
+    headers = (
+        ["Row", "Item Description", "Qty", f"Unit Price ({unit_lbl})", f"Total ({unit_lbl})"]
+        if is_en
+        else ["ردیف", "شرح کالا", "تعداد", "فی (تومان)", "مبلغ کل (تومان)"]
+    )
     widths = [8, 48, 10, 16, 18]
     rows: List[List[str]] = []
     grand_total = 0
@@ -418,22 +440,22 @@ def build_proforma_invoice_spec(
         line_total = int(item.get("line_total") or (qty * unit_price))
         grand_total += line_total
         pf_key = str(item.get("proforma_number") or f"__pf_{idx}")
-        if item.get("hdr_extra_cost_total") is not None and pf_key not in pf_extra_seen:
+        if str(item.get("hdr_extra_cost_mode") or "separate") != "proportional" and item.get("hdr_extra_cost_total") is not None and pf_key not in pf_extra_seen:
             pf_extra_seen[pf_key] = int(item.get("hdr_extra_cost_total") or 0)
         bm = " ".join(
             v for v in (str(item.get("brand") or "").strip(), str(item.get("model") or "").strip())
             if v
         )
-        raw_title = str(item.get("product_title") or item.get("description") or "کالا").strip()
+        raw_title = str(item.get("product_title") or item.get("description") or ("Item" if is_en else "کالا")).strip()
         if not bm and "|" in raw_title:
             raw_title = raw_title.split("|", 1)[1].strip() or raw_title
-        title = bm or raw_title
+        title = to_ascii_digits(bm or raw_title)
         rows.append([
-            to_persian_digits(idx),
+            fmt_digits_for_lang(idx, _lang),
             title,
-            _fmt_int_fa(qty),
-            _fmt_int_fa(unit_price),
-            _fmt_int_fa(line_total),
+            _fmt_int_lang(qty, _lang),
+            _fmt_int_lang(unit_price, _lang),
+            _fmt_int_lang(line_total, _lang),
         ])
         n = str(item.get("notes") or "").strip()
         if n and not any(bad in n.lower() for bad in FORBIDDEN_SALES_INVOICE_TERMS):
@@ -442,26 +464,26 @@ def build_proforma_invoice_spec(
     pf_extra = sum(pf_extra_seen.values())
     pf_grand_total = grand_total + pf_extra
     summary = [
-        ("تعداد ردیف", to_persian_digits(len(rows))),
+        ("Item Count" if is_en else "تعداد ردیف", fmt_digits_for_lang(len(rows), _lang)),
     ]
     if pf_extra > 0:
-        summary.append(("جمع کل اقلام", f"{_fmt_int_fa(grand_total)} تومان"))
-        summary.append(("هزینه جانبی پیش‌فاکتور", f"{_fmt_int_fa(pf_extra)} تومان"))
-    summary.append(("جمع کل پیش‌فاکتور", f"{_fmt_int_fa(pf_grand_total)} تومان"))
+        summary.append(("Items Subtotal" if is_en else "جمع کل اقلام", f"{_fmt_int_lang(grand_total, _lang)} {unit_lbl}"))
+        summary.append(("Proforma Incidental Cost" if is_en else "هزینه جانبی پیش‌فاکتور", f"{_fmt_int_lang(pf_extra, _lang)} {unit_lbl}"))
+    summary.append(("Proforma Grand Total" if is_en else "جمع کل پیش‌فاکتور", f"{_fmt_int_lang(pf_grand_total, _lang)} {unit_lbl}"))
     return PrintDocumentSpec(
         section_key="proformas",
-        title="پیش‌فاکتور فروش",
+        title="Proforma Invoice" if is_en else "پیش‌فاکتور فروش",
         shop_name=shop_name,
-        shop_phone=to_persian_digits(shop_phone),
+        shop_phone=fmt_digits_for_lang(shop_phone, _lang),
         print_time=print_time,
         meta_pairs=meta,
         headers=headers,
         rows=rows,
-        right_align_cols=set(),
+        right_align_cols={1},
         col_widths_pct=widths,
         summary_pairs=summary,
         notes=" | ".join(dict.fromkeys(clean_notes)),
-        signatures=("مهر و امضای فروشنده", "تأیید خریدار"),
+        signatures=("Seller Stamp & Signature", "Customer Approval") if is_en else ("مهر و امضای فروشنده", "تأیید خریدار"),
         customer_privacy_strict=True,
     )
 
@@ -477,10 +499,16 @@ def build_purchase_voucher_spec(
         _top_lang = get_active_language()
     except Exception:
         _top_lang = "fa"
-    shop_name = str(shop.get("shop_name") or ("Daqiq Store" if _top_lang == "en" else "فروشگاه دقیق")).strip()
+    is_en = _top_lang == "en"
+    unit_lbl = "Toman" if is_en else "تومان"
+    shop_name = str(shop.get("shop_name") or ("Daqiq Store" if is_en else "فروشگاه دقیق")).strip()
     print_time = fmt_digits_for_lang(str(shop.get("print_time") or "-").strip(), _top_lang)
 
-    headers = ["ردیف", "شناسه فاکتور خرید", "شناسه فاکتور تأمین‌کننده", "تاریخ و ساعت", "تأمین‌کننده", "کالا", "تعداد", "قیمت خرید واحد", "جمع کل (تومان)"]
+    headers = (
+        ["Row", "Purchase Inv.", "Supplier Inv.", "Date & Time", "Supplier", "Product", "Qty", "Unit Purchase Price", f"Total ({unit_lbl})"]
+        if is_en
+        else ["ردیف", "شناسه فاکتور خرید", "شناسه فاکتور تأمین‌کننده", "تاریخ و ساعت", "تأمین‌کننده", "کالا", "تعداد", "قیمت خرید واحد", "جمع کل (تومان)"]
+    )
     rows: List[List[str]] = []
     grand_total = 0
     grand_paid_row = 0
@@ -491,7 +519,7 @@ def build_purchase_voucher_spec(
         tot = int(rec.get("total_bill") or 0)
         paid = int(rec.get("paid_amount") or 0)
         inv_key = str(rec.get("purchase_invoice_code") or rec.get("batch_code") or rec.get("invoice_number") or f"__b_{idx}")
-        if str(rec.get("hdr_extra_cost_mode") or "") == "separate" and rec.get("hdr_extra_cost_total") is not None:
+        if str(rec.get("hdr_extra_cost_mode") or "separate") != "proportional" and rec.get("hdr_extra_cost_total") is not None:
             inv_sep_extra.setdefault(inv_key, int(rec.get("hdr_extra_cost_total") or 0))
         if rec.get("hdr_paid_amount") is not None:
             inv_paid_seen.setdefault(inv_key, int(rec.get("hdr_paid_amount") or 0))
@@ -500,15 +528,15 @@ def build_purchase_voucher_spec(
         grand_total += tot
         grand_paid_row += paid
         rows.append([
-            to_persian_digits(idx),
-            str(rec.get("purchase_invoice_code") or rec.get("batch_code") or "-"),
-            str(rec.get("invoice_number") or "-"),
-            to_persian_digits(rec.get("purchase_date") or "-"),
+            fmt_digits_for_lang(idx, _top_lang),
+            to_ascii_digits(str(rec.get("purchase_invoice_code") or rec.get("batch_code") or "-")),
+            to_ascii_digits(str(rec.get("invoice_number") or "-")),
+            fmt_digits_for_lang(rec.get("purchase_date") or "-", _top_lang),
             str(rec.get("supplier_name") or "-"),
-            str(rec.get("product_title") or "-"),
-            _fmt_int_fa(rec.get("initial_qty")),
-            _fmt_int_fa(rec.get("unit_purchase_price")),
-            _fmt_int_fa(tot),
+            to_ascii_digits(str(rec.get("product_title") or "-")),
+            _fmt_int_lang(rec.get("initial_qty"), _top_lang),
+            _fmt_int_lang(rec.get("unit_purchase_price"), _top_lang),
+            _fmt_int_lang(tot, _top_lang),
         ])
 
     sep_extra = sum(inv_sep_extra.values())
@@ -517,38 +545,38 @@ def build_purchase_voucher_spec(
     grand_rem = max(0, grand_payable - grand_paid)
     summary_pairs = []
     if sep_extra > 0:
-        summary_pairs.append(("جمع اقلام محموله", f"{_fmt_int_fa(grand_total)} تومان"))
-        summary_pairs.append(("هزینه جانبی فاکتور خرید", f"{_fmt_int_fa(sep_extra)} تومان"))
+        summary_pairs.append(("Batch Items Subtotal" if is_en else "جمع اقلام محموله", f"{_fmt_int_lang(grand_total, _top_lang)} {unit_lbl}"))
+        summary_pairs.append(("Purchase Incidental Cost" if is_en else "هزینه جانبی فاکتور خرید", f"{_fmt_int_lang(sep_extra, _top_lang)} {unit_lbl}"))
     summary_pairs.extend([
-        ("جمع کل فاکتورهای خرید", f"{_fmt_int_fa(grand_payable)} تومان"),
-        ("جمع پرداخت‌شده", f"{_fmt_int_fa(grand_paid)} تومان"),
-        ("مانده بدهی به تأمین‌کننده", f"{_fmt_int_fa(grand_rem)} تومان"),
+        ("Purchase Invoices Total" if is_en else "جمع کل فاکتورهای خرید", f"{_fmt_int_lang(grand_payable, _top_lang)} {unit_lbl}"),
+        ("Total Paid" if is_en else "جمع پرداخت‌شده", f"{_fmt_int_lang(grand_paid, _top_lang)} {unit_lbl}"),
+        ("Supplier Payable Balance" if is_en else "مانده بدهی به تأمین‌کننده", f"{_fmt_int_lang(grand_rem, _top_lang)} {unit_lbl}"),
     ])
     first_b = records[0] if records else {}
     b_sub = str(first_b.get("settlement_subtype") or "").strip()
     b_st = str(first_b.get("settlement_status") or "تسویه‌شده").strip()
     chk_notes = [
-        f"{str(rec.get('settlement_subtype'))} (سررسید: {to_persian_digits(rec.get('check_due_date') or '-')})"
+        f"{str(rec.get('settlement_subtype'))} ({'Due' if is_en else 'سررسید'}: {fmt_digits_for_lang(rec.get('check_due_date') or '-', _top_lang)})"
         for rec in records
         if str(rec.get("settlement_subtype") or "") == "تسویه چکی"
     ]
     if chk_notes:
-        summary_pairs.append(("جزئیات تسویه", chk_notes[0]))
+        summary_pairs.append(("Settlement Details" if is_en else "جزئیات تسویه", chk_notes[0]))
     elif b_sub or b_st:
-        summary_pairs.append(("نحوه تسویه", b_sub or b_st))
+        summary_pairs.append(("Settlement Method" if is_en else "نحوه تسویه", b_sub or b_st))
 
     return PrintDocumentSpec(
         section_key="batches",
-        title="رسید خرید و ثبت محموله",
+        title="Purchase & Stock-In Receipt" if is_en else "رسید خرید و ثبت محموله",
         shop_name=shop_name,
         print_time=print_time,
-        meta_pairs=[("تعداد اقلام", to_persian_digits(len(records))), ("تاریخ چاپ", print_time)],
+        meta_pairs=[("Item Count" if is_en else "تعداد اقلام", fmt_digits_for_lang(len(records), _top_lang)), ("Print Date" if is_en else "تاریخ چاپ", print_time)],
         headers=headers,
         rows=rows,
-        right_align_cols=set(),
+        right_align_cols={5},
         col_widths_pct=[5, 11, 12, 12, 13, 19, 7, 10, 11],
         summary_pairs=summary_pairs,
-        signatures=("امضای انباردار / خریدار", "تأیید مدیریت"),
+        signatures=("Storekeeper / Buyer Signature", "Management Approval") if is_en else ("امضای انباردار / خریدار", "تأیید مدیریت"),
     )
 
 
@@ -564,11 +592,17 @@ def build_service_or_upgrade_spec(
         _top_lang = get_active_language()
     except Exception:
         _top_lang = "fa"
-    shop_name = str(shop.get("shop_name") or ("Daqiq Store" if _top_lang == "en" else "فروشگاه دقیق")).strip()
+    is_en = _top_lang == "en"
+    unit_lbl = "Toman" if is_en else "تومان"
+    shop_name = str(shop.get("shop_name") or ("Daqiq Store" if is_en else "فروشگاه دقیق")).strip()
     print_time = fmt_digits_for_lang(str(shop.get("print_time") or "-").strip(), _top_lang)
 
     if kind == "upgrades":
-        headers = ["ردیف", "تاریخ", "شرح کالا / ارتقا", "جزئیات جدید", "تعداد", "مبلغ (تومان)"]
+        headers = (
+            ["Row", "Date", "Item / Upgrade Description", "New Specs", "Qty", f"Amount ({unit_lbl})"]
+            if is_en
+            else ["ردیف", "تاریخ", "شرح کالا / ارتقا", "جزئیات جدید", "تعداد", "مبلغ (تومان)"]
+        )
         rows = []
         tot = 0
         for idx, rec in enumerate(records, 1):
@@ -576,31 +610,35 @@ def build_service_or_upgrade_spec(
             unit_add = int(rec.get("added_cost_unit") or 0)
             line_tot = qty * unit_add
             tot += line_tot
-            desc = str(rec.get("part_desc") or "ارتقای سخت‌افزاری").strip()
+            desc = to_ascii_digits(str(rec.get("part_desc") or ("Hardware Upgrade" if is_en else "ارتقای سخت‌افزاری")).strip())
             rows.append([
-                to_persian_digits(idx),
-                to_persian_digits(rec.get("upgrade_date") or "-"),
+                fmt_digits_for_lang(idx, _top_lang),
+                fmt_digits_for_lang(rec.get("upgrade_date") or "-", _top_lang),
                 desc,
-                str(rec.get("new_specs") or "-"),
-                _fmt_int_fa(qty),
-                _fmt_int_fa(line_tot),
+                to_ascii_digits(str(rec.get("new_specs") or "-")),
+                _fmt_int_lang(qty, _top_lang),
+                _fmt_int_lang(line_tot, _top_lang),
             ])
         return PrintDocumentSpec(
             section_key="upgrades",
-            title="رسید ارتقای کالا",
+            title="Hardware Upgrade Receipt" if is_en else "رسید ارتقای کالا",
             shop_name=shop_name,
             print_time=print_time,
-            meta_pairs=[("تعداد اقلام", to_persian_digits(len(records))), ("تاریخ چاپ", print_time)],
+            meta_pairs=[("Item Count" if is_en else "تعداد اقلام", fmt_digits_for_lang(len(records), _top_lang)), ("Print Date" if is_en else "تاریخ چاپ", print_time)],
             headers=headers,
             rows=rows,
             right_align_cols={2, 3},
             col_widths_pct=[7, 15, 28, 28, 8, 14],
-            summary_pairs=[("جمع کل مبلغ ارتقا", f"{_fmt_int_fa(tot)} تومان")],
-            signatures=("امضای کارشناس فنی", "امضای مشتری"),
+            summary_pairs=[("Total Upgrade Amount" if is_en else "جمع کل مبلغ ارتقا", f"{_fmt_int_lang(tot, _top_lang)} {unit_lbl}")],
+            signatures=("Technician Signature", "Customer Signature") if is_en else ("امضای کارشناس فنی", "امضای مشتری"),
             customer_privacy_strict=True,
         )
 
-    headers = ["ردیف", "شماره فاکتور", "تاریخ", "خدمت انجام‌شده", "وضعیت", "مبلغ (تومان)"]
+    headers = (
+        ["Row", "Invoice No.", "Date", "Service Performed", "Status", f"Amount ({unit_lbl})"]
+        if is_en
+        else ["ردیف", "شماره فاکتور", "تاریخ", "خدمت انجام‌شده", "وضعیت", "مبلغ (تومان)"]
+    )
     rows = []
     tot_fee = 0
     tot_paid_row = 0
@@ -612,17 +650,17 @@ def build_service_or_upgrade_spec(
     cust_phone = str(first.get("customer_phone") or "").strip()
     tech_name = str(first.get("technician_name") or first.get("seller_name") or "").strip()
     meta = [
-        ("تعداد ردیف", to_persian_digits(len(records))),
-        ("نام مشتری", cust if cust and cust != "-" else "-"),
-        ("تلفن مشتری", to_persian_digits(cust_phone) if cust_phone and cust_phone != "-" else "-"),
-        ("مسئول", tech_name if tech_name and tech_name != "-" else "-"),
-        ("تاریخ چاپ", print_time),
+        ("Row Count" if is_en else "تعداد ردیف", fmt_digits_for_lang(len(records), _top_lang)),
+        ("Customer" if is_en else "نام مشتری", cust if cust and cust != "-" else "-"),
+        ("Customer Phone" if is_en else "تلفن مشتری", fmt_digits_for_lang(cust_phone, _top_lang) if cust_phone and cust_phone != "-" else "-"),
+        ("Technician / Responsible" if is_en else "مسئول", tech_name if tech_name and tech_name != "-" else "-"),
+        ("Print Date" if is_en else "تاریخ چاپ", print_time),
     ]
     for idx, rec in enumerate(records, 1):
         fee = int(rec.get("service_fee") or 0)
         paid = int(rec.get("paid_amount") or 0)
         inv_key = str(rec.get("invoice_number") or f"__sr_{idx}")
-        if str(rec.get("hdr_extra_cost_mode") or "") == "separate" and rec.get("hdr_extra_cost_total") is not None:
+        if str(rec.get("hdr_extra_cost_mode") or "separate") != "proportional" and rec.get("hdr_extra_cost_total") is not None:
             inv_sep_extra.setdefault(inv_key, int(rec.get("hdr_extra_cost_total") or 0))
         if rec.get("hdr_paid_amount") is not None:
             inv_paid_seen.setdefault(inv_key, int(rec.get("hdr_paid_amount") or 0))
@@ -634,12 +672,12 @@ def build_service_or_upgrade_spec(
         desc = str(rec.get("description") or "").strip()
         service_txt = f"{sname} — {desc}" if desc and desc != "-" else sname
         rows.append([
-            to_persian_digits(idx),
-            str(rec.get("invoice_number") or "-"),
-            to_persian_digits(rec.get("service_datetime") or "-"),
+            fmt_digits_for_lang(idx, _top_lang),
+            to_ascii_digits(str(rec.get("invoice_number") or "-")),
+            fmt_digits_for_lang(rec.get("service_datetime") or "-", _top_lang),
             service_txt,
             str(rec.get("settlement_status") or "تسویه‌شده"),
-            _fmt_int_fa(fee),
+            _fmt_int_lang(fee, _top_lang),
         ])
     sep_extra = sum(inv_sep_extra.values())
     tot_payable = max(sum(inv_total_seen.values()), tot_fee + sep_extra) if inv_total_seen else (tot_fee + sep_extra)
@@ -647,25 +685,26 @@ def build_service_or_upgrade_spec(
     rem = max(0, tot_payable - tot_paid)
     summary = []
     if sep_extra > 0:
-        summary.append(("جمع خدمات", f"{_fmt_int_fa(tot_fee)} تومان"))
-        summary.append(("هزینه جانبی فاکتور", f"{_fmt_int_fa(sep_extra)} تومان"))
-    summary.append(("جمع کل هزینه خدمات", f"{_fmt_int_fa(tot_payable)} تومان"))
+        summary.append(("Services Subtotal" if is_en else "جمع خدمات", f"{_fmt_int_lang(tot_fee, _top_lang)} {unit_lbl}"))
+        summary.append(("Invoice Incidental Cost" if is_en else "هزینه جانبی فاکتور", f"{_fmt_int_lang(sep_extra, _top_lang)} {unit_lbl}"))
+    summary.append(("Total Service Fee" if is_en else "جمع کل هزینه خدمات", f"{_fmt_int_lang(tot_payable, _top_lang)} {unit_lbl}"))
     srv_sub = str(first.get("settlement_subtype") or "").strip()
     srv_st = str(first.get("settlement_status") or "تسویه‌شده").strip()
     if srv_st == "تسویه‌شده" and tot_paid > 0 and tot_paid != tot_payable:
         adj_srv = tot_paid - tot_payable
-        summary.append(("تخفیف خدمت" if adj_srv < 0 else "تشدید خدمت", f"{_fmt_int_fa(abs(adj_srv))} تومان"))
+        adj_lbl = ("Service Discount" if adj_srv < 0 else "Service Surcharge") if is_en else ("تخفیف خدمت" if adj_srv < 0 else "تشدید خدمت")
+        summary.append((adj_lbl, f"{_fmt_int_lang(abs(adj_srv), _top_lang)} {unit_lbl}"))
     if srv_sub == "تسویه چکی":
         chk_due = str(first.get("check_due_date") or "").strip()
-        summary.append(("نحوه پرداخت", f"تسویه چکی (سررسید: {to_persian_digits(chk_due)})" if chk_due else "تسویه چکی"))
+        summary.append(("Payment Method" if is_en else "نحوه پرداخت", f"{'Check' if is_en else 'تسویه چکی'} ({'Due' if is_en else 'سررسید'}: {fmt_digits_for_lang(chk_due, _top_lang)})" if chk_due else ("Check Settlement" if is_en else "تسویه چکی")))
     elif srv_sub or srv_st:
-        summary.append(("نحوه تسویه", srv_sub or srv_st))
-    summary.append(("مبلغ پرداخت‌شده", f"{_fmt_int_fa(tot_paid)} تومان"))
+        summary.append(("Settlement Method" if is_en else "نحوه تسویه", srv_sub or srv_st))
+    summary.append(("Paid Amount" if is_en else "مبلغ پرداخت‌شده", f"{_fmt_int_lang(tot_paid, _top_lang)} {unit_lbl}"))
     if rem > 0 and srv_st != "تسویه‌شده":
-        summary.append(("مانده حساب", f"{_fmt_int_fa(rem)} تومان"))
+        summary.append(("Remaining Balance" if is_en else "مانده حساب", f"{_fmt_int_lang(rem, _top_lang)} {unit_lbl}"))
     return PrintDocumentSpec(
         section_key="service_records",
-        title="فاکتور خدمات و تعمیرات",
+        title="Service & Repair Invoice" if is_en else "فاکتور خدمات و تعمیرات",
         shop_name=shop_name,
         print_time=print_time,
         meta_pairs=meta,
@@ -674,9 +713,32 @@ def build_service_or_upgrade_spec(
         right_align_cols={3},
         col_widths_pct=[7, 13, 16, 36, 13, 15],
         summary_pairs=summary,
-        signatures=("مهر و امضای مرکز خدمات", "امضای مشتری"),
+        signatures=("Service Center Stamp & Signature", "Customer Signature") if is_en else ("مهر و امضای مرکز خدمات", "امضای مشتری"),
         customer_privacy_strict=True,
     )
+
+
+def _localize_section_spec(spec: PrintDocumentSpec, language: str) -> PrintDocumentSpec:
+    """Translate section table spec headers/title/meta/summary/digits when UI language is English."""
+    if not str(language or "fa").lower().startswith("en"):
+        return spec
+    try:
+        from utils.i18n import tr
+    except Exception:
+        def tr(text, lang=None):
+            return text
+
+    def _en_txt(val: Any) -> str:
+        s = to_ascii_digits(str(val or ""))
+        return s.replace("تومان", "Toman").replace("عدد", "pcs")
+
+    spec.title = tr(spec.title, lang="en")
+    spec.headers = [tr(h, lang="en") for h in spec.headers]
+    spec.meta_pairs = [(tr(k, lang="en"), _en_txt(tr(v, lang="en"))) for k, v in spec.meta_pairs]
+    spec.summary_pairs = [(tr(k, lang="en"), _en_txt(tr(v, lang="en"))) for k, v in spec.summary_pairs]
+    spec.rows = [[_en_txt(c) for c in row] for row in spec.rows]
+    spec.signatures = tuple(tr(s, lang="en") for s in spec.signatures) if spec.signatures else None
+    return spec
 
 
 def build_section_table_spec(
@@ -694,20 +756,24 @@ def build_section_table_spec(
     employees, customers, reports, and charts."""
     shop = shop_info or {}
     try:
-        from utils.i18n import get_active_language
+        from utils.i18n import get_active_language, tr
         _top_lang = get_active_language()
     except Exception:
         _top_lang = "fa"
-    shop_name = str(shop.get("shop_name") or ("Daqiq Store" if _top_lang == "en" else "فروشگاه دقیق")).strip()
+        def tr(text, lang=None):
+            return text
+    is_en = _top_lang == "en"
+    shop_name = str(shop.get("shop_name") or ("Daqiq Store" if is_en else "فروشگاه دقیق")).strip()
     print_time = fmt_digits_for_lang(str(shop.get("print_time") or "-").strip(), _top_lang)
     col_map = {str(h).strip(): i for i, h in enumerate(raw_headers)}
 
     def _get(row: Sequence[str], *candidates: str, default: str = "-") -> str:
         for c in candidates:
-            if c in col_map and col_map[c] < len(row):
-                val = str(row[col_map[c]] or "").strip()
-                if val:
-                    return val
+            for key in (c, tr(c, lang="en")):
+                if key in col_map and col_map[key] < len(row):
+                    val = str(row[col_map[key]] or "").strip()
+                    if val:
+                        return val
         return default
 
     def _to_int(val: str) -> int:
@@ -732,7 +798,7 @@ def build_section_table_spec(
                 _fmt_int_fa(mn),
                 _fmt_int_fa(deficit),
             ])
-        return PrintDocumentSpec(
+        return _localize_section_spec(PrintDocumentSpec(
             section_key=section_key,
             title="گزارش هشدار موجودی",
             shop_name=shop_name,
@@ -742,7 +808,7 @@ def build_section_table_spec(
             rows=rows,
             right_align_cols={1, 2},
             col_widths_pct=[7, 35, 22, 12, 12, 12],
-        )
+        ), _top_lang)
 
     if section_key == "dashboard_employees":
         headers = ["ردیف", "نام فروشنده", "تعداد فروش", "مبلغ کل فروش (تومان)", "تخفیف", "سود (تومان)"]
@@ -762,7 +828,7 @@ def build_section_table_spec(
                 to_persian_digits(_get(r, "تخفیف داده شده", default="۰")),
                 to_persian_digits(_get(r, "سود حاصل از فروش", default="۰")),
             ])
-        return PrintDocumentSpec(
+        return _localize_section_spec(PrintDocumentSpec(
             section_key=section_key,
             title="گزارش عملکرد فروشندگان",
             shop_name=shop_name,
@@ -776,7 +842,7 @@ def build_section_table_spec(
                 ("مجموع تعداد فروش", f"{_fmt_int_fa(tot_cnt)} عدد"),
                 ("جمع کل فروش", f"{_fmt_int_fa(tot_sales)} تومان"),
             ],
-        )
+        ), _top_lang)
 
     if section_key == "products":
         headers = ["ردیف", "کد کالا", "عنوان کالا", "دسته‌بندی / زیرمجموعه", "موجودی کل", "تعداد فروش", "وضعیت"]
@@ -793,7 +859,7 @@ def build_section_table_spec(
                 to_persian_digits(_get(r, "تعداد فروش", default="۰")),
                 _get(r, "وضعیت موجودی"),
             ])
-        return PrintDocumentSpec(
+        return _localize_section_spec(PrintDocumentSpec(
             section_key=section_key,
             title="فهرست و موجودی کالاها",
             shop_name=shop_name,
@@ -803,7 +869,7 @@ def build_section_table_spec(
             rows=rows,
             right_align_cols={2, 3},
             col_widths_pct=[7, 11, 25, 25, 10, 10, 12],
-        )
+        ), _top_lang)
 
     if section_key == "suppliers":
         headers = ["ردیف", "نام تأمین‌کننده", "تلفن تماس", "تعداد محموله", "جمع خرید (تومان)", "پرداخت‌شده", "مانده بدهی"]
@@ -821,7 +887,7 @@ def build_section_table_spec(
                 to_persian_digits(_get(r, "مجموع پرداخت‌شده (تومان)", default="۰")),
                 _fmt_int_fa(debt),
             ])
-        return PrintDocumentSpec(
+        return _localize_section_spec(PrintDocumentSpec(
             section_key=section_key,
             title="صورتحساب تأمین‌کنندگان",
             shop_name=shop_name,
@@ -832,7 +898,7 @@ def build_section_table_spec(
             right_align_cols={1},
             col_widths_pct=[7, 25, 14, 11, 15, 14, 14],
             summary_pairs=[("جمع کل مانده بدهی", f"{_fmt_int_fa(tot_debt)} تومان")],
-        )
+        ), _top_lang)
 
     if section_key == "customers":
         headers = ["ردیف", "نام مشتری", "تلفن", "تعداد خرید", "جمع خرید (تومان)", "پرداخت‌شده", "مانده بدهی", "اقساط معوق"]
@@ -851,7 +917,7 @@ def build_section_table_spec(
                 _fmt_int_fa(debt),
                 to_persian_digits(_get(r, "اقساط معوق", "اقساط سررسید گذشته", default="۰")),
             ])
-        return PrintDocumentSpec(
+        return _localize_section_spec(PrintDocumentSpec(
             section_key="customers",
             title="صورتحساب مشتریان و وضعیت اقساط",
             shop_name=shop_name,
@@ -862,7 +928,7 @@ def build_section_table_spec(
             right_align_cols={1},
             col_widths_pct=[6, 22, 13, 9, 15, 14, 12, 9],
             summary_pairs=[("جمع مطالبات مشتریان", f"{_fmt_int_fa(tot_debt)} تومان")],
-        )
+        ), _top_lang)
 
     if section_key == "employees":
         headers = ["ردیف", "نام کاربر", "نقش / سمت", "تلفن", "سطح دسترسی", "وضعیت", "تاریخ ثبت"]
@@ -877,7 +943,7 @@ def build_section_table_spec(
                 _get(r, "وضعیت فعالیت"),
                 to_persian_digits(_get(r, "تاریخ ایجاد")),
             ])
-        return PrintDocumentSpec(
+        return _localize_section_spec(PrintDocumentSpec(
             section_key=section_key,
             title="فهرست کاربران و سطوح دسترسی",
             shop_name=shop_name,
@@ -887,7 +953,7 @@ def build_section_table_spec(
             rows=rows,
             right_align_cols={1, 2, 4},
             col_widths_pct=[7, 22, 16, 14, 16, 11, 14],
-        )
+        ), _top_lang)
 
     if section_key == "service_catalog":
         headers = ["ردیف", "کد خدمت", "نوع خدمت", "عنوان خدمت", "هزینه خدمت (تومان)", "هزینه جانبی پیش‌فرض"]
@@ -901,7 +967,7 @@ def build_section_table_spec(
                 to_persian_digits(_get(r, "هزینه خدمت (تومان)", default="۰")),
                 to_persian_digits(_get(r, "هزینه جانبی پیش‌فرض", default="۰")),
             ])
-        return PrintDocumentSpec(
+        return _localize_section_spec(PrintDocumentSpec(
             section_key=section_key,
             title="تعرفه خدمات فنی",
             shop_name=shop_name,
@@ -911,7 +977,7 @@ def build_section_table_spec(
             rows=rows,
             right_align_cols={2, 3},
             col_widths_pct=[7, 12, 18, 33, 15, 15],
-        )
+        ), _top_lang)
 
     if section_key == "employee_performance":
         headers = [
@@ -938,7 +1004,7 @@ def build_section_table_spec(
                 to_persian_digits(_get(r, "اقساط وصول‌شده (تومان)", default="۰")),
                 _fmt_int_fa(prf),
             ])
-        return PrintDocumentSpec(
+        return _localize_section_spec(PrintDocumentSpec(
             section_key="employee_performance",
             title=report_title or "گزارش بازه‌ای عملکرد کاربران",
             shop_name=shop_name,
@@ -952,7 +1018,7 @@ def build_section_table_spec(
                 ("مجموع فروش بازه", f"{_fmt_int_fa(tot_rev)} تومان"),
                 ("مجموع سودآوری", f"{_fmt_int_fa(tot_prof)} تومان"),
             ],
-        )
+        ), _top_lang)
 
     title_fallback = {
         "reports": report_title or "گزارش جامع عملکرد",

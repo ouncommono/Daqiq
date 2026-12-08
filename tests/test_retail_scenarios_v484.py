@@ -354,7 +354,7 @@ def test_scenario4_schema_v484_and_store_workflow_sweep(qapp, tmp_path):
     and end-to-end multi-stage retail store workflow.
     """
     assert APP_VERSION == "4.8.4"
-    assert SCHEMA_VERSION == 484
+    assert SCHEMA_VERSION == 515
 
     db_path = str(tmp_path / "Daqiq.db")
     db = create_and_initialize_database(db_path)
@@ -362,7 +362,7 @@ def test_scenario4_schema_v484_and_store_workflow_sweep(qapp, tmp_path):
     # Schema integrity check
     with db.get_connection() as conn:
         validate_schema_column_order(conn)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 484
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 515
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         emp_cols = tuple(r["name"] for r in conn.execute("PRAGMA table_info(employees)").fetchall())
         assert emp_cols == EXPECTED_SCHEMA_COLUMNS["employees"]

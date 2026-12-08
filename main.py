@@ -1445,8 +1445,7 @@ def _prompt_database_password(parent=None, prompt_text="رمز عبور پایگ
 
 
 class DatetimeMigrationChoiceDialog(QDialog):
-    """3-button dialog when calendar or time format changes."""
-    MIGRATE_ALL = 1
+    """Confirmation dialog when display calendar, time format, or timezone changes."""
     APPLY_NEW_ONLY = 2
     CANCEL = 0
 
@@ -1471,10 +1470,11 @@ class DatetimeMigrationChoiceDialog(QDialog):
             tz_line = f"\n• موقعیت زمانی: از «{from_tz}» به «{to_tz}»"
 
         msg = (
-            f"قالب تقویم، ساعت یا موقعیت زمانی تغییر کرده است:\n"
+            f"قالب نمایشی تقویم، ساعت یا موقعیت زمانی تغییر کرده است:\n"
             f"• تقویم: از «{from_cal_name}» به «{to_cal_name}»\n"
             f"• ساعت: از «{from_time_name}» به «{to_time_name}»{tz_line}\n\n"
-            f"لطفاً نحوه اعمال این تغییر را مشخص نمایید:"
+            f"توجه: سوابق تاریخی در پایگاه داده به‌صورت استاندارد جهانی (UTC میلادی) "
+            f"محفوظ می‌مانند و بازنویسی نمی‌شوند؛ این تغییر فقط نحوه نمایش و گزارش‌گیری را به‌روزرسانی می‌کند."
         )
         lbl = QLabel(msg)
         lbl.setWordWrap(True)
@@ -1484,11 +1484,7 @@ class DatetimeMigrationChoiceDialog(QDialog):
         btn_layout = QHBoxLayout()
         btn_layout.setSpacing(10)
 
-        btn_migrate_all = QPushButton("تغییر تاریخ و ساعت تمامی اطلاعات قبلی")
-        btn_migrate_all.setStyleSheet("background-color: #0284c7; color: white; font-weight: bold; padding: 8px 10px; border-radius: 6px;")
-        btn_migrate_all.clicked.connect(self._choose_all)
-
-        btn_new_only = QPushButton("اعمال فقط برای جدید")
+        btn_new_only = QPushButton("اعمال قالب نمایشی جدید")
         btn_new_only.setStyleSheet("background-color: #059669; color: white; font-weight: bold; padding: 8px 10px; border-radius: 6px;")
         btn_new_only.clicked.connect(self._choose_new)
 
@@ -1496,19 +1492,13 @@ class DatetimeMigrationChoiceDialog(QDialog):
         btn_cancel.setStyleSheet("background-color: #6b7280; color: white; font-weight: bold; padding: 8px 10px; border-radius: 6px;")
         btn_cancel.clicked.connect(self._choose_cancel)
 
-        btn_layout.addWidget(btn_migrate_all)
         btn_layout.addWidget(btn_new_only)
         btn_layout.addWidget(btn_cancel)
 
         layout.addLayout(btn_layout)
         self.is_dark_theme = apply_dialog_theme(self, parent=parent)
-        btn_migrate_all.setStyleSheet("background-color: #0284c7; color: white; font-weight: bold; padding: 8px 10px; border-radius: 6px;")
         btn_new_only.setStyleSheet("background-color: #059669; color: white; font-weight: bold; padding: 8px 10px; border-radius: 6px;")
         btn_cancel.setStyleSheet("background-color: #6b7280; color: white; font-weight: bold; padding: 8px 10px; border-radius: 6px;")
-
-    def _choose_all(self):
-        self.choice = self.MIGRATE_ALL
-        self.accept()
 
     def _choose_new(self):
         self.choice = self.APPLY_NEW_ONLY
@@ -1919,6 +1909,8 @@ class MainWindow(QMainWindow):
         self._table_print_buttons = {}
         self._dashboard_card_styles = []
         self.catalog_config = self._effective_product_catalog_config()
+        from utils.app_services import ApplicationServices
+        self.app_services = ApplicationServices(self.db)
         self._catalog_settings_state = CatalogSettingsState()
         self._settings_snapshot = None
         self._staged_db_password_action = None
@@ -1940,13 +1932,13 @@ class MainWindow(QMainWindow):
             app.installEventFilter(polisher)
             app._accounting_message_box_polisher = polisher
         self.tabs.currentChanged.connect(self._on_main_tab_changed)
+        saved_lang = str(self.db.get_setting("language", "fa") or "fa").strip().lower()
+        set_active_language("en" if saved_lang == "en" else "fa")
         self._setup_timers()
         self.refresh_all_data()
         self._sync_date_widgets_calendar()
         self._apply_employee_permissions(select_first_unlocked=True)
         self._sync_all_default_operators()
-        saved_lang = str(self.db.get_setting("language", "fa") or "fa").strip().lower()
-        set_active_language("en" if saved_lang == "en" else "fa")
         if saved_lang == "en":
             apply_language_to_widget_tree(self, "en")
 
@@ -3816,7 +3808,7 @@ class MainWindow(QMainWindow):
                         self.lbl_ntp_status.setText(f"⚠️ آفلاین / خطا: {res.get('error') or 'عدم دسترسی به سرور زمان'}")
                 self._update_clock()
 
-            QTimer.singleShot(0, _apply_ui)
+            QTimer.singleShot(0, self, _apply_ui)
 
         sync_ntp_async(server=server, callback=_on_done)
 
@@ -5281,6 +5273,8 @@ class MainWindow(QMainWindow):
         self.tbl_products.clearSelection()
 
     def _save_new_product(self):
+        if not self._require_license_write_allowed():
+            return
         cat = self.cb_prod_cat.currentText().strip() or "سایر موارد"
         sub = self.specs_widget.get_sub_category()
         brand = self.ed_prod_brand.text().strip()
@@ -5386,6 +5380,8 @@ class MainWindow(QMainWindow):
         return "cancel"
 
     def _update_selected_product(self):
+        if not self._require_license_write_allowed():
+            return
         specs = self.specs_widget.get_specs_dict()
         if not self.selected_product_id:
             QMessageBox.warning(self, "انتخاب کالا", "ابتدا کالای موردنظر را از جدول انتخاب کنید.")
@@ -6482,6 +6478,8 @@ class MainWindow(QMainWindow):
             self.pr_batch_paid.set_value(0)
 
     def _save_new_batch(self):
+        if not self._require_license_write_allowed():
+            return
         hdr_extra = self.pr_batch_extra.get_value()
         if hdr_extra > 0 and not self._require_license_feature("incidental_costs"):
             return
@@ -6605,7 +6603,7 @@ class MainWindow(QMainWindow):
                     exp_ver = conflict.existing_version if choice == "replace" else None
 
             self.refresh_all_data()
-            if was_multi_cart:
+            if was_multi_cart or is_installment or is_check:
                 self._reset_batch_after_submit()
             else:
                 self._restore_persistent_batch_form(
@@ -6726,6 +6724,7 @@ class MainWindow(QMainWindow):
         self._selected_batch_row_version = int(picked.get("row_version") or 1)
 
         if len(inv_items) > 1:
+            self._cart_loading["batch"] = True
             self._editing_batch_cart_idx = next(
                 (i for i, it in enumerate(inv_items) if int(it["id"]) == int(self.selected_batch_id)),
                 0,
@@ -6815,9 +6814,13 @@ class MainWindow(QMainWindow):
             self.catalog_config.get("colors") or [],
             self._decode_colors(picked.get("colors_json")),
         )
+        self._cart_loading["batch"] = False
+        self._set_cart_dirty_state("batch", False)
         self._refresh_batch_cart_ui()
 
     def _update_selected_batch(self):
+        if not self._require_license_write_allowed():
+            return
         if not self.selected_batch_id and not getattr(self, "_editing_purchase_invoice_code", None):
             return
         try:
@@ -8132,6 +8135,8 @@ class MainWindow(QMainWindow):
         )
 
     def _save_new_sale(self):
+        if not self._require_license_write_allowed():
+            return
         cart = list(getattr(self, "_sale_cart_items", []) or [])
         if not cart:
             prod = self.cb_sale_prod.currentData()
@@ -8255,7 +8260,7 @@ class MainWindow(QMainWindow):
                         settlement_status=db_settlement_status,
                         settlement_subtype=subtype_val,
                         paid_amount=kept_paid,
-                        payment_type=("installment" if is_installment else ("check" if is_check else ("partial" if kept_status == "تسویه جزئی" else "cash"))),
+                        payment_type=str(meta.get("payment_type") or ("installment" if is_installment else ("check" if is_check else ("partial" if kept_status == "تسویه جزئی" else "cash")))),
                         check_due_date=chk_due,
                         check_status=chk_status,
                         installment_plan=inst_plan_payload,
@@ -8443,6 +8448,7 @@ class MainWindow(QMainWindow):
         self._selected_sale_customer_id = detail.get("customer_id")
 
         if len(inv_items) > 1:
+            self._cart_loading["sale"] = True
             self._editing_sale_cart_idx = next(
                 (i for i, it in enumerate(inv_items) if int(it["id"]) == int(self.selected_sale_id)),
                 0,
@@ -8586,8 +8592,12 @@ class MainWindow(QMainWindow):
             self.cb_war_months.setCurrentIndex(0)
         self.dt_war_end.set_date(sale.get("warranty_end") or "")
         self._refresh_sale_cart_ui()
+        self._cart_loading["sale"] = False
+        self._set_cart_dirty_state("sale", False)
 
     def _update_selected_sale(self):
+        if not self._require_license_write_allowed():
+            return
         if not self.selected_sale_id and not getattr(self, "_editing_sale_invoice_number", None):
             return
         hdr_extra = self.pr_sale_extra.get_value() if hasattr(self, "pr_sale_extra") else 0
@@ -8706,6 +8716,7 @@ class MainWindow(QMainWindow):
                 "specifications": self.ed_sale_specs.text().strip(),
                 "colors": selected_colors,
                 "customer_phone": self.ed_sale_phone.text().strip(),
+                "customer_id": getattr(self, "_selected_sale_customer_id", None),
                 "sale_datetime": (self.dt_sale_date.get_date() if hasattr(self, "dt_sale_date") else None),
                 "expected_row_version": getattr(self, "_selected_sale_row_version", None),
             }
@@ -10651,6 +10662,8 @@ class MainWindow(QMainWindow):
 
     def _add_new_service_tariff(self):
         """Register a new tariff, explicitly handling duplicate codes and surfacing failures."""
+        if not self._require_license_write_allowed():
+            return
         name = self.ed_srv_name.text().strip()
         if not name:
             QMessageBox.warning(self, "خطا", "عنوان خدمت را وارد کنید.")
@@ -10703,19 +10716,28 @@ class MainWindow(QMainWindow):
         if not self.selected_srv_cat_id:
             QMessageBox.warning(self, "انتخاب خدمت", "ابتدا یک خدمت را از جدول فهرست خدمات انتخاب کنید.")
             return
-        self.db.save_service_catalog(
-            self.selected_srv_cat_id,
-            self.ed_srv_code.text().strip(),
-            self.cb_srv_type.currentText(),
-            self.ed_srv_name.text().strip(),
-            self.pr_srv_def_fee.get_value(),
-            self.pr_srv_def_side.get_value(),
-            "",
-        )
-        self.refresh_all_data()
-        QMessageBox.information(self, "ویرایش شد", "تعرفه خدمت بروزرسانی شد (سوابق قبلی تغییر نکردند).")
+        name = self.ed_srv_name.text().strip()
+        if not name:
+            QMessageBox.warning(self, "خطا", "عنوان خدمت نمی‌تواند خالی باشد.")
+            return
+        try:
+            self.db.save_service_catalog(
+                self.selected_srv_cat_id,
+                self.ed_srv_code.text().strip(),
+                self.cb_srv_type.currentText(),
+                name,
+                self.pr_srv_def_fee.get_value(),
+                self.pr_srv_def_side.get_value(),
+                "",
+            )
+            self.refresh_all_data()
+            QMessageBox.information(self, "ویرایش شد", "تعرفه خدمت بروزرسانی شد (سوابق قبلی تغییر نکردند).")
+        except Exception as exc:
+            QMessageBox.critical(self, "خطا در ویرایش خدمت", str(exc))
 
     def _delete_selected_service_tariff(self):
+        if not self._require_license_write_allowed():
+            return
         if not self.selected_srv_cat_id:
             return
         try:
@@ -10753,6 +10775,10 @@ class MainWindow(QMainWindow):
             self.pr_srv_paid.set_value(int(d["default_fee"]) * qty)
 
     def _save_new_service_record(self):
+        if not self._require_license_write_allowed():
+            return
+        if not self._require_license_feature("services"):
+            return
         cart = list(getattr(self, "_srv_cart_items", []) or [])
         if len(cart) > 1 and not self._require_license_feature("multi_item_invoices"):
             return
@@ -10881,6 +10907,7 @@ class MainWindow(QMainWindow):
                     "service_name": str(it.get("service_name") or ""),
                     "service_fee": int(it["service_fee"]),
                     "side_cost": int(it.get("side_cost") or 0),
+                    "qty": max(1, int(it.get("qty") or 1)),
                     "description": str(it.get("description") or ""),
                 }
                 for it in inv_items
@@ -10944,11 +10971,16 @@ class MainWindow(QMainWindow):
         self.cb_srv_status.blockSignals(False)
         self._on_srv_status_changed(st_lbl)
         self._set_settlement_meta("srv", detail)
-        self.pr_srv_paid.set_value(int(detail.get("paid_amount") or 0))
+        loaded_paid = int(detail.get("paid_amount") or 0)
         self.ed_srv_desc.setText(str(picked.get("description") or ""))
         self._refresh_srv_cart_ui()
+        self.pr_srv_paid.set_value(loaded_paid)
 
     def _update_selected_service_record(self):
+        if not self._require_license_write_allowed():
+            return
+        if not self._require_license_feature("services"):
+            return
         if not self.selected_srv_rec_id and not getattr(self, "_editing_service_invoice_number", None):
             return
         hdr_extra = self.pr_srv_extra.get_value() if hasattr(self, "pr_srv_extra") else 0
@@ -11177,8 +11209,10 @@ class MainWindow(QMainWindow):
         grid.addWidget(QLabel("مسئول ارتقا:"), 3, 2)
         grid.addWidget(self.cb_upg_tech, 3, 3)
 
-        grid.addWidget(self.chk_upg_add_cost, 4, 0, 1, 4)
-        grid.addWidget(self.chk_upg_consume_stock, 5, 0, 1, 4)
+        grid.addWidget(QLabel("شماره سریال کالا:"), 4, 0)
+        grid.addWidget(self.ed_upg_serial, 4, 1, 1, 3)
+        grid.addWidget(self.chk_upg_add_cost, 5, 0, 1, 4)
+        grid.addWidget(self.chk_upg_consume_stock, 6, 0, 1, 4)
 
         upg_btn_row = QHBoxLayout()
         btn_clear_upg = QPushButton("پاک کردن فرم")
@@ -11197,7 +11231,7 @@ class MainWindow(QMainWindow):
         upg_btn_row.addWidget(btn_edit_upg)
         upg_btn_row.addWidget(btn_revert_upg)
         upg_btn_row.addStretch()
-        grid.addLayout(upg_btn_row, 6, 0, 1, 4)
+        grid.addLayout(upg_btn_row, 7, 0, 1, 4)
 
         layout.addWidget(gb)
 
@@ -11255,7 +11289,10 @@ class MainWindow(QMainWindow):
                 self.cb_upg_target_qty.set_max_qty(300)
                 specs_txt = row["final_specs"] or row["initial_specs"] or ""
                 if not specs_txt and row["specs_json"]:
-                    specs_dict = json.loads(row["specs_json"] or "{}")
+                    try:
+                        specs_dict = json.loads(row["specs_json"] or "{}")
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        specs_dict = {}
                     specs_txt = self._format_specs_for_display(specs_dict, row["category"])
                 self.ed_upg_new_specs.setText(specs_txt or "")
                 self._on_upg_part_changed()
@@ -11275,6 +11312,8 @@ class MainWindow(QMainWindow):
             # Manual parts have no batch inventory to consume, so the disabled flag is ignored.
 
     def _save_upgrade(self):
+        if not self._require_license_write_allowed():
+            return
         t_id = self.cb_upg_target.currentData()
         p_id = self.cb_upg_part.currentData()
         part_text = self.cb_upg_part.currentText().strip()
@@ -11478,6 +11517,9 @@ class MainWindow(QMainWindow):
         self.ed_upg_new_specs.setText(upgrade["new_specs"] or "")
         self.dt_upg_date.set_date(upgrade["upgrade_date"])
         self.ed_upg_serial.setText(upgrade["serial_number"] or "")
+        tech_idx = self.cb_upg_tech.findData(upgrade.get("technician_id"))
+        if tech_idx >= 0:
+            self.cb_upg_tech.setCurrentIndex(tech_idx)
         self.chk_upg_add_cost.setChecked(
             int(upgrade["added_cost_unit"] or 0) > int(upgrade["labor_cost_unit"] or 0)
         )
@@ -11739,6 +11781,8 @@ class MainWindow(QMainWindow):
         self._add_scrollable_tab(tab, "🏭 تأمین‌کنندگان")
 
     def _add_supplier(self):
+        if not self._require_license_write_allowed():
+            return
         name = self.ed_sup_name.text().strip()
         if not name:
             QMessageBox.warning(self, "خطا", "نام تأمین‌کننده را وارد کنید.")
@@ -11934,6 +11978,8 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "خطا در ثبت پرداخت قسط", str(exc))
 
     def _update_supplier(self):
+        if not self._require_license_write_allowed():
+            return
         if not self.selected_supplier_id:
             QMessageBox.warning(
                 self, "انتخاب تأمین‌کننده", "ابتدا یک تأمین‌کننده را از جدول انتخاب کنید."
@@ -12970,7 +13016,7 @@ class MainWindow(QMainWindow):
         d_from = self.dt_chart_from.get_date() if hasattr(self, "dt_chart_from") else ""
         d_to = self.dt_chart_to.get_date() if hasattr(self, "dt_chart_to") else ""
         vis_ids = self._visible_employee_ids()
-        data = self.db.get_chart_analytics_data(
+        data = self.app_services.get_chart_analytics(
             date_from=d_from,
             date_to=d_to,
             category=cat,
@@ -13019,6 +13065,7 @@ class MainWindow(QMainWindow):
             chart_type=ctype,
             items=items,
             unit_label=unit,
+            language=get_active_language(),
         )
         total_val = sum(float(x["value"]) for x in items)
         self.lbl_chart_kpis.setText(
@@ -13736,7 +13783,10 @@ class MainWindow(QMainWindow):
                     reorder = int(r["reorder_point"] or 0)
                     if rep_type.startswith("۸.") and rem > reorder:
                         continue
-                    specs = json.loads(r["specs_json"] or "{}")
+                    try:
+                        specs = json.loads(r["specs_json"] or "{}")
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        specs = {}
                     specs_str = self._format_specs_for_display(specs, r["category"])
                     search_pool = f"{r['code']} {r['serial_number'] or ''} {r['category']} {r['sub_category']} {r['brand']} {r['model']} {specs_str}".lower()
                     if q_txt and q_txt not in search_pool:
@@ -13872,6 +13922,13 @@ class MainWindow(QMainWindow):
                     rem_amt = receivable_balance(line_tot, r["paid_amount"], r["settlement_status"])
                     if rem_amt <= 0:
                         continue
+                    dt = (r["sale_datetime"] or "")[:10]
+                    if not datetime_format.is_date_in_range(dt, d_from, d_to, active_cal):
+                        continue
+                    if emp_id and r["seller_employee_id"] != emp_id:
+                        continue
+                    if q_txt and q_txt not in f"{r['invoice_number']} {r['customer_name']} {r['emp_name']}".lower():
+                        continue
                     sum_receivable += rem_amt
                     rows_data.append([
                         r["updated_at"] or r["sale_datetime"] or "",
@@ -13902,6 +13959,13 @@ class MainWindow(QMainWindow):
                     rem_amt = receivable_balance(tot, r["paid_amount"], r["settlement_status"])
                     if rem_amt <= 0:
                         continue
+                    dt = (r["purchase_date"] or "")[:10]
+                    if not datetime_format.is_date_in_range(dt, d_from, d_to, active_cal):
+                        continue
+                    if emp_id and r["buyer_employee_id"] != emp_id:
+                        continue
+                    if q_txt and q_txt not in f"{r['purchase_invoice_code']} {r['batch_code']} {r['sup_name']} {r['emp_name']}".lower():
+                        continue
                     sum_payable += rem_amt
                     rows_data.append([
                         r["updated_at"] or r["purchase_date"] or "",
@@ -13929,6 +13993,13 @@ class MainWindow(QMainWindow):
                 """, "sr.seller_employee_id", "sr.technician_employee_id").fetchall():
                     rem_amt = receivable_balance(r["service_fee"], r["paid_amount"], r["settlement_status"])
                     if rem_amt <= 0:
+                        continue
+                    dt = (r["service_datetime"] or "")[:10]
+                    if not datetime_format.is_date_in_range(dt, d_from, d_to, active_cal):
+                        continue
+                    if emp_id and r["seller_employee_id"] != emp_id and r["technician_employee_id"] != emp_id:
+                        continue
+                    if q_txt and q_txt not in f"{r['invoice_number']} {r['customer_name']} {r['emp_name']}".lower():
                         continue
                     sum_receivable += rem_amt
                     rows_data.append([
@@ -14045,6 +14116,7 @@ class MainWindow(QMainWindow):
                 q = conn.execute("""
                     SELECT ip.id, c.name AS cust_name, c.phone AS cust_phone,
                            COALESCE(s.invoice_number, sr.invoice_number, '-') AS invoice_number,
+                           COALESCE(s.seller_employee_id, sr.seller_employee_id) AS owner_emp_id,
                            ip.installment_no, ip.due_date,
                            ip.due_amount, ip.paid_amount, ip.status, ip.updated_at,
                            pl.first_installment_paid
@@ -14058,6 +14130,10 @@ class MainWindow(QMainWindow):
                 tot_due, tot_paid, tot_rem = 0, 0, 0
                 today_s = self.get_today_date_str()[:10]
                 for r in q:
+                    if not employee_is_visible(r["owner_emp_id"]):
+                        continue
+                    if emp_id and r["owner_emp_id"] != emp_id:
+                        continue
                     d_only = str(r["due_date"] or "")[:10]
                     if d_only and not datetime_format.is_date_in_range(d_only, d_from, d_to, active_cal):
                         continue
@@ -14094,7 +14170,7 @@ class MainWindow(QMainWindow):
             # ۱۴. گزارش عملکرد بازه‌ای کاربران
             elif rep_type.startswith("۱۴."):
                 headers = list(REPORT_AVAILABLE_COLUMNS["۱۴. گزارش عملکرد بازه‌ای کاربران"])
-                perf_rows = self.db.get_employee_performance_report(
+                perf_rows = self.app_services.get_employee_performance(
                     date_from=d_from,
                     date_to=d_to,
                     visible_employee_ids=self._visible_employee_ids(),
@@ -14134,7 +14210,7 @@ class MainWindow(QMainWindow):
             # ۱۵. گزارش پیش‌فاکتورها
             elif rep_type.startswith("۱۵."):
                 headers = list(REPORT_AVAILABLE_COLUMNS["۱۵. گزارش پیش‌فاکتورها"])
-                pf_rows = self.db.list_proforma_invoices(
+                pf_rows = self.app_services.list_proforma_invoices(
                     include_converted=True,
                     visible_employee_ids=self._visible_employee_ids(),
                 )
@@ -14178,6 +14254,7 @@ class MainWindow(QMainWindow):
                 si_rows = conn.execute("""
                     SELECT sp.id, sp.installment_no, sp.due_date, sp.due_amount, sp.paid_amount,
                            sp.status, sp.updated_at,
+                           b.buyer_employee_id AS buyer_emp_id,
                            sup.name AS supplier_name, sup.phone AS supplier_phone,
                            COALESCE(NULLIF(TRIM(pl.purchase_invoice_code), ''), b.purchase_invoice_code, b.batch_code, '-') AS purchase_invoice_code,
                            COALESCE(b.invoice_number, '-') AS supplier_invoice_number
@@ -14188,6 +14265,10 @@ class MainWindow(QMainWindow):
                     ORDER BY sp.due_date ASC, sp.id ASC
                 """).fetchall()
                 for si in si_rows:
+                    if not employee_is_visible(si["buyer_emp_id"]):
+                        continue
+                    if emp_id and si["buyer_emp_id"] != emp_id:
+                        continue
                     d_only = str(si["due_date"] or "")[:10]
                     if d_only and not datetime_format.is_date_in_range(d_only, d_from, d_to, active_cal):
                         continue
@@ -14276,6 +14357,10 @@ class MainWindow(QMainWindow):
                             continue
 
                         pinv_disp = r["purchase_invoice_code"] or r["batch_code"]
+                        try:
+                            _custom_specs = json.loads(r["specs_json"] or "{}")
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            _custom_specs = {}
                         val_map = {
                             "کد کالا": r["p_code"],
                             "شماره سریال": r["prod_serial"] or r["serial_number"] or "-",
@@ -14283,7 +14368,7 @@ class MainWindow(QMainWindow):
                             "زیرمجموعه": r["sub_category"],
                             "برند": r["brand"],
                             "مدل": r["model"],
-                            "مشخصات فنی": self._format_specs_for_display(json.loads(r["specs_json"] or "{}"), r["category"]),
+                            "مشخصات فنی": self._format_specs_for_display(_custom_specs, r["category"]),
                             "موجودی کل": r["batch_remaining_qty"],
                             "تعداد فروش": r["qty"],
                             "حداقل موجودی": r["reorder_point"],
@@ -14366,6 +14451,7 @@ class MainWindow(QMainWindow):
                 reverse=sort_mode.endswith("_desc") or sort_mode == "activity_desc",
             )
             rows_data = [row[1:] for row in rows_data]
+        self._current_report_raw_headers = list(headers)
         self.tbl_report.setSortingEnabled(False)
         self.tbl_report.clear()
         self.tbl_report.setColumnCount(len(headers))
@@ -14382,7 +14468,12 @@ class MainWindow(QMainWindow):
         if not self._require_license_feature("excel_report_export"):
             return
         # بند ۹: نام‌گذاری خودکار فایل بر اساس تاریخ روز (مثلاً R14050809_115300.xlsx)
-        default_path = get_next_excel_filename(os.path.expanduser("~"), "R")
+        default_path = get_next_excel_filename(
+            os.path.expanduser("~"),
+            "R",
+            calendar_mode=self.get_active_calendar(),
+            tz_name=self.get_active_timezone() if hasattr(self, "get_active_timezone") else None,
+        )
         path, _ = QFileDialog.getSaveFileName(
             self,
             "ذخیره گزارش جامع در فایل اکسل",
@@ -14391,10 +14482,14 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        headers = [
+        _rep_lang = get_active_language()
+        display_headers = [
             self.tbl_report.horizontalHeaderItem(i).text()
             for i in range(self.tbl_report.columnCount())
         ]
+        raw_headers = list(getattr(self, "_current_report_raw_headers", []) or display_headers)
+        if len(raw_headers) != len(display_headers):
+            raw_headers = display_headers
         rows = []
         for r in range(self.tbl_report.rowCount()):
             rows.append(
@@ -14411,13 +14506,14 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError, json.JSONDecodeError):
             export_configs = {}
 
+        headers = display_headers
         if rep_type in export_configs and export_configs[rep_type]:
             custom_columns = export_configs[rep_type]
-            header_to_idx = {h: idx for idx, h in enumerate(headers)}
+            raw_to_idx = {h: idx for idx, h in enumerate(raw_headers)}
             valid_col_indices = [
-                (col_name, header_to_idx[col_name])
+                (display_headers[raw_to_idx[col_name]], raw_to_idx[col_name])
                 for col_name in custom_columns
-                if col_name in header_to_idx
+                if col_name in raw_to_idx
             ]
             if valid_col_indices:
                 headers = [item[0] for item in valid_col_indices]
@@ -14431,6 +14527,7 @@ class MainWindow(QMainWindow):
             path,
             summary_text=self.lbl_rep_totals.text(),
             shop_name=(self.db.get_setting("shop_name", "فروشگاه من") or "فروشگاه من").strip(),
+            lang=_rep_lang,
         )
         QMessageBox.information(
             self, "خروجی اکسل", f"فایل گزارش با موفقیت ذخیره شد:\n{path}"
@@ -15762,8 +15859,10 @@ class MainWindow(QMainWindow):
         self.cb_language.setToolTip("انتخاب زبان رابط کاربری و چاپ (فارسی / انگلیسی)")
 
         self.cb_timezone = QComboBox()
-        for tz_val, tz_label_fa, _tz_label_en in datetime_format.TIMEZONE_CHOICES:
-            self.cb_timezone.addItem(tz_label_fa, tz_val)
+        self.cb_timezone.setMaxVisibleItems(20)
+        _tz_lang = get_active_language()
+        for tz_val, tz_label_fa, tz_label_en in datetime_format.TIMEZONE_CHOICES:
+            self.cb_timezone.addItem(tz_label_en if _tz_lang == "en" else tz_label_fa, tz_val)
         self.cb_timezone.setToolTip("موقعیت زمانی برای تبدیل زمان‌های ذخیره‌شده GMT به وقت محلی")
 
         from utils.ntp_sync import NTP_PRESET_SERVERS
@@ -18763,7 +18862,6 @@ class MainWindow(QMainWindow):
             or target_time != current_stored_time
             or target_tz != current_stored_tz
         )
-        perform_historical_migration = False
 
         if cal_time_changed:
             if not self._require_license_feature("custom_calendar_formats"):
@@ -18780,14 +18878,7 @@ class MainWindow(QMainWindow):
             dlg.exec()
             if dlg.choice == DatetimeMigrationChoiceDialog.CANCEL:
                 return
-            elif dlg.choice == DatetimeMigrationChoiceDialog.MIGRATE_ALL:
-                perform_historical_migration = True
-
-        if perform_historical_migration:
-            migrate_res = migrate_database_datetime(self.db, target_cal, target_time, create_backup=True)
-            if migrate_res.get("status") == "error":
-                QMessageBox.critical(self, "خطا در تبدیل اطلاعات", "خطایی در تبدیل تاریخ اطلاعات قبلی رخ داد.")
-                return
+            # Display preference change only: canonical UTC Gregorian records are never rewritten.
 
         try:
             # Apply taxonomy edits and persist the new configuration atomically.
@@ -19056,23 +19147,24 @@ class MainWindow(QMainWindow):
             self.lbl_store_name.setText(bidi_isolate_text(f"دقیق | {shop_name}"))
             self.lbl_store_name.setToolTip(f"نام فروشگاه: {shop_name}")
 
+        set_active_language(target_lang)
+        apply_language_to_widget_tree(self, target_lang)
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.setLayoutDirection(Qt.LeftToRight if target_lang == "en" else Qt.RightToLeft)
         self._apply_product_catalog_config()
         self._sync_date_widgets_calendar()
         self._update_clock()
         self.refresh_all_data()
         if hasattr(self, "_on_rep_preset_changed"):
             self._on_rep_preset_changed()
-        self._clear_batch_form()
-        self._clear_sale_form()
-        self._clear_upgrade_form()
+        if self._pending_category_renames or self._pending_subcategory_renames:
+            self._clear_batch_form()
+            self._clear_sale_form()
+            self._clear_upgrade_form()
         self._refresh_multi_db_combo()
         self._restart_backup_timer()
         self._refresh_visual_layout()
-        set_active_language(target_lang)
-        apply_language_to_widget_tree(self, target_lang)
-        app_inst = QApplication.instance()
-        if app_inst is not None:
-            app_inst.setLayoutDirection(Qt.LeftToRight if target_lang == "en" else Qt.RightToLeft)
         self._load_general_settings_form()
         self._settings_snapshot = SettingsSnapshot(self)
         if hasattr(self, "_catalog_settings_state") and self._catalog_settings_state is not None:
@@ -19406,6 +19498,15 @@ class MainWindow(QMainWindow):
             self.cb_pf_prod.addItem("همه کالاها", {"_all_products": True})
             for idx_p in range(1, self.cb_sale_prod.count()):
                 self.cb_pf_prod.addItem(self.cb_sale_prod.itemText(idx_p), self.cb_sale_prod.itemData(idx_p))
+                _tip = self.cb_sale_prod.itemData(idx_p, Qt.ToolTipRole)
+                if _tip:
+                    self.cb_pf_prod.setItemData(idx_p, _tip, Qt.ToolTipRole)
+                _stxt = self.cb_sale_prod.itemSearchText(idx_p) if hasattr(self.cb_sale_prod, "itemSearchText") else ""
+                if _stxt and hasattr(self.cb_pf_prod, "setItemSearchText"):
+                    self.cb_pf_prod.setItemSearchText(idx_p, _stxt)
+                _ex = self.cb_sale_prod.itemExactCode(idx_p) if hasattr(self.cb_sale_prod, "itemExactCode") else ""
+                if _ex and hasattr(self.cb_pf_prod, "setItemExactCode"):
+                    self.cb_pf_prod.setItemExactCode(idx_p, _ex)
             self.cb_pf_prod.blockSignals(False)
             self._on_pf_prod_changed(select_first=False)
         if hasattr(self, "cb_pf_seller"):
@@ -19749,6 +19850,7 @@ class MainWindow(QMainWindow):
                        sr.technician_employee_id, sr.service_type, sr.service_name,
                        sr.customer_name, sr.historical_tariff, sr.service_fee, sr.side_cost,
                        sr.paid_amount, sr.net_profit, sr.settlement_status, sr.service_datetime,
+                       COALESCE(sr.extra_cost_share, 0) AS extra_cost_share,
                        sr.description, sr.created_at, sr.updated_at, e.name as emp_name
                 FROM service_records sr
                 LEFT JOIN employees e ON sr.seller_employee_id=e.id

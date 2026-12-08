@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -30,6 +31,94 @@ METHOD_MIXED = "ترکیبی"
 EXTRA_MODE_PROPORTIONAL = "proportional"  # تقسیم متناسب با ارزش کالا (DEFAULT)
 EXTRA_MODE_EQUAL = "equal"                # تقسیم مساوی
 EXTRA_MODE_SEPARATE = "separate"          # درج در فاکتور بدون افزایش قیمت
+
+
+class DomainValidationError(ValueError):
+    """Raised when financial inputs, components, or invariants fail domain validation."""
+
+    def __init__(self, field: str, message: str):
+        self.field = str(field or "")
+        self.message = str(message or "")
+        super().__init__(self.message)
+
+
+@dataclass(frozen=True)
+class ValidationResult:
+    ok: bool
+    errors: Tuple[Tuple[str, str], ...] = ()
+
+    @classmethod
+    def success(cls) -> "ValidationResult":
+        return cls(ok=True, errors=())
+
+    @classmethod
+    def failure(cls, *errors: Tuple[str, str]) -> "ValidationResult":
+        return cls(ok=False, errors=tuple(errors))
+
+
+@dataclass(frozen=True)
+class PaymentComponent:
+    """Pure representation of a single payment obligation/component."""
+    method: str  # METHOD_CASH | METHOD_CHECK | METHOD_INSTALLMENT
+    amount: int
+    paid_amount: int = 0
+    due_date: str = ""
+    is_finalized: bool = False
+    status: str = "pending"
+    notes: str = ""
+
+
+@dataclass(frozen=True)
+class PaymentEvent:
+    """Pure representation of an actual cash/cleared receipt or disbursement event."""
+    method: str
+    amount: int
+    event_date: str = ""
+    reference: str = ""
+
+
+def validate_non_negative_int(value: Any, field: str) -> int:
+    """Validate that value is a finite non-negative integer Toman amount."""
+    if isinstance(value, bool):
+        raise DomainValidationError(field, f"مقدار نامعتبر برای {field}")
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            raise DomainValidationError(field, f"مقدار نامتناهی برای {field}")
+    try:
+        ival = int(value)
+    except (TypeError, ValueError) as exc:
+        raise DomainValidationError(field, f"مقدار عددی نامعتبر برای {field}") from exc
+    if ival < 0:
+        raise DomainValidationError(field, f"{field} نمی‌تواند منفی باشد.")
+    return ival
+
+
+def reconcile_payment_components(
+    total_amount: int,
+    components: Sequence[Dict[str, Any]],
+    variance_choice: str = "",
+) -> ValidationResult:
+    """Validate mixed payment components against invoice total without silent clamping."""
+    try:
+        tot = validate_non_negative_int(total_amount, "total_amount")
+    except DomainValidationError as err:
+        return ValidationResult.failure((err.field, err.message))
+
+    comp_sum = 0
+    errors: List[Tuple[str, str]] = []
+    for idx, comp in enumerate(components or []):
+        try:
+            amt = validate_non_negative_int(comp.get("amount"), f"component[{idx}].amount")
+            paid = validate_non_negative_int(comp.get("paid_amount", 0), f"component[{idx}].paid_amount")
+            if paid > amt and str(variance_choice or "").strip() not in (STATUS_SETTLED, "تسویه‌شده", "طلب", "credit", "تشدید", "surcharge"):
+                errors.append((f"component[{idx}].paid_amount", "مبلغ پرداختی جزء نمی‌تواند از مبلغ جزء بیشتر باشد."))
+            comp_sum += amt
+        except DomainValidationError as err:
+            errors.append((err.field, err.message))
+
+    if comp_sum != tot and str(variance_choice or "").strip() == "":
+        errors.append(("components", f"مجموع اجزای پرداخت ({comp_sum:,}) با مبلغ کل فاکتور ({tot:,}) برابر نیست."))
+    return ValidationResult.success() if not errors else ValidationResult.failure(*errors)
 
 
 def normalize_method_label(raw: Optional[str]) -> str:
@@ -85,7 +174,7 @@ def evaluate_settlement_status(
     settlement_choice: str = STATUS_SETTLED,
     payment_method: str = METHOD_CASH,
     total_amount: int = 0,
-    paid_amount: int = 0,
+    paid_amount: Optional[int] = 0,
     today_str: str = "",
     cash_due_date: str = "",
     cash_finalized: bool = True,
@@ -93,6 +182,7 @@ def evaluate_settlement_status(
     installments: Optional[Sequence[Dict[str, Any]]] = None,
     components: Optional[Sequence[Dict[str, Any]]] = None,
     is_purchase: bool = False,
+    variance_choice: str = "",
 ) -> Dict[str, Any]:
     """Evaluate exact settlement state machine per REQ-01 (1-الف..ج).
 
@@ -101,13 +191,17 @@ def evaluate_settlement_status(
       - method: canonical method string
       - paid_amount: integer
       - remaining_debt: integer
+      - credit_amount: integer
       - overdue_count: integer
       - due_today_count: integer
     """
     total = max(0, int(total_amount or 0))
+    explicit_zero = paid_amount is not None and int(paid_amount or 0) == 0
     paid = max(0, int(paid_amount or 0))
     choice = str(settlement_choice or STATUS_SETTLED).strip()
     method = normalize_method_label(payment_method)
+    v_choice = str(variance_choice or "").strip().lower()
+    is_discount_mode = v_choice in ("discount", "تخفیف")
 
     today_g = parse_date_to_gregorian(today_str, fallback_cal=CALENDAR_JALALI) if today_str else None
     if today_g is None:
@@ -120,29 +214,44 @@ def evaluate_settlement_status(
             "method": method,
             "paid_amount": 0,
             "remaining_debt": total,
+            "credit_amount": 0,
             "overdue_count": 0,
             "due_today_count": 0,
         }
 
     # 1-پ: Cash (immediate or future-dated)
     if method == METHOD_CASH:
-        if cash_finalized and not cash_due_date:
-            rem = max(0, total - paid) if paid > 0 else 0
-            st = STATUS_PARTIAL if (0 < paid < total) else STATUS_SETTLED
+        if cash_finalized:
+            if explicit_zero and total > 0:
+                if is_discount_mode:
+                    return {
+                        "status": STATUS_SETTLED,
+                        "method": METHOD_CASH,
+                        "paid_amount": 0,
+                        "remaining_debt": 0,
+                        "credit_amount": 0,
+                        "overdue_count": 0,
+                        "due_today_count": 0,
+                    }
+                eff_paid = 0 if v_choice in ("debt", "بدهی", "تسویه ناقص") else total
+            else:
+                eff_paid = paid if paid > 0 else total
+
+            if 0 < eff_paid < total:
+                st = STATUS_SETTLED if is_discount_mode else STATUS_PARTIAL
+                rem = 0 if is_discount_mode else (total - eff_paid)
+            elif eff_paid == 0 and total > 0:
+                st = STATUS_UNSETTLED
+                rem = total
+            else:
+                st = STATUS_SETTLED
+                rem = 0
             return {
                 "status": st,
                 "method": METHOD_CASH,
-                "paid_amount": paid if paid > 0 else total,
+                "paid_amount": eff_paid,
                 "remaining_debt": rem,
-                "overdue_count": 0,
-                "due_today_count": 0,
-            }
-        if cash_finalized:
-            return {
-                "status": STATUS_SETTLED,
-                "method": METHOD_CASH,
-                "paid_amount": paid if paid > 0 else total,
-                "remaining_debt": 0,
+                "credit_amount": max(0, eff_paid - total) if v_choice in ("credit", "طلب", "تسویه شده", "تسویه‌شده") else 0,
                 "overdue_count": 0,
                 "due_today_count": 0,
             }
@@ -158,6 +267,7 @@ def evaluate_settlement_status(
             "method": METHOD_CASH,
             "paid_amount": paid,
             "remaining_debt": max(0, total - paid),
+            "credit_amount": 0,
             "overdue_count": 1 if st == STATUS_OVERDUE else 0,
             "due_today_count": 1 if st == STATUS_DUE_TODAY else 0,
         }
@@ -172,6 +282,7 @@ def evaluate_settlement_status(
                 "method": METHOD_CHECK,
                 "paid_amount": paid,
                 "remaining_debt": max(0, total - paid),
+                "credit_amount": max(0, paid - total),
                 "overdue_count": 0,
                 "due_today_count": 0,
             }
@@ -219,6 +330,7 @@ def evaluate_settlement_status(
             "method": METHOD_CHECK,
             "paid_amount": eff_paid,
             "remaining_debt": max(0, total - eff_paid),
+            "credit_amount": max(0, eff_paid - total),
             "overdue_count": overdue_cnt,
             "due_today_count": due_today_cnt,
         }
@@ -239,6 +351,7 @@ def evaluate_settlement_status(
                 "method": METHOD_INSTALLMENT,
                 "paid_amount": paid,
                 "remaining_debt": max(0, total - paid),
+                "credit_amount": max(0, paid - total),
                 "overdue_count": 0,
                 "due_today_count": 0,
             }
@@ -276,6 +389,7 @@ def evaluate_settlement_status(
             "method": METHOD_INSTALLMENT,
             "paid_amount": paid,
             "remaining_debt": max(0, total - paid),
+            "credit_amount": max(0, paid - total),
             "overdue_count": overdue_cnt,
             "due_today_count": due_today_cnt,
         }
@@ -288,6 +402,7 @@ def evaluate_settlement_status(
             "method": METHOD_MIXED,
             "paid_amount": paid,
             "remaining_debt": max(0, total - paid),
+            "credit_amount": max(0, paid - total),
             "overdue_count": 0,
             "due_today_count": 0,
         }
@@ -340,6 +455,7 @@ def evaluate_settlement_status(
         "method": METHOD_MIXED,
         "paid_amount": paid,
         "remaining_debt": max(0, total - paid),
+        "credit_amount": max(0, paid - total),
         "overdue_count": overdue_cnt,
         "due_today_count": due_today_cnt,
     }
@@ -447,7 +563,7 @@ def allocate_incidental_cost_per_unit(
 
     if extra == 0 or m == EXTRA_MODE_SEPARATE:
         return [
-            {"line_extra_total": 0, "unit_extra_share": 0, "suggested_unit_delta": 0}
+            {"line_extra_total": 0, "unit_extra_share": 0, "unit_remainder": 0, "suggested_unit_delta": 0}
             for _ in items
         ]
 
@@ -467,17 +583,16 @@ def allocate_incidental_cost_per_unit(
     total_weight = sum(weights)
     if total_weight <= 0:
         return [
-            {"line_extra_total": 0, "unit_extra_share": 0, "suggested_unit_delta": 0}
+            {"line_extra_total": 0, "unit_extra_share": 0, "unit_remainder": 0, "suggested_unit_delta": 0}
             for _ in items
         ]
 
-    raw_shares = [(extra * w) / total_weight for w in weights]
-    floors = [int(s) for s in raw_shares]
+    floors = [(extra * w) // total_weight for w in weights]
     remainder = extra - sum(floors)
-    # Deterministic largest-remainder distribution
+    # Exact integer largest-remainder distribution (zero floating-point drift)
     remainders_order = sorted(
         range(n_items),
-        key=lambda idx: (raw_shares[idx] - floors[idx], weights[idx], -idx),
+        key=lambda idx: ((extra * weights[idx]) % total_weight, weights[idx], -idx),
         reverse=True,
     )
     for idx in remainders_order[:remainder]:
@@ -486,10 +601,120 @@ def allocate_incidental_cost_per_unit(
     out: List[Dict[str, int]] = []
     for idx, line_tot in enumerate(floors):
         q = qtys[idx]
-        unit_share = line_tot // q
+        unit_share, unit_rem = divmod(line_tot, q)
         out.append({
             "line_extra_total": line_tot,
             "unit_extra_share": unit_share,
+            "unit_remainder": unit_rem,
             "suggested_unit_delta": unit_share,
         })
     return out
+
+
+def compute_receivable_balance(total_amount: int, paid_amount: int, settlement_status: str) -> int:
+    """Compute remaining receivable/payable purely from settlement status and amounts."""
+    status = str(settlement_status or "").strip().replace(" ", "").replace("\u200c", "")
+    if status not in (
+        "تسویهجزئی", "تسویهناقص", "تسویهنشده", "فروشاقساطی", "خریداقساطی",
+        "درانتظاروصول", "درانتظارپرداخت", "درانتظارسررسید", "موعدپرداخت", "تاخیردرپرداخت", "تأخیردرپرداخت",
+    ):
+        return 0
+    return max(0, int(total_amount or 0) - int(paid_amount or 0))
+
+
+def compute_service_breakdown(service_fee: int, paid_amount: int, settlement_status: str) -> Tuple[int, int]:
+    """Return (diff_amount, receivable) for a service record."""
+    fee = int(service_fee or 0)
+    paid = int(paid_amount or 0)
+    status = str(settlement_status or "").strip().replace(" ", "").replace("\u200c", "")
+    if status in ("تسویهشده",):
+        return paid - fee, 0
+    return 0, compute_receivable_balance(fee, paid, settlement_status)
+
+
+def calculate_invoice_totals(
+    lines: Sequence[Dict[str, Any]],
+    *,
+    total_extra: int = 0,
+    extra_mode: str = EXTRA_MODE_PROPORTIONAL,
+    actual_paid: Optional[int] = None,
+    variance_choice: str = "",
+    is_purchase: bool = False,
+    is_dark: bool = False,
+) -> Dict[str, Any]:
+    """Authoritative pure invoice calculation across Purchase, Sale, Proforma, and Service."""
+    extra = validate_non_negative_int(total_extra or 0, "total_extra")
+    mode = str(extra_mode or EXTRA_MODE_PROPORTIONAL).strip().lower()
+    if mode not in (EXTRA_MODE_PROPORTIONAL, EXTRA_MODE_EQUAL, EXTRA_MODE_SEPARATE):
+        mode = EXTRA_MODE_PROPORTIONAL
+
+    alloc_inputs = [
+        {
+            "qty": validate_non_negative_int(it.get("qty", 1), f"lines[{i}].qty") or 1,
+            "unit_value": validate_non_negative_int(it.get("unit_price", it.get("unit_value", 0)), f"lines[{i}].unit_price"),
+        }
+        for i, it in enumerate(lines or [])
+    ]
+    allocs = allocate_incidental_cost_per_unit(extra, alloc_inputs, mode=mode)
+
+    line_results: List[Dict[str, int]] = []
+    lines_subtotal = 0
+    allocated_extra_sum = 0
+    for idx, inp in enumerate(alloc_inputs):
+        q = inp["qty"]
+        u_val = inp["unit_value"]
+        al = allocs[idx] if idx < len(allocs) else {"line_extra_total": 0, "unit_extra_share": 0, "unit_remainder": 0}
+        base_tot = q * u_val
+        line_tot = base_tot + (al["line_extra_total"] if mode != EXTRA_MODE_SEPARATE else 0)
+        lines_subtotal += base_tot
+        allocated_extra_sum += al["line_extra_total"]
+        line_results.append({
+            "qty": q,
+            "unit_price": u_val,
+            "unit_extra_share": al["unit_extra_share"],
+            "unit_remainder": al["unit_remainder"],
+            "line_extra_total": al["line_extra_total"],
+            "line_total": line_tot,
+        })
+
+    header_extra = extra if mode == EXTRA_MODE_SEPARATE else 0
+    invoice_total = lines_subtotal + (header_extra if mode == EXTRA_MODE_SEPARATE else allocated_extra_sum)
+    paid = invoice_total if actual_paid is None else validate_non_negative_int(actual_paid, "actual_paid")
+    variance = evaluate_amount_variance(paid, invoice_total, variance_choice, is_purchase=is_purchase, is_dark=is_dark)
+    return {
+        "lines": line_results,
+        "lines_subtotal": lines_subtotal,
+        "allocated_extra_total": allocated_extra_sum,
+        "header_extra_total": header_extra,
+        "invoice_total": invoice_total,
+        "paid_amount": paid,
+        "variance": variance,
+    }
+
+
+def compute_party_ledger_summary(
+    invoices: Sequence[Dict[str, Any]],
+    *,
+    is_purchase: bool = False,
+) -> Dict[str, int]:
+    """Pure aggregation of supplier/customer total billed, paid, receivable/payable, and credit."""
+    total_billed = 0
+    total_paid = 0
+    total_outstanding = 0
+    total_credit = 0
+    for inv in invoices or []:
+        tot = max(0, int(inv.get("total_amount") or 0))
+        paid = max(0, int(inv.get("paid_amount") or 0))
+        st = str(inv.get("settlement_status") or "")
+        total_billed += tot
+        total_paid += paid
+        total_outstanding += compute_receivable_balance(tot, paid, st)
+        if paid > tot:
+            total_credit += (paid - tot)
+    return {
+        "total_billed": total_billed,
+        "total_paid": total_paid,
+        "outstanding": total_outstanding,
+        "credit": total_credit,
+        "is_purchase": 1 if is_purchase else 0,
+    }

@@ -117,15 +117,8 @@ def test_v510_req00_version_and_proforma_items_additive_upgrade(tmp_path, monkey
     raw.commit()
     raw.close()
 
-    upgraded = DatabaseManager(str(db_path))
-    with upgraded.get_connection() as conn:
-        validate_schema_column_order(conn)
-        cols = {r["name"] for r in conn.execute("PRAGMA table_info(proforma_items)").fetchall()}
-        assert {
-            "settlement_status", "settlement_subtype", "paid_amount",
-            "payment_type", "check_due_date", "check_status",
-        }.issubset(cols)
-    upgraded.close()
+    with pytest.raises(RuntimeError):
+        DatabaseManager(str(db_path))
 
 
 def test_v510_req01_detailed_settlements_across_db_exporter_and_reports(tmp_path, monkeypatch, qapp):

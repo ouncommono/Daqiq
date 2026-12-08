@@ -201,7 +201,7 @@ def test_req00_semver_and_additive_upgrade_compatibility(tmp_path, monkeypatch):
 
     upgraded = DatabaseManager(str(legacy_db_path))
     with upgraded.get_connection() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 484
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 515
         cols_cust = {r["name"] for r in conn.execute("PRAGMA table_info(customers)").fetchall()}
         assert {"national_id", "address", "last_modified_by", "last_modified_at"}.issubset(cols_cust)
         row = conn.execute("SELECT name, phone FROM customers").fetchone()

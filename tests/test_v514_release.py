@@ -91,7 +91,7 @@ def test_v514_settlement_config_dialog_all_scenarios(tmp_path):
     dlg3.pr_split_check.set_value(4_000_000)
     dlg3.pr_split_inst.set_value(5_000_000)
     res3 = dlg3.get_result()
-    assert res3["paid_amount"] == 7_000_000
+    assert res3["paid_amount"] == 3_000_000
     assert res3["settlement_subtype"] == "ترکیبی"
     assert res3["split_breakdown"] == {"cash": 3_000_000, "check": 4_000_000, "installment": 5_000_000}
     dlg3.close()

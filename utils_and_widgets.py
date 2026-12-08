@@ -2026,7 +2026,12 @@ class HoverSidebarTabsWidget(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setLayoutDirection(Qt.RightToLeft)
+        try:
+            from utils.i18n import get_active_language
+            _sb_dir = Qt.LeftToRight if get_active_language() == "en" else Qt.RightToLeft
+        except Exception:
+            _sb_dir = Qt.RightToLeft
+        self.setLayoutDirection(_sb_dir)
         self._pages: list[QWidget] = []
         self._titles: list[str] = []
         self._icons: list[str] = []
@@ -2111,9 +2116,21 @@ class HoverSidebarTabsWidget(QWidget):
         self._anim_max.start()
 
     def _refresh_button_labels(self):
+        try:
+            from utils.i18n import get_active_language, tr
+            _sb_lang = get_active_language()
+        except Exception:
+            _sb_lang = "fa"
+            def tr(t, lang=None):
+                return t
+        _sb_dir = Qt.LeftToRight if _sb_lang == "en" else Qt.RightToLeft
+        self.setLayoutDirection(_sb_dir)
+        self._sidebar_frame.setLayoutDirection(_sb_dir)
+        self._nav_scroll.setLayoutDirection(_sb_dir)
+        self._nav_container.setLayoutDirection(_sb_dir)
         for idx, btn in enumerate(self._buttons):
             icon_txt = self._icons[idx]
-            label_txt = self._labels[idx]
+            label_txt = tr(self._labels[idx], lang=_sb_lang) if _sb_lang == "en" else self._labels[idx]
             tip_base = self._titles[idx]
             custom_tip = self._tooltips[idx]
             is_enabled = self._enabled[idx]
@@ -2121,10 +2138,13 @@ class HoverSidebarTabsWidget(QWidget):
             btn.setProperty("navActive", "true" if is_active else "false")
             btn.setProperty("navLocked", "false" if is_enabled else "true")
             btn.setProperty("navExpanded", "true" if self._expanded else "false")
-            btn.setLayoutDirection(Qt.RightToLeft)
+            btn.setLayoutDirection(_sb_dir)
             if self._expanded:
-                lock_suffix = " \u200f🔒" if not is_enabled else ""
-                btn.setText(f"\u200f{icon_txt}\u200f  \u200f{label_txt}{lock_suffix}")
+                lock_suffix = " 🔒" if not is_enabled else ""
+                if _sb_lang == "en":
+                    btn.setText(f"{icon_txt}  {label_txt}{lock_suffix}")
+                else:
+                    btn.setText(f"\u200f{icon_txt}\u200f  \u200f{label_txt}{lock_suffix}")
             else:
                 btn.setText(icon_txt)
             btn.setToolTip("")
@@ -2316,13 +2336,22 @@ class SettlementConfigDialog(QDialog):
         self.setMinimumHeight(520)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 14, 14, 12)
-        root.setSpacing(10)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(8)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        content_w = QWidget()
+        body_v = QVBoxLayout(content_w)
+        body_v.setContentsMargins(4, 4, 4, 4)
+        body_v.setSpacing(10)
+        scroll.setWidget(content_w)
+        root.addWidget(scroll, 1)
 
         hdr = QLabel(f"مبلغ مرجع فاکتور: {self.total_amount:,} تومان")
         hdr.setAlignment(Qt.AlignCenter)
         hdr.setStyleSheet("font-weight: bold; font-size: 13px; padding: 6px;")
-        root.addWidget(hdr)
+        body_v.addWidget(hdr)
 
         top_grid = QGridLayout()
         top_grid.setSpacing(8)
@@ -2381,7 +2410,7 @@ class SettlementConfigDialog(QDialog):
         top_grid.addWidget(self.cb_variance_choice, 2, 1, 1, 3)
         self.lbl_variance_choice.setVisible(False)
         self.cb_variance_choice.setVisible(False)
-        root.addLayout(top_grid)
+        body_v.addLayout(top_grid)
 
         # Cash panel (immediate vs future-dated cash, REQ-01 پ)
         self.gb_cash = QGroupBox("جزئیات پرداخت نقدی")
@@ -2397,7 +2426,7 @@ class SettlementConfigDialog(QDialog):
         cash_g.addWidget(QLabel("تاریخ موعد:"))
         cash_g.addWidget(self.dt_cash_due)
         cash_g.addWidget(self.chk_cash_finalized)
-        root.addWidget(self.gb_cash)
+        body_v.addWidget(self.gb_cash)
 
         # Check panel (single + multi-check list, REQ-01 ت)
         self.gb_check = QGroupBox("جزئیات پرداخت چکی (تکی یا چندچکی)")
@@ -2431,9 +2460,16 @@ class SettlementConfigDialog(QDialog):
         self.tbl_checks.setMaximumHeight(110)
         self.tbl_checks.horizontalHeader().setStretchLastSection(True)
         chk_v.addWidget(self.tbl_checks)
+        chk_act = QHBoxLayout()
+        btn_del_chk = QPushButton("حذف چک انتخاب‌شده")
+        btn_del_chk.setObjectName("btnSecondary")
+        btn_del_chk.clicked.connect(self._remove_selected_check_row)
+        chk_act.addStretch(1)
+        chk_act.addWidget(btn_del_chk)
+        chk_v.addLayout(chk_act)
         self._checks_data = list(checks_list or [])
         self._refresh_checks_table()
-        root.addWidget(self.gb_check)
+        body_v.addWidget(self.gb_check)
 
         # Installment panel (REQ-01 ث)
         self.gb_inst = QGroupBox("برنامه اقساط")
@@ -2452,6 +2488,7 @@ class SettlementConfigDialog(QDialog):
         )
         self.chk_first_paid.setChecked(bool(first_installment_paid))
         self.lbl_inst_preview = QLabel("")
+        self.lbl_inst_preview.setWordWrap(True)
         inst_g.addWidget(QLabel("تعداد اقساط:"), 0, 0)
         inst_g.addWidget(self.sp_inst_count, 0, 1)
         inst_g.addWidget(QLabel("فاصله (روز):"), 0, 2)
@@ -2460,7 +2497,7 @@ class SettlementConfigDialog(QDialog):
         inst_g.addWidget(self.dt_inst_start, 1, 1)
         inst_g.addWidget(self.chk_first_paid, 1, 2, 1, 2)
         inst_g.addWidget(self.lbl_inst_preview, 2, 0, 1, 4)
-        root.addWidget(self.gb_inst)
+        body_v.addWidget(self.gb_inst)
 
         # Split / mixed payment panel (REQ-01 ج: multi-component builder + quick sums)
         self.gb_split = QGroupBox("پرداخت ترکیبی (افزودن اجزای نقدی / چکی / اقساطی)")
@@ -2500,15 +2537,35 @@ class SettlementConfigDialog(QDialog):
 
         self.tbl_mixed = QTableWidget(0, 4)
         self.tbl_mixed.setHorizontalHeaderLabels(["نوع", "مبلغ (تومان)", "سررسید", "وضعیت"])
-        self.tbl_mixed.setMaximumHeight(95)
+        self.tbl_mixed.setMaximumHeight(105)
         self.tbl_mixed.horizontalHeader().setStretchLastSection(True)
         sp_v.addWidget(self.tbl_mixed)
+        mix_act = QHBoxLayout()
+        btn_mix_toggle = QPushButton("تغییر وضعیت")
+        btn_mix_toggle.setObjectName("btnSecondary")
+        btn_mix_toggle.clicked.connect(self._toggle_selected_mixed_component)
+        btn_mix_up = QPushButton("بالا")
+        btn_mix_up.setObjectName("btnSecondary")
+        btn_mix_up.clicked.connect(lambda: self._move_selected_mixed_component(-1))
+        btn_mix_dn = QPushButton("پایین")
+        btn_mix_dn.setObjectName("btnSecondary")
+        btn_mix_dn.clicked.connect(lambda: self._move_selected_mixed_component(1))
+        btn_mix_del = QPushButton("حذف جزء")
+        btn_mix_del.setObjectName("btnSecondary")
+        btn_mix_del.clicked.connect(self._remove_selected_mixed_component)
+        mix_act.addWidget(btn_mix_toggle)
+        mix_act.addWidget(btn_mix_up)
+        mix_act.addWidget(btn_mix_dn)
+        mix_act.addWidget(btn_mix_del)
+        mix_act.addStretch(1)
+        sp_v.addLayout(mix_act)
         self._mixed_components = list(mixed_components or [])
         self._refresh_mixed_table()
-        root.addWidget(self.gb_split)
+        body_v.addWidget(self.gb_split)
 
         # Dedicated variance & status indicators (ZERO +/- signs, REQ-02 ث)
         self.lbl_live_summary = QLabel("")
+        self.lbl_live_summary.setWordWrap(True)
         self.lbl_live_summary.setAlignment(Qt.AlignCenter)
         self.lbl_live_summary.setStyleSheet("font-weight: bold; padding: 6px;")
         root.addWidget(self.lbl_live_summary)
@@ -2517,23 +2574,96 @@ class SettlementConfigDialog(QDialog):
         btns.button(QDialogButtonBox.Ok).setText("تأیید و اعمال")
         btns.button(QDialogButtonBox.Cancel).setText("انصراف")
         btns.setCenterButtons(True)
-        btns.accepted.connect(self.accept)
+        btns.accepted.connect(self._on_accept_clicked)
         btns.rejected.connect(self.reject)
         root.addWidget(btns)
 
         self.cb_status.currentTextChanged.connect(self._sync_ui)
         self.cb_method.currentTextChanged.connect(self._sync_ui)
-        self.chk_cash_future.toggled.connect(self._sync_ui)
+        self.chk_cash_future.toggled.connect(self._on_cash_future_toggled)
         self.chk_cash_finalized.toggled.connect(self._update_summary)
         self.pr_paid.valueChanged.connect(self._on_paid_changed)
         self.cb_variance_choice.currentTextChanged.connect(self._update_summary)
         self.sp_inst_count.valueChanged.connect(self._update_summary)
+        self.sp_inst_interval.valueChanged.connect(self._update_summary)
+        self.dt_inst_start.dateChanged.connect(self._update_summary)
         self.chk_first_paid.toggled.connect(self._update_summary)
         for p_w in (self.pr_split_cash, self.pr_split_check, self.pr_split_inst):
             p_w.valueChanged.connect(self._on_split_changed)
 
         self._sync_ui()
         apply_dialog_theme(self, parent=parent)
+
+    def _on_cash_future_toggled(self, checked: bool):
+        if checked:
+            self.chk_cash_finalized.blockSignals(True)
+            self.chk_cash_finalized.setChecked(False)
+            self.chk_cash_finalized.blockSignals(False)
+        self._sync_ui()
+
+    def _on_accept_clicked(self):
+        st = self.cb_status.currentText().strip()
+        method = self.cb_method.currentText().strip()
+        if st not in ("تسویه نشده", "تسویه‌نشده") and method == "ترکیبی" and self._mixed_components:
+            from utils.settlement_engine import reconcile_payment_components
+            v_choice = self.cb_variance_choice.currentData() if self.cb_variance_choice.isVisible() else ""
+            res = reconcile_payment_components(self.total_amount, self._mixed_components, variance_choice=str(v_choice or ""))
+            if not res.ok:
+                QMessageBox.warning(
+                    self,
+                    "عدم تطابق اجزای پرداخت",
+                    "\n".join(msg for _, msg in res.errors),
+                )
+                return
+        self.accept()
+
+    def _remove_selected_check_row(self):
+        row = self.tbl_checks.currentRow()
+        if 0 <= row < len(self._checks_data):
+            self._checks_data.pop(row)
+            self._refresh_checks_table()
+            self._update_summary()
+
+    def _recalc_mixed_totals(self):
+        c_sum = sum(int(x.get("amount") or 0) for x in self._mixed_components if x.get("method") == "نقدی")
+        k_sum = sum(int(x.get("amount") or 0) for x in self._mixed_components if x.get("method") == "چکی")
+        i_sum = sum(int(x.get("amount") or 0) for x in self._mixed_components if x.get("method") == "اقساطی")
+        paid_sum = sum(
+            int(x.get("amount") or 0)
+            for x in self._mixed_components
+            if bool(x.get("is_paid")) or str(x.get("status") or "").lower() in ("paid", "cleared", "settled")
+        )
+        for w, v in ((self.pr_split_cash, c_sum), (self.pr_split_check, k_sum), (self.pr_split_inst, i_sum), (self.pr_paid, paid_sum)):
+            w.blockSignals(True)
+            w.set_value(v)
+            w.blockSignals(False)
+
+    def _toggle_selected_mixed_component(self):
+        row = self.tbl_mixed.currentRow()
+        if 0 <= row < len(self._mixed_components):
+            cur = bool(self._mixed_components[row].get("is_paid"))
+            self._mixed_components[row]["is_paid"] = not cur
+            self._mixed_components[row]["status"] = "paid" if not cur else "pending"
+            self._refresh_mixed_table()
+            self._recalc_mixed_totals()
+            self._update_summary()
+
+    def _move_selected_mixed_component(self, delta: int):
+        row = self.tbl_mixed.currentRow()
+        new_row = row + delta
+        if 0 <= row < len(self._mixed_components) and 0 <= new_row < len(self._mixed_components):
+            self._mixed_components[row], self._mixed_components[new_row] = self._mixed_components[new_row], self._mixed_components[row]
+            self._refresh_mixed_table()
+            self.tbl_mixed.selectRow(new_row)
+            self._update_summary()
+
+    def _remove_selected_mixed_component(self):
+        row = self.tbl_mixed.currentRow()
+        if 0 <= row < len(self._mixed_components):
+            self._mixed_components.pop(row)
+            self._refresh_mixed_table()
+            self._recalc_mixed_totals()
+            self._update_summary()
 
     def _add_check_row(self):
         amt = self.pr_chk_add_amt.get_value()
@@ -2570,15 +2700,7 @@ class SettlementConfigDialog(QDialog):
             "status": "paid" if is_paid else "pending",
         })
         self._refresh_mixed_table()
-        # Sync totals into split breakdown
-        c_sum = sum(int(x["amount"]) for x in self._mixed_components if x["method"] == "نقدی")
-        k_sum = sum(int(x["amount"]) for x in self._mixed_components if x["method"] == "چکی")
-        i_sum = sum(int(x["amount"]) for x in self._mixed_components if x["method"] == "اقساطی")
-        paid_sum = sum(int(x["amount"]) for x in self._mixed_components if x["is_paid"])
-        for w, v in ((self.pr_split_cash, c_sum), (self.pr_split_check, k_sum), (self.pr_split_inst, i_sum), (self.pr_paid, paid_sum)):
-            w.blockSignals(True)
-            w.set_value(v)
-            w.blockSignals(False)
+        self._recalc_mixed_totals()
         self._update_summary()
 
     def _refresh_mixed_table(self):
@@ -2628,9 +2750,13 @@ class SettlementConfigDialog(QDialog):
     def _on_split_changed(self):
         if self.cb_method.currentText().strip() == "ترکیبی":
             cash_v = self.pr_split_cash.get_value()
-            chk_v = self.pr_split_check.get_value()
+            cleared_chk_v = sum(
+                int(c.get("amount") or 0)
+                for c in self._checks_data
+                if str(c.get("status") or "").lower() == "cleared"
+            )
             self.pr_paid.blockSignals(True)
-            self.pr_paid.set_value(cash_v + chk_v)
+            self.pr_paid.set_value(cash_v + cleared_chk_v)
             self.pr_paid.blockSignals(False)
             self._refresh_variance_selector()
             self._update_summary()
@@ -2678,6 +2804,19 @@ class SettlementConfigDialog(QDialog):
                 + (f" (قسط آخر: {base_a + extra_a:,} تومان)" if extra_a else "")
             )
 
+        v_choice = self.cb_variance_choice.currentData() if self.cb_variance_choice.isVisible() else ""
+        inst_rows = []
+        if self.gb_inst.isVisible():
+            cnt = max(1, int(self.sp_inst_count.value()))
+            ivl = max(1, int(self.sp_inst_interval.value()))
+            s_dt = self.dt_inst_start.get_date()
+            for i in range(cnt):
+                due_i = add_jalali_days(s_dt, i * ivl, cal_type=self.dt_inst_start.get_calendar_format())
+                inst_rows.append({
+                    "installment_no": i + 1,
+                    "due_date": due_i,
+                    "status": "paid" if (i == 0 and self.chk_first_paid.isChecked()) else "pending",
+                })
         ev = evaluate_settlement_status(
             settlement_choice=st,
             payment_method=method,
@@ -2686,10 +2825,11 @@ class SettlementConfigDialog(QDialog):
             cash_due_date=self.dt_cash_due.get_date() if (self.gb_cash.isVisible() and self.chk_cash_future.isChecked()) else "",
             cash_finalized=(not self.chk_cash_future.isChecked()) or self.chk_cash_finalized.isChecked(),
             checks=self._checks_data,
+            installments=inst_rows,
             components=self._mixed_components,
             is_purchase=self.is_purchase,
+            variance_choice=str(v_choice or ""),
         )
-        v_choice = self.cb_variance_choice.currentData() if self.cb_variance_choice.isVisible() else ""
         var_info = evaluate_amount_variance(
             paid,
             self.total_amount,
@@ -2720,6 +2860,18 @@ class SettlementConfigDialog(QDialog):
         v_choice = self.cb_variance_choice.currentData() if self.cb_variance_choice.isVisible() else ""
         var_info = evaluate_amount_variance(paid, self.total_amount, v_choice or "", is_purchase=self.is_purchase)
 
+        inst_rows_res = []
+        if (not unsettled) and method in ("اقساطی", "ترکیبی"):
+            cnt = max(1, int(self.sp_inst_count.value()))
+            ivl = max(1, int(self.sp_inst_interval.value()))
+            s_dt = self.dt_inst_start.get_date()
+            for i in range(cnt):
+                due_i = add_jalali_days(s_dt, i * ivl, cal_type=self.dt_inst_start.get_calendar_format())
+                inst_rows_res.append({
+                    "installment_no": i + 1,
+                    "due_date": due_i,
+                    "status": "paid" if (i == 0 and self.chk_first_paid.isChecked()) else "pending",
+                })
         ev = evaluate_settlement_status(
             settlement_choice=st,
             payment_method=method,
@@ -2728,8 +2880,10 @@ class SettlementConfigDialog(QDialog):
             cash_due_date=self.dt_cash_due.get_date() if (self.gb_cash.isVisible() and self.chk_cash_future.isChecked()) else "",
             cash_finalized=(not self.chk_cash_future.isChecked()) or self.chk_cash_finalized.isChecked(),
             checks=self._checks_data,
+            installments=inst_rows_res,
             components=self._mixed_components,
             is_purchase=self.is_purchase,
+            variance_choice=str(v_choice or ""),
         )
 
         if unsettled:
@@ -2761,8 +2915,9 @@ class SettlementConfigDialog(QDialog):
 
         inst_plan = None
         if (not unsettled) and method in ("اقساطی", "ترکیبی"):
+            inst_down = 0 if method == "ترکیبی" else paid
             inst_plan = {
-                "down_payment": paid,
+                "down_payment": inst_down,
                 "count": int(self.sp_inst_count.value()),
                 "interval_days": int(self.sp_inst_interval.value()),
                 "start_due_date": self.dt_inst_start.get_date(),

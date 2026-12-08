@@ -215,20 +215,15 @@ def test_database_datetime_migration_with_backup(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_migration_dialog_choices(qapp):
-    """Verify DatetimeMigrationChoiceDialog returns correct choice codes for all 3 buttons."""
+    """Verify DatetimeMigrationChoiceDialog returns display-preference choice codes."""
     from main import DatetimeMigrationChoiceDialog
 
-    # Button 1: Migrate all
-    dlg1 = DatetimeMigrationChoiceDialog("jalali", "gregorian", "24h", "12h")
-    dlg1._choose_all()
-    assert dlg1.choice == DatetimeMigrationChoiceDialog.MIGRATE_ALL
-
-    # Button 2: New only
+    # Button 1: Apply display preference
     dlg2 = DatetimeMigrationChoiceDialog("jalali", "gregorian", "24h", "12h")
     dlg2._choose_new()
     assert dlg2.choice == DatetimeMigrationChoiceDialog.APPLY_NEW_ONLY
 
-    # Button 3: Cancel
+    # Button 2: Cancel
     dlg3 = DatetimeMigrationChoiceDialog("jalali", "gregorian", "24h", "12h")
     dlg3._choose_cancel()
     assert dlg3.choice == DatetimeMigrationChoiceDialog.CANCEL

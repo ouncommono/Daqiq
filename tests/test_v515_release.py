@@ -268,7 +268,7 @@ def test_v515_amount_variance_and_incidental_allocation():
         [{"qty": 2, "unit_value": 100}],
         mode="separate",
     )
-    assert sep_shares == [{"line_extra_total": 0, "unit_extra_share": 0, "suggested_unit_delta": 0}]
+    assert sep_shares == [{"line_extra_total": 0, "unit_extra_share": 0, "unit_remainder": 0, "suggested_unit_delta": 0}]
 
     # reconcile_app_config preserves v5.1.5 keys
     reconciled, _ = db_mod.reconcile_app_config(

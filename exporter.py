@@ -2,6 +2,7 @@
 import os
 import json
 from datetime import datetime
+from typing import Optional
 import jdatetime
 from database import DatabaseManager, resolve_detailed_settlement_subtype
 from utils import datetime_format
@@ -15,13 +16,19 @@ def _get_openpyxl():
     return openpyxl, Font, Alignment, PatternFill, Border, Side
 
 
-def get_next_excel_filename(directory: str, prefix: str = "R") -> str:
+def get_next_excel_filename(
+    directory: str,
+    prefix: str = "R",
+    calendar_mode: str = "jalali",
+    tz_name: Optional[str] = None,
+) -> str:
     """
-    بند ۹: تولید نام فایل بر اساس تاریخ و ساعت شمسی
+    تولید نام فایل بر اساس تاریخ و ساعت جاری تقویم/منطقه زمانی فعال (با پشتیبانی آفست NTP)
     مثال: R14050809_115300.xlsx
     """
-    date_part = jdatetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    candidate = f"{prefix}{date_part}.xlsx"
+    date_part = datetime_format.get_today_date(cal_type=calendar_mode, tz_name=tz_name).replace("/", "").replace("-", "")
+    time_part = datetime_format.get_now_time(time_fmt="24h", tz_name=tz_name).replace(":", "")
+    candidate = f"{prefix}{date_part}_{time_part}.xlsx"
     return os.path.join(directory, candidate)
 
 
@@ -214,19 +221,23 @@ def export_safe_inventory_excel(
 
     headers = [tr(labels[key], lang=active_lang) for key in selected_columns]
     catalog_config = db.get_product_catalog_config()
+    no_company_lbl = "No Company" if active_lang == "en" else "بدون نام شرکت"
+    days_lbl = " days" if active_lang == "en" else " روز"
+    from_lbl = " | From " if active_lang == "en" else " | از "
+    to_lbl = " | To " if active_lang == "en" else " | تا "
     with db.get_connection() as conn:
         rows = conn.execute("""
             WITH warranty_history AS (
                 SELECT
                     batch_id,
                     GROUP_CONCAT(DISTINCT TRIM(
-                        COALESCE(NULLIF(warranty_company, ''), 'بدون نام شرکت')
+                        COALESCE(NULLIF(warranty_company, ''), ?)
                         || CASE WHEN COALESCE(warranty_days, 0) > 0
-                                THEN ' - ' || warranty_days || ' روز' ELSE '' END
+                                THEN ' - ' || warranty_days || ? ELSE '' END
                         || CASE WHEN COALESCE(warranty_start, '') <> ''
-                                THEN ' | از ' || warranty_start ELSE '' END
+                                THEN ? || warranty_start ELSE '' END
                         || CASE WHEN COALESCE(warranty_end, '') <> ''
-                                THEN ' | تا ' || warranty_end ELSE '' END
+                                THEN ? || warranty_end ELSE '' END
                     )) AS warranty_history
                 FROM sales
                 WHERE COALESCE(TRIM(warranty_company), '') <> ''
@@ -287,7 +298,7 @@ def export_safe_inventory_excel(
              AND ih.invoice_number = COALESCE(NULLIF(TRIM(b.purchase_invoice_code), ''), NULLIF(TRIM(b.invoice_number), ''), b.batch_code)
             WHERE p.is_active = 1 AND b.remaining_qty > 0
             ORDER BY b.updated_at DESC, b.id DESC
-        """).fetchall()
+        """, (no_company_lbl, days_lbl, from_lbl, to_lbl)).fetchall()
 
     data_rows = []
     for row in rows:
@@ -317,35 +328,38 @@ def export_safe_inventory_excel(
             colors = [str(colors)] if colors else []
 
         values = {
-            "code": row["code"],
-            "batch_code": row["purchase_invoice_code"] or row["batch_code"],
-            "product_name": row["product_name"] or "-",
-            "category": row["category"] or "سایر موارد",
+            "code": normalize_digits(str(row["code"] or "")),
+            "batch_code": normalize_digits(str(row["purchase_invoice_code"] or row["batch_code"] or "")),
+            "product_name": normalize_digits(str(row["product_name"] or "-")),
+            "category": tr(row["category"] or "سایر موارد", lang=active_lang),
             "reorder_point": int(row["reorder_point"] or 0),
-            "subcategory": row["sub_category"] or "-",
-            "brand_model": (
+            "subcategory": normalize_digits(str(row["sub_category"] or "-")),
+            "brand_model": normalize_digits(
                 f"{row['brand'] or ''} {row['model'] or ''}".strip()
                 or row["product_name"]
             ),
             "description": row["description"] or "-",
-            "specs": product_specs_text or "-",
-            "shipment_specs": shipment_specs or "-",
+            "specs": normalize_digits(product_specs_text or "-"),
+            "shipment_specs": normalize_digits(shipment_specs or "-"),
             "supplier": row["supplier_name"] or "-",
             "buyer": row["buyer_name"] or "-",
             "purchase_date": row["purchase_date"] or "-",
-            "purchase_invoice": row["invoice_number"] or "-",
-            "serial_numbers": row["serial_numbers"] or "-",
-            "colors": "، ".join(str(value) for value in colors) or "-",
+            "purchase_invoice": normalize_digits(str(row["invoice_number"] or "-")),
+            "serial_numbers": normalize_digits(str(row["serial_numbers"] or "-")),
+            "colors": (", " if active_lang == "en" else "، ").join(str(value) for value in colors) or "-",
             "initial_qty": int(row["initial_qty"] or 0),
             "sold_qty": int(row["sold_qty"] or 0),
             "returned_qty": int(row["returned_qty"] or 0),
             "stock": int(row["remaining_qty"] or 0),
-            "purchase_status": row["purchase_status"] or "-",
-            "settlement_subtype": resolve_detailed_settlement_subtype(
-                str(row["payment_type"] or ""),
-                str(row["purchase_status"] or ""),
-                str(row["settlement_subtype"] or ""),
-                is_purchase=True,
+            "purchase_status": tr(row["purchase_status"] or "-", lang=active_lang) if row["purchase_status"] else "-",
+            "settlement_subtype": tr(
+                resolve_detailed_settlement_subtype(
+                    str(row["payment_type"] or ""),
+                    str(row["purchase_status"] or ""),
+                    str(row["settlement_subtype"] or ""),
+                    is_purchase=True,
+                ),
+                lang=active_lang,
             ),
             "check_due_date": row["check_due_date"] or "-",
             "purchase_paid_amount": int(row["purchase_paid_amount"] or 0),
@@ -355,22 +369,18 @@ def export_safe_inventory_excel(
             "upgrade_cost_unit": int(row["upgrade_cost_unit"] or 0),
             "profit_pct": float(row["profit_pct"] or 0),
             "shipment_notes": row["shipment_notes"] or "-",
-            "warranty_history": (row["warranty_history"] or "").replace(",", "؛ ") or "-",
-            "batch_created_at": datetime_format.convert_datetime_str(
+            "warranty_history": (row["warranty_history"] or "").replace(",", "; " if active_lang == "en" else "؛ ") or "-",
+            "batch_created_at": datetime_format.format_utc_for_display(
                 str(row["batch_created_at"] or ""),
-                from_cal="gregorian",
-                from_time_fmt="24h",
-                to_cal=getattr(db, "cfg", {}).get("calendar_format", getattr(db, "cfg", {}).get("calendar_type", "jalali")),
-                to_time_fmt=getattr(db, "cfg", {}).get("time_format", "24h"),
-                auto_detect_origin=True,
+                cal_type=getattr(db, "cfg", {}).get("calendar_format", getattr(db, "cfg", {}).get("calendar_type", "jalali")),
+                time_fmt=getattr(db, "cfg", {}).get("time_format", "24h"),
+                tz_name=getattr(db, "cfg", {}).get("timezone_name", None),
             ) if row["batch_created_at"] else "-",
-            "batch_updated_at": datetime_format.convert_datetime_str(
+            "batch_updated_at": datetime_format.format_utc_for_display(
                 str(row["batch_updated_at"] or ""),
-                from_cal="gregorian",
-                from_time_fmt="24h",
-                to_cal=getattr(db, "cfg", {}).get("calendar_format", getattr(db, "cfg", {}).get("calendar_type", "jalali")),
-                to_time_fmt=getattr(db, "cfg", {}).get("time_format", "24h"),
-                auto_detect_origin=True,
+                cal_type=getattr(db, "cfg", {}).get("calendar_format", getattr(db, "cfg", {}).get("calendar_type", "jalali")),
+                time_fmt=getattr(db, "cfg", {}).get("time_format", "24h"),
+                tz_name=getattr(db, "cfg", {}).get("timezone_name", None),
             ) if row["batch_updated_at"] else "-",
             "suggested_price": int(row["suggested_sell_price"] or 0),
         }

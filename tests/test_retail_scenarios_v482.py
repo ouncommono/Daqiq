@@ -406,14 +406,14 @@ def test_scenario6_schema_v482_and_full_workflow_regression(qapp, tmp_path):
     - End-to-end store workflow: purchase batch -> sell items -> upgrade batch -> service invoice -> reports.
     """
     assert APP_VERSION == "4.8.4"
-    assert SCHEMA_VERSION == 484
+    assert SCHEMA_VERSION == 515
 
     db_path = str(tmp_path / "Daqiq.db")
     db = create_and_initialize_database(db_path)
 
     with db.get_connection() as conn:
         validate_schema_column_order(conn)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 484
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 515
 
     # Add Employee
     emp_id = db.add_employee("صندوق‌دار اصلی", "فروشنده", "09123456789", "pass123", "مدیر سیستم (دسترسی کامل)")

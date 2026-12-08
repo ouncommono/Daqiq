@@ -26,7 +26,7 @@ import re
 import shutil
 import time
 from datetime import date, datetime, timedelta, timezone
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 from typing import Any, Dict, List, Optional, Tuple
 
 import hijridate
@@ -57,26 +57,103 @@ CALENDAR_NAMES_EN = {
 
 DEFAULT_TIMEZONE = "Asia/Tehran"
 
-TIMEZONE_CHOICES: List[Tuple[str, str, str]] = [
-    ("Asia/Tehran", "ایران - تهران (UTC+03:30)", "Iran - Tehran (UTC+03:30)"),
-    ("UTC", "گرینویچ (UTC+00:00)", "UTC / GMT (UTC+00:00)"),
-    ("Asia/Dubai", "امارات - دبی (UTC+04:00)", "UAE - Dubai (UTC+04:00)"),
-    ("Europe/Istanbul", "ترکیه - استانبول (UTC+03:00)", "Turkey - Istanbul (UTC+03:00)"),
-    ("Europe/Berlin", "آلمان - برلین (UTC+01:00)", "Germany - Berlin (UTC+01:00)"),
-    ("Europe/London", "انگلستان - لندن (UTC+00:00)", "UK - London (UTC+00:00)"),
-    ("America/New_York", "آمریکا - نیویورک (UTC-05:00)", "USA - New York (UTC-05:00)"),
-]
-
 _FIXED_TZ_OFFSETS = {
     "UTC": timezone.utc,
     "GMT": timezone.utc,
     "Asia/Tehran": timezone(timedelta(hours=3, minutes=30)),
+    "Asia/Kabul": timezone(timedelta(hours=4, minutes=30)),
     "Asia/Dubai": timezone(timedelta(hours=4)),
+    "Asia/Baghdad": timezone(timedelta(hours=3)),
+    "Asia/Riyadh": timezone(timedelta(hours=3)),
+    "Asia/Karachi": timezone(timedelta(hours=5)),
+    "Asia/Kolkata": timezone(timedelta(hours=5, minutes=30)),
+    "Asia/Kathmandu": timezone(timedelta(hours=5, minutes=45)),
+    "Asia/Dhaka": timezone(timedelta(hours=6)),
+    "Asia/Bangkok": timezone(timedelta(hours=7)),
+    "Asia/Shanghai": timezone(timedelta(hours=8)),
+    "Asia/Tokyo": timezone(timedelta(hours=9)),
+    "Asia/Seoul": timezone(timedelta(hours=9)),
+    "Australia/Sydney": timezone(timedelta(hours=10)),
+    "Pacific/Auckland": timezone(timedelta(hours=12)),
     "Europe/Istanbul": timezone(timedelta(hours=3)),
+    "Europe/Moscow": timezone(timedelta(hours=3)),
     "Europe/Berlin": timezone(timedelta(hours=1)),
+    "Europe/Paris": timezone(timedelta(hours=1)),
     "Europe/London": timezone.utc,
+    "America/Sao_Paulo": timezone(timedelta(hours=-3)),
     "America/New_York": timezone(timedelta(hours=-5)),
+    "America/Chicago": timezone(timedelta(hours=-6)),
+    "America/Denver": timezone(timedelta(hours=-7)),
+    "America/Los_Angeles": timezone(timedelta(hours=-8)),
 }
+
+_ALL_UTC_OFFSETS_MINUTES = (
+    -720, -660, -600, -570, -540, -480, -420, -360, -300, -240, -210, -180, -120, -60,
+    0, 60, 120, 180, 210, 240, 270, 300, 330, 345, 360, 390, 420, 480, 525, 540, 570,
+    600, 630, 660, 720, 765, 780, 840,
+)
+
+
+def _format_utc_offset_label(offset_td: Optional[timedelta]) -> str:
+    if offset_td is None:
+        return "UTC"
+    total_mins = int(round(offset_td.total_seconds() / 60.0))
+    sign = "+" if total_mins >= 0 else "-"
+    abs_m = abs(total_mins)
+    return f"UTC{sign}{abs_m // 60:02d}:{abs_m % 60:02d}"
+
+
+def _build_all_timezone_choices() -> List[Tuple[str, str, str]]:
+    """Build complete global IANA + UTC offset choices with Asia/Tehran first."""
+    choices: List[Tuple[str, str, str]] = [
+        ("Asia/Tehran", "ایران - تهران (UTC+03:30)", "Iran - Tehran (UTC+03:30)"),
+        ("UTC", "گرینویچ - هماهنگ جهانی (UTC+00:00)", "UTC / GMT (UTC+00:00)"),
+    ]
+    seen = {"Asia/Tehran", "UTC"}
+    now_ref = datetime.now(timezone.utc)
+
+    try:
+        iana_zones = sorted(
+            z for z in available_timezones()
+            if "/" in z and not z.startswith(("Etc/", "SystemV/", "posix/", "right/"))
+        )
+    except Exception:
+        iana_zones = []
+
+    if iana_zones:
+        for z in iana_zones:
+            if z in seen:
+                continue
+            try:
+                off_str = _format_utc_offset_label(now_ref.astimezone(ZoneInfo(z)).utcoffset())
+            except Exception:
+                off_str = "UTC"
+            lbl = f"{z} ({off_str})"
+            choices.append((z, lbl, lbl))
+            seen.add(z)
+    else:
+        for z, tz_obj in sorted(_FIXED_TZ_OFFSETS.items()):
+            if z in seen or "/" not in z:
+                continue
+            off_str = _format_utc_offset_label(tz_obj.utcoffset(now_ref))
+            lbl = f"{z} ({off_str})"
+            choices.append((z, lbl, lbl))
+            seen.add(z)
+
+    for mins in _ALL_UTC_OFFSETS_MINUTES:
+        if mins == 0:
+            continue
+        sign = "+" if mins > 0 else "-"
+        abs_m = abs(mins)
+        tz_id = f"UTC{sign}{abs_m // 60:02d}:{abs_m % 60:02d}"
+        if tz_id not in seen:
+            choices.append((tz_id, tz_id, tz_id))
+            seen.add(tz_id)
+
+    return choices
+
+
+TIMEZONE_CHOICES: List[Tuple[str, str, str]] = _build_all_timezone_choices()
 
 _NTP_CLOCK_OFFSET_SECONDS: float = 0.0
 
@@ -96,10 +173,16 @@ def get_ntp_clock_offset() -> float:
 
 
 def get_zoneinfo(tz_name: Optional[str] = None):
-    """Resolve tz_name to ZoneInfo with deterministic fixed-offset fallback."""
+    """Resolve tz_name (any IANA zone or UTC±HH:MM) to ZoneInfo with fixed-offset fallback."""
     clean = str(tz_name or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
     if clean.upper() in ("UTC", "GMT"):
         return timezone.utc
+    m_off = re.match(r"^UTC([+-])(\d{1,2}):(\d{2})$", clean, re.IGNORECASE)
+    if m_off:
+        sign = 1 if m_off.group(1) == "+" else -1
+        hrs, mins = int(m_off.group(2)), int(m_off.group(3))
+        if hrs <= 14 and mins < 60:
+            return timezone(sign * timedelta(hours=hrs, minutes=mins))
     try:
         return ZoneInfo(clean)
     except (ZoneInfoNotFoundError, Exception):

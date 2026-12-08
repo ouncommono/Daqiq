@@ -142,9 +142,9 @@ def test_v500_req00_req20_version_and_v4_additive_upgrade(tmp_path, monkeypatch)
     conn.close()
 
     upgraded = DatabaseManager(str(legacy_db))
-    assert SCHEMA_VERSION == 484
+    assert SCHEMA_VERSION == 515
     with upgraded.get_connection() as c2:
-        assert c2.execute("PRAGMA user_version").fetchone()[0] == 484
+        assert c2.execute("PRAGMA user_version").fetchone()[0] == 515
         tables = {
             r[0]
             for r in c2.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()

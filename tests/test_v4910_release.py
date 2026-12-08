@@ -136,7 +136,7 @@ def test_req00_and_req02_schema_version_app_config_and_scale_indexes(tmp_path, m
     assert db_mod.get_live_app_version() == Path("VERSION").read_text(encoding="utf-8").strip()
     assert main_mod.APP_VERSION == Path("VERSION").read_text(encoding="utf-8").strip()
     assert CONFIG_SCHEMA_VERSION == 2
-    assert SCHEMA_VERSION == 484
+    assert SCHEMA_VERSION == 515
 
     cfg_file.write_text('{"app_version": "4.9.9", "schema_version": 484, "theme": "dark"}', encoding="utf-8")
     loaded = db_mod.load_app_config()
@@ -149,7 +149,7 @@ def test_req00_and_req02_schema_version_app_config_and_scale_indexes(tmp_path, m
     db_path = tmp_path / "scale_idx.db"
     db = DatabaseManager(str(db_path))
     with db.get_connection() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 484
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 515
         idx_names = {
             r["name"]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()

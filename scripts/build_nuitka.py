@@ -77,8 +77,13 @@ def build(mode: str, repo_root: Path, skip_shards: bool = False) -> int:
         # Prune unused heavy Qt plugins and translations (PySide6.QtPrintSupport is included explicitly below)
         "--include-qt-plugins=sensible,platforms,styles,imageformats",
         "--include-module=PySide6.QtPrintSupport",
+        "--include-module=sqlcipher3",
         "--include-package=docx",
         "--include-package=lxml",
+        "--include-package=tzdata",
+        "--include-package=utils",
+        "--include-package=charts",
+        "--include-package=licensing",
         "--noinclude-qt-translations",
         # Prune test and dev packages from payload
         "--noinclude-pytest-mode=nofollow",
