@@ -287,8 +287,8 @@ def test_v503_req11_installment_status_persistence_and_exporter(tmp_path, monkey
     )
     with db.get_connection() as conn:
         s_row = conn.execute("SELECT settlement_status FROM sales WHERE invoice_number=?", (inv_s,)).fetchone()
-    assert s_row["settlement_status"] == "فروش اقساطی"
-    assert receivable_balance(12_000_000, 2_000_000, "فروش اقساطی") == 10_000_000
+    assert s_row["settlement_status"] == "تسویه ناقص"
+    assert receivable_balance(12_000_000, 2_000_000, "تسویه ناقص") == 10_000_000
 
 
 def test_v503_req17_req19_print_word_bidi_and_all_reports(qapp, tmp_path, monkeypatch):
@@ -407,10 +407,13 @@ def test_v503_ui_forms_sidebar_cart_edit_and_security_guards(qapp, tmp_path, mon
                 assert btn.text().startswith("\u200f")
         assert win.btn_renew_banner.minimumWidth() >= 144 and win.btn_renew_banner.width() >= 144
 
-        # REQ-11: Installment defaults = 4 across Sale / Purchase / Service
-        assert win.sp_inst_count.value() == 4
-        assert win.sp_batch_inst_count.value() == 4
-        assert win.sp_srv_inst_count.value() == 4
+        # REQ-11: Installment default = 4 lives in unified SettlementConfigDialog
+        from utils_and_widgets import SettlementConfigDialog
+        dlg_def = SettlementConfigDialog(db, total_amount=10_000_000)
+        try:
+            assert dlg_def.sp_inst_count.value() == 4
+        finally:
+            dlg_def.close()
 
         # REQ-04 / REQ-05: Proforma settlement controls & 3-mode extra cost hidden at 0
         assert hasattr(win, "cb_pf_status")

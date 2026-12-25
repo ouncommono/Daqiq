@@ -74,24 +74,34 @@ def test_v514_settlement_config_dialog_all_scenarios(tmp_path):
     assert res1["paid_amount"] == 2_000_000
     dlg1.close()
 
-    # 2. Multi-check under تسویه‌شده
-    dlg2 = SettlementConfigDialog(db, total_amount=8_000_000, settlement_status="تسویه‌شده", settlement_subtype="تسویه چکی", paid_amount=8_000_000)
-    dlg2.pr_chk_add_amt.set_value(4_000_000)
-    dlg2._add_check_row()
-    dlg2._add_check_row()
+    # 2. Multi-check under تسویه شده (cleared checks via unified component composer)
+    dlg2 = SettlementConfigDialog(db, total_amount=8_000_000, settlement_status="تسویه شده", settlement_subtype="تسویه چکی", paid_amount=8_000_000)
+    dlg2._clear_all_components()
+    dlg2.pr_chk_amt.set_value(4_000_000)
+    dlg2.cb_chk_status.setCurrentIndex(dlg2.cb_chk_status.findData("cleared"))
+    dlg2._add_check_component()
+    dlg2.pr_chk_amt.set_value(4_000_000)
+    dlg2.cb_chk_status.setCurrentIndex(dlg2.cb_chk_status.findData("cleared"))
+    dlg2._add_check_component()
     res2 = dlg2.get_result()
-    assert res2["settlement_status"] == "تسویه‌شده"
+    assert res2["settlement_status"] == "تسویه شده"
     assert res2["payment_type"] == "check"
     assert len(res2["checks"]) == 2
     dlg2.close()
 
-    # 3. Split / Mixed payment (نقدی + چکی + اقساطی)
-    dlg3 = SettlementConfigDialog(db, total_amount=12_000_000, settlement_status="تسویه جزئی", settlement_subtype="ترکیبی (چندروشی)")
-    dlg3.pr_split_cash.set_value(3_000_000)
-    dlg3.pr_split_check.set_value(4_000_000)
-    dlg3.pr_split_inst.set_value(5_000_000)
+    # 3. Split / Mixed payment (نقدی + چکی در انتظار وصول + اقساطی): pending cheque is NOT finalized paid cash
+    dlg3 = SettlementConfigDialog(db, total_amount=12_000_000, settlement_status="تسویه ناقص", settlement_subtype="ترکیبی (چندروشی)")
+    dlg3._clear_all_components()
+    dlg3.pr_cash_amt.set_value(3_000_000)
+    dlg3._add_cash_component()
+    dlg3.pr_chk_amt.set_value(4_000_000)
+    dlg3.cb_chk_status.setCurrentIndex(dlg3.cb_chk_status.findData("pending"))
+    dlg3._add_check_component()
+    dlg3.pr_inst_amt.set_value(5_000_000)
+    dlg3.pr_inst_down.set_value(0)
+    dlg3._add_installment_component()
     res3 = dlg3.get_result()
-    assert res3["paid_amount"] == 7_000_000
+    assert res3["paid_amount"] == 3_000_000
     assert "نقدی" in res3["settlement_subtype"] and "چکی" in res3["settlement_subtype"] and "اقساطی" in res3["settlement_subtype"]
     assert res3["split_breakdown"] == {"cash": 3_000_000, "check": 4_000_000, "installment": 5_000_000}
     dlg3.close()

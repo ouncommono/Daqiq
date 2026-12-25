@@ -79,12 +79,23 @@ def _dpapi_protect(raw_secret: bytes, entropy: bytes = _CLOCK_DPAPI_ENTROPY) -> 
     try:
         crypt32 = ctypes.windll.crypt32
         kernel32 = ctypes.windll.kernel32
+        protect_fn = ctypes.WINFUNCTYPE(
+            wintypes.BOOL,
+            ctypes.c_void_p,
+            wintypes.LPCWSTR,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        )(("CryptProtectData", crypt32))
+        local_free_fn = ctypes.WINFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(("LocalFree", kernel32))
         in_buf = ctypes.create_string_buffer(raw_secret, len(raw_secret))
         ent_buf = ctypes.create_string_buffer(entropy, len(entropy))
         blob_in = _DATA_BLOB(len(raw_secret), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_ubyte)))
         blob_ent = _DATA_BLOB(len(entropy), ctypes.cast(ent_buf, ctypes.POINTER(ctypes.c_ubyte)))
         blob_out = _DATA_BLOB()
-        ok = crypt32.CryptProtectData(
+        ok = protect_fn(
             ctypes.byref(blob_in),
             "DaqiqClockSealV4",
             ctypes.byref(blob_ent),
@@ -99,7 +110,7 @@ def _dpapi_protect(raw_secret: bytes, entropy: bytes = _CLOCK_DPAPI_ENTROPY) -> 
             return ctypes.string_at(blob_out.pbData, blob_out.cbData)
         finally:
             if blob_out.pbData:
-                kernel32.LocalFree(blob_out.pbData)
+                local_free_fn(blob_out.pbData)
     except Exception:
         return None
 
@@ -111,12 +122,23 @@ def _dpapi_unprotect(cipher_blob: bytes, entropy: bytes = _CLOCK_DPAPI_ENTROPY) 
     try:
         crypt32 = ctypes.windll.crypt32
         kernel32 = ctypes.windll.kernel32
+        unprotect_fn = ctypes.WINFUNCTYPE(
+            wintypes.BOOL,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        )(("CryptUnprotectData", crypt32))
+        local_free_fn = ctypes.WINFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(("LocalFree", kernel32))
         in_buf = ctypes.create_string_buffer(cipher_blob, len(cipher_blob))
         ent_buf = ctypes.create_string_buffer(entropy, len(entropy))
         blob_in = _DATA_BLOB(len(cipher_blob), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_ubyte)))
         blob_ent = _DATA_BLOB(len(entropy), ctypes.cast(ent_buf, ctypes.POINTER(ctypes.c_ubyte)))
         blob_out = _DATA_BLOB()
-        ok = crypt32.CryptUnprotectData(
+        ok = unprotect_fn(
             ctypes.byref(blob_in),
             None,
             ctypes.byref(blob_ent),
@@ -131,7 +153,7 @@ def _dpapi_unprotect(cipher_blob: bytes, entropy: bytes = _CLOCK_DPAPI_ENTROPY) 
             return ctypes.string_at(blob_out.pbData, blob_out.cbData)
         finally:
             if blob_out.pbData:
-                kernel32.LocalFree(blob_out.pbData)
+                local_free_fn(blob_out.pbData)
     except Exception:
         return None
 

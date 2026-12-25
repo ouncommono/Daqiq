@@ -224,7 +224,7 @@ def test_req01_print_and_backup_subfeatures_backward_compat_and_docs(tmp_path):
     assert svc2.is_feature_enabled("backup_export") is False
 
     doc = Path("docs/LICENSE_PROTOCOL_V1.md").read_text(encoding="utf-8")
-    assert ("v4.9.10" in doc or "v4.10.0" in doc or "v5.0.1" in doc)
+    assert ("v5.1.6" in doc or "v4.9.10" in doc or "v4.10.0" in doc or "v5.0.1" in doc)
     assert "print_invoices" in doc
     assert "backup_export" in doc
 
@@ -342,7 +342,9 @@ def test_req04_print_buttons_a4_a5_bw_pdf_and_zero_cost_leakage(qapp, tmp_path, 
         assert "رسید ارتقای کالا" in upg_html
 
         rep_html = build_structured_table_report_html("کالاها", ["کد", "مدل"], [["P-PRN1", "ROG Strix"]])
-        assert "گزارش چاپی کالاها" in rep_html and "ROG Strix" in rep_html
+        import re as _re
+        rep_plain = _re.sub(r"<[^>]+>", "", rep_html)
+        assert "گزارش چاپی کالاها" in rep_html and "ROG Strix" in rep_plain and "<bdo dir='ltr'" in rep_html
     finally:
         win.close()
 

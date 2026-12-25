@@ -722,36 +722,45 @@ def test_automatic_backup_rotation_keeps_legacy_manual_backup_separate(manager, 
     assert len(list((tmp_path / "Backups").glob("shop_*.db"))) == 1
 
 def test_automatic_backup_keeps_exactly_latest_configured_count(manager, tmp_path, monkeypatch):
-    class FakeTimestamp:
-        def __init__(self, value):
-            self.value = value
+    import datetime as _dt
 
-        def strftime(self, format_string):
-            minutes, seconds = divmod(self.value, 60)
-            if format_string == "%Y%m%d_%H%M%S":
-                return f"14050810_00{minutes:02d}{seconds:02d}"
-            if format_string == "%Y/%m/%d %H:%M:%S":
-                return f"1405/08/10 00:{minutes:02d}:{seconds:02d}"
-            raise AssertionError(f"Unexpected format: {format_string}")
-
-    class FakeJalaliDateTime:
+    class FakeClock:
         counter = 0
 
         @classmethod
-        def now(cls):
+        def now_utc(cls, use_ntp_offset: bool = True):
             cls.counter += 1
-            return FakeTimestamp(cls.counter)
+            return _dt.datetime(2026, 11, 1, 0, 0, cls.counter, tzinfo=_dt.timezone.utc)
 
-    monkeypatch.setattr(database_module.jdatetime, "datetime", FakeJalaliDateTime)
+    monkeypatch.setattr(database_module.datetime_format, "now_utc", FakeClock.now_utc)
     manager.cfg["auto_backup_retention_count"] = 10
     created = [manager.create_backup(automatic=True) for _ in range(12)]
 
-    remaining = sorted((tmp_path / "Backups").glob("shop_*.db"), key=lambda p: p.stat().st_mtime_ns)
+    remaining = manager._automatic_backup_entries(str(tmp_path / "Backups"), "shop")
+    remaining_paths = [entry[2] for entry in remaining]
 
-    assert len(remaining) == 10
-    assert {str(path) for path in remaining} == set(created[-10:])
+    assert len(remaining_paths) == 10
+    assert set(remaining_paths) == set(created[-10:])
     assert not os.path.exists(created[0])
     assert not os.path.exists(created[1])
+
+    # Also verify same-second numeric suffix ordering keeps newest 10 (no lexicographic _10 < _02 bug)
+    same_ts = _dt.datetime(2026, 11, 2, 12, 0, 0, tzinfo=_dt.timezone.utc)
+    same_dir = tmp_path / "BackupsSameSec"
+    same_dir.mkdir(parents=True, exist_ok=True)
+    manager.set_automatic_backup_directory(str(same_dir))
+    manager.set_db_config("auto_backup_retention_count", 20)
+    monkeypatch.setattr(database_module.datetime_format, "now_utc", lambda use_ntp_offset=True: same_ts)
+    created_same = [manager.create_backup(automatic=True) for _ in range(12)]
+    for p in created_same:
+        os.utime(p, (1762084800, 1762084800))
+    manager.set_db_config("auto_backup_retention_count", 10)
+    manager._prune_automatic_backups(str(same_dir), "shop")
+    rem_same = [e[2] for e in manager._automatic_backup_entries(str(same_dir), "shop")]
+    assert len(rem_same) == 10
+    assert set(rem_same) == set(created_same[-10:])
+    assert not os.path.exists(created_same[0])
+    assert not os.path.exists(created_same[1])
 
 
 def test_last_automatic_backup_timestamp_is_tracked_per_database(tmp_path, monkeypatch):

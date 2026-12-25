@@ -416,7 +416,7 @@ def test_scenario6_schema_v482_and_full_workflow_regression(qapp, tmp_path):
 
     with db.get_connection() as conn:
         validate_schema_column_order(conn)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 484
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 516
 
     # Add Employee
     emp_id = db.add_employee("صندوق‌دار اصلی", "فروشنده", "09123456789", "pass123", "مدیر سیستم (دسترسی کامل)")
@@ -559,5 +559,6 @@ def test_scenario6_schema_v482_and_full_workflow_regression(qapp, tmp_path):
     with db.get_connection() as conn:
         srv_row = conn.execute("SELECT * FROM service_records WHERE invoice_number=?", (srv_inv,)).fetchone()
         assert srv_row["service_fee"] == 150000
-        assert srv_row["side_cost"] == 20000
+        assert srv_row["extra_cost_share"] == 20000
+        assert srv_row["side_cost"] == 0
         assert srv_row["net_profit"] == 130000

@@ -428,9 +428,9 @@ def normalize_settlement_status_label(
     pt_compact = _compact_persian(payment_type)
 
     if total == 0:
-        if compact in _COMPACT_UNSETTLED:
+        if compact in _COMPACT_UNSETTLED or "تسویهنشده" in compact:
             return PROGRESS_UNSETTLED
-        if compact in _COMPACT_PARTIAL:
+        if compact in _COMPACT_PARTIAL or "تسویهناقص" in compact or "تسویهجزئی" in compact:
             return PROGRESS_PARTIAL
         return PROGRESS_SETTLED
 

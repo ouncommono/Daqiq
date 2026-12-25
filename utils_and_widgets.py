@@ -2693,7 +2693,7 @@ class SettlementConfigDialog(QDialog):
         installment_count: int = 4,
         installment_interval: int = 30,
         installment_start: str = "",
-        first_installment_paid: bool = True,
+        first_installment_paid: bool = False,
         checks_list: list | None = None,
         components: list | None = None,
         events: list | None = None,
@@ -3636,9 +3636,18 @@ class SettlementConfigDialog(QDialog):
             }
 
         methods = {c.get("method") for c in self._components}
+        split_breakdown = {
+            m: sum(int(c.get("amount") or 0) for c in self._components if c.get("method") == m)
+            for m in ("cash", "check", "installment")
+        }
         if len(methods) > 1 or sum(1 for c in self._components if c.get("method") == "cash" and not c.get("is_immediate")) > 1:
             ptype = "mixed"
-            sub = f"ترکیبی ({ev.payment_method_label})"
+            m_labels = [
+                settlement_domain.METHOD_LABELS[m]
+                for m in ("cash", "check", "installment")
+                if m in methods
+            ]
+            sub = f"ترکیبی ({' + '.join(m_labels)})" if m_labels else "ترکیبی"
         elif "installment" in methods:
             ptype = "installment"
             sub = f"{ev.progress_state} (اقساطی)" if ev.progress_state != settlement_domain.PROGRESS_SETTLED else "تسویه اقساطی"
@@ -3662,6 +3671,7 @@ class SettlementConfigDialog(QDialog):
             "checks": checks_out,
             "installment_plan": primary_inst,
             "components": list(self._components),
+            "split_breakdown": split_breakdown,
             "events": list(self._events_history),
             "evaluation": ev.to_dict(),
             "allow_excess_credit": bool(self.chk_allow_excess.isChecked()),

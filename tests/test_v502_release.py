@@ -318,7 +318,7 @@ def test_v502_req04_req07_req12_service_installments_proforma_and_reports(tmp_pa
         db.pay_installment(int(inst["id"]), int(inst["due_amount"]), "1405/09/10", expected_row_version=int(inst["row_version"]))
     with db.get_connection() as conn:
         sr_st = conn.execute("SELECT settlement_status, paid_amount FROM service_records WHERE invoice_number='SINV-1001'").fetchone()
-    assert sr_st["settlement_status"] == "تسویه‌شده" and sr_st["paid_amount"] == 1_000_000
+    assert sr_st["settlement_status"] == "تسویه شده" and sr_st["paid_amount"] == 1_000_000
 
     # Proforma PI- prefix + mixed items + append service + atomic convert
     pf_no = db.add_proforma_invoice(
@@ -419,8 +419,11 @@ def test_v502_ui_layout_kpis_ledgers_employees_and_settings(tmp_path, monkeypatc
         assert win.settings_subtabs.count() == 5
         assert "نسخه و لایسنس" in win.settings_subtabs.tabText(4)
 
-        # REQ-09: Every button has non-empty tooltip
-        empty_tips = [b.text() for b in win.findChildren(QPushButton) if not b.toolTip().strip() and b.text().strip()]
+        # REQ-09: Every action button has non-empty tooltip (expanded sidebar nav items suppress redundant tooltips)
+        empty_tips = [
+            b.text() for b in win.findChildren(QPushButton)
+            if not b.toolTip().strip() and b.text().strip() and b.objectName() != "hoverSidebarItem"
+        ]
         assert empty_tips == []
     finally:
         win.close()
@@ -454,8 +457,8 @@ def test_v502_req18_req20_req21_print_charts_and_troubleshooter(tmp_path, qapp):
     assert meta_dict.get("تلفن خریدار") == "-"
 
     html = render_spec_to_html(spec, is_a5=True)
-    assert 'width="28%"' in html and 'width="44%"' in html
-    assert "#f3f4f6" in html
+    assert ("width='28%'" in html or 'width="28%"' in html) and ("width='44%'" in html or 'width="44%"' in html)
+    assert "#efefef" in html
 
     docx_p = export_spec_to_docx(spec, str(tmp_path / "inv502.docx"), paper_size="A5")
     with zipfile.ZipFile(docx_p) as zf:

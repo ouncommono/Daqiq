@@ -281,20 +281,25 @@ def default_print_filename(
 ) -> str:
     """Generate a UTC-derived display-timezone timestamped export filename (Daqiq_<Date>_<Time>.<ext>)."""
     utc_iso = _datetime_format.now_utc_iso()
-    norm_cal = _datetime_format.normalize_calendar(calendar_mode)
+    norm_cal = _datetime_format.CALENDAR_LOOKUP.get(
+        str(calendar_mode or "jalali").strip().lower(), _datetime_format.CALENDAR_JALALI
+    )
     norm_tz = _datetime_format.normalize_timezone_name(tz_name)
-    formatted = _datetime_format.format_datetime_for_display(
-        utc_iso, cal_type=norm_cal, time_fmt="24h", tz_name=norm_tz, include_seconds=True,
+    formatted = _datetime_format.format_timestamp_for_display(
+        utc_iso, cal_type=norm_cal, time_fmt="24h", tz_name=norm_tz,
     )
     ascii_stamp = to_ascii_digits(formatted).strip()
     parts = ascii_stamp.split(" ")
+    utc_dt = _datetime_format.parse_utc_instant(utc_iso) or _dt.datetime.now(_dt.timezone.utc)
     if len(parts) >= 2:
         date_part = parts[0].replace("/", "-")
         time_part = parts[1].replace(":", "-")
+        if len(time_part.split("-")) == 2:
+            time_part = f"{time_part}-{utc_dt.astimezone(_datetime_format.resolve_timezone(norm_tz)).second:02d}"
     else:
-        now_utc = _dt.datetime.now(_dt.timezone.utc)
-        date_part = now_utc.strftime("%Y-%m-%d")
-        time_part = now_utc.strftime("%H-%M-%S")
+        local_now = utc_dt.astimezone(_datetime_format.resolve_timezone(norm_tz))
+        date_part = local_now.strftime("%Y-%m-%d")
+        time_part = local_now.strftime("%H-%M-%S")
     safe_prefix = re.sub(r"[^A-Za-z0-9_\-]+", "_", str(prefix or "Daqiq")).strip("_") or "Daqiq"
     clean_ext = str(ext or "pdf").lstrip(".")
     return f"{safe_prefix}_{date_part}_{time_part}.{clean_ext}"
@@ -835,7 +840,13 @@ def build_sales_invoice_spec(
         line_total = int(item.get("total_amount") or 0)
         paid = int(item.get("paid_amount") or 0)
         inv_key = str(item.get("invoice_number") or f"__row_{idx}")
-        if item.get("hdr_extra_cost_total") is not None and int(item.get("hdr_extra_cost_total") or 0) > 0 and inv_key not in inv_extra_seen:
+        hdr_mode = str(item.get("hdr_extra_cost_mode") or item.get("extra_cost_mode") or "").strip().lower()
+        if (
+            hdr_mode not in ("proportional", "equal")
+            and item.get("hdr_extra_cost_total") is not None
+            and int(item.get("hdr_extra_cost_total") or 0) > 0
+            and inv_key not in inv_extra_seen
+        ):
             inv_extra_seen[inv_key] = int(item.get("hdr_extra_cost_total") or 0)
         if item.get("hdr_paid_amount") is not None and inv_key not in inv_paid_seen:
             inv_paid_seen[inv_key] = int(item.get("hdr_paid_amount") or 0)
@@ -1013,7 +1024,8 @@ def build_proforma_invoice_spec(
         line_total = int(item.get("line_total") or (qty * unit_price))
         grand_total += line_total
         pf_key = str(item.get("proforma_number") or f"__pf_{idx}")
-        if item.get("hdr_extra_cost_total") is not None and pf_key not in pf_extra_seen:
+        pf_mode = str(item.get("hdr_extra_cost_mode") or item.get("extra_cost_mode") or "").strip().lower()
+        if pf_mode not in ("proportional", "equal") and item.get("hdr_extra_cost_total") is not None and pf_key not in pf_extra_seen:
             pf_extra_seen[pf_key] = int(item.get("hdr_extra_cost_total") or 0)
         bm = " ".join(
             v for v in (str(item.get("brand") or "").strip(), str(item.get("model") or "").strip())
@@ -1299,9 +1311,10 @@ def build_service_or_upgrade_spec(
         fee = int(rec.get("service_fee") or 0)
         paid = int(rec.get("paid_amount") or 0)
         inv_key = to_ascii_digits(str(rec.get("invoice_number") or f"__sr_{idx}"))
-        if rec.get("hdr_extra_cost_total") is not None and int(rec.get("hdr_extra_cost_total") or 0) > 0:
+        srv_mode = str(rec.get("hdr_extra_cost_mode") or rec.get("extra_cost_mode") or "").strip().lower()
+        if srv_mode not in ("proportional", "equal") and rec.get("hdr_extra_cost_total") is not None and int(rec.get("hdr_extra_cost_total") or 0) > 0:
             inv_hdr_extra.setdefault(inv_key, int(rec.get("hdr_extra_cost_total") or 0))
-        else:
+        elif srv_mode not in ("proportional", "equal"):
             inv_row_extra[inv_key] = inv_row_extra.get(inv_key, 0) + int(rec.get("extra_cost_share") or rec.get("side_cost") or 0)
         if rec.get("hdr_paid_amount") is not None:
             inv_paid_seen.setdefault(inv_key, int(rec.get("hdr_paid_amount") or 0))
@@ -2385,10 +2398,9 @@ def _format_doc_run(
 
     for old_rtl in rPr.findall(qn("w:rtl")):
         rPr.remove(old_rtl)
-    if is_rtl:
-        rtl = OxmlElement("w:rtl")
-        rtl.set(qn("w:val"), "1")
-        rPr.append(rtl)
+    rtl = OxmlElement("w:rtl")
+    rtl.set(qn("w:val"), "1" if is_rtl else "0")
+    rPr.append(rtl)
     if bold and rPr.find(qn("w:bCs")) is None:
         bCs = OxmlElement("w:bCs")
         rPr.append(bCs)

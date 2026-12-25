@@ -141,13 +141,14 @@ def test_v511_req01_req04_settlement_discount_no_autoswitch_and_subtypes(tmp_pat
 
     with db.get_connection() as conn:
         b_rows = conn.execute(
-            "SELECT id, settlement_status, paid_amount FROM batches WHERE invoice_number=? ORDER BY id ASC",
-            (pinv,),
+            "SELECT id, settlement_status, paid_amount FROM batches WHERE purchase_invoice_code=? OR invoice_number=? ORDER BY id ASC",
+            (pinv, pinv),
         ).fetchall()
         assert len(b_rows) == 2
-        assert b_rows[0]["settlement_status"] == "تسویه‌شده"
+        # Derived progress reflects waterfall allocation of 9.5M across row 0 (10M) and row 1 (1M)
+        assert b_rows[0]["settlement_status"] == "تسویه ناقص"
         assert int(b_rows[0]["paid_amount"]) == 9_500_000
-        assert b_rows[1]["settlement_status"] == "تسویه‌شده"
+        assert b_rows[1]["settlement_status"] == "تسویه نشده"
 
         # 2) Sale invoice: تسویه‌شده with surcharge (paid > total) stays تسویه‌شده
         sinv = db.add_sale_invoice(
@@ -169,15 +170,22 @@ def test_v511_req01_req04_settlement_discount_no_autoswitch_and_subtypes(tmp_pat
             customer_name="مشتری تست",
             customer_phone="09120000003",
             customer_id=cust_id,
-            settlement_status="تسویه‌شده",
+            settlement_status="تسویه شده",
             paid_amount=11_500_000,
+            allow_excess_credit=True,
         )
         s_row = conn.execute(
             "SELECT id, settlement_status, paid_amount FROM sales WHERE invoice_number=?",
             (sinv,),
         ).fetchone()
-        assert s_row["settlement_status"] == "تسویه‌شده"
-        assert int(s_row["paid_amount"]) == 11_500_000
+        assert s_row["settlement_status"] == "تسویه شده"
+        # Invoice paid_amount caps at total (11M); excess 500k is recorded as overpaid_credit (طلب)
+        assert int(s_row["paid_amount"]) == 11_000_000
+        s_bundle = conn.execute(
+            "SELECT overpaid_credit FROM settlement_bundles WHERE ref_type='sale' AND invoice_number=?",
+            (sinv,),
+        ).fetchone()
+        assert int(s_bundle["overpaid_credit"]) == 500_000
 
         # 3) Service invoice: تسویه‌شده with surcharge stays تسویه‌شده and preserves full paid_amount
         srv_inv = db.add_service_invoice(
@@ -199,22 +207,30 @@ def test_v511_req01_req04_settlement_discount_no_autoswitch_and_subtypes(tmp_pat
             customer_name="مشتری تست",
             customer_phone="09120000003",
             customer_id=cust_id,
-            settlement_status="تسویه‌شده",
+            settlement_status="تسویه شده",
             paid_amount=650_000,
+            allow_excess_credit=True,
         )
         srv_row = conn.execute(
             "SELECT settlement_status, paid_amount FROM service_records WHERE invoice_number=?",
             (srv_inv,),
         ).fetchone()
-        assert srv_row["settlement_status"] == "تسویه‌شده"
-        assert int(srv_row["paid_amount"]) == 650_000
+        assert srv_row["settlement_status"] == "تسویه شده"
+        # Service paid_amount caps at total (550k); excess 100k is recorded as overpaid_credit (طلب)
+        assert int(srv_row["paid_amount"]) == 550_000
+        srv_bundle = conn.execute(
+            "SELECT overpaid_credit FROM settlement_bundles WHERE ref_type='service' AND invoice_number=?",
+            (srv_inv,),
+        ).fetchone()
+        assert int(srv_bundle["overpaid_credit"]) == 100_000
 
     # Detailed settlement subtypes
     assert resolve_detailed_settlement_subtype("cash", "تسویه شده", "", is_purchase=False) == "تسویه نقدی"
-    assert resolve_detailed_settlement_subtype("check", "تسویه نشده (چکی)", "", is_purchase=False) == "تسویه چکی"
+    assert resolve_detailed_settlement_subtype("check", "تسویه نشده (چکی)", "", is_purchase=False) == "تسویه نشده (چکی)"
     assert resolve_detailed_settlement_subtype("", "تسویه ناقص", "", is_purchase=False) == "تسویه ناقص (نقدی)"
-    assert resolve_detailed_settlement_subtype("installment", "فروش اقساطی", "", is_purchase=False) == "تسویه ناقص (اقساطی)"
-    assert resolve_detailed_settlement_subtype("installment", "خرید اقساطی", "", is_purchase=True) == "تسویه ناقص (اقساطی)"
+    assert resolve_detailed_settlement_subtype("installment", "فروش اقساطی", "", is_purchase=False) == "تسویه نشده (اقساطی)"
+    assert resolve_detailed_settlement_subtype("installment", "خرید اقساطی", "", is_purchase=True) == "تسویه نشده (اقساطی)"
+    assert resolve_detailed_settlement_subtype("installment", "تسویه ناقص", "", is_purchase=False) == "تسویه ناقص (اقساطی)"
 
 
 def test_v511_req03_single_item_vs_full_invoice_delete(tmp_path, monkeypatch):
@@ -251,8 +267,8 @@ def test_v511_req03_single_item_vs_full_invoice_delete(tmp_path, monkeypatch):
     )
     with db.get_connection() as conn:
         rows = conn.execute(
-            "SELECT id, purchase_invoice_code FROM batches WHERE invoice_number=? ORDER BY id ASC",
-            (pinv,),
+            "SELECT id, purchase_invoice_code FROM batches WHERE purchase_invoice_code=? OR invoice_number=? ORDER BY id ASC",
+            (pinv, pinv),
         ).fetchall()
         ids = [int(r["id"]) for r in rows]
         pinv_code = rows[0]["purchase_invoice_code"] if rows else pinv
@@ -261,7 +277,7 @@ def test_v511_req03_single_item_vs_full_invoice_delete(tmp_path, monkeypatch):
     # Single-item delete keeps remaining item and recalculates invoice_headers
     db.delete_batch(ids[0])
     with db.get_connection() as conn:
-        rem = conn.execute("SELECT id FROM batches WHERE invoice_number=?", (pinv,)).fetchall()
+        rem = conn.execute("SELECT id FROM batches WHERE purchase_invoice_code=? OR invoice_number=?", (pinv, pinv)).fetchall()
         hdr = conn.execute(
             "SELECT item_count, total_amount FROM invoice_headers WHERE invoice_kind='batch' AND invoice_number IN (?, ?)",
             (pinv, pinv_code),
@@ -273,7 +289,7 @@ def test_v511_req03_single_item_vs_full_invoice_delete(tmp_path, monkeypatch):
     # Full-invoice delete removes remaining item and invoice_headers atomically
     db.delete_full_invoice("batch", pinv_code)
     with db.get_connection() as conn:
-        rem2 = conn.execute("SELECT id FROM batches WHERE invoice_number=?", (pinv,)).fetchall()
+        rem2 = conn.execute("SELECT id FROM batches WHERE purchase_invoice_code=? OR invoice_number=?", (pinv, pinv)).fetchall()
         hdr2 = conn.execute(
             "SELECT id FROM invoice_headers WHERE invoice_kind='batch' AND invoice_number IN (?, ?)",
             (pinv, pinv_code),
@@ -287,9 +303,9 @@ def test_v511_req02_req03_req04_req05_req07_req08_req12_ui_suite(tmp_path, monke
     win = main_mod.MainWindow(db, license_service=_full_license_service())
     try:
         # REQ-04: Sale settlement field swap (cb_sale_status before pr_sale_paid)
-        sale_grid = win.pr_sale_paid.parentWidget().layout()
+        sale_grid = win.sale_paid_wrap.parentWidget().layout()
         r_st, c_st, _, _ = sale_grid.getItemPosition(sale_grid.indexOf(win.cb_sale_status.parentWidget()))
-        r_pd, c_pd, _, _ = sale_grid.getItemPosition(sale_grid.indexOf(win.pr_sale_paid))
+        r_pd, c_pd, _, _ = sale_grid.getItemPosition(sale_grid.indexOf(win.sale_paid_wrap))
         assert (r_st, c_st) == (2, 5)
         assert (r_pd, c_pd) == (3, 1)
 
@@ -310,7 +326,7 @@ def test_v511_req02_req03_req04_req05_req07_req08_req12_ui_suite(tmp_path, monke
         win.tabs._expand_sidebar()
         qss = win.styleSheet()
         assert "QPushButton#hoverSidebarItem[navExpanded=\"true\"]" in qss
-        assert "text-align: left;" in qss
+        assert "text-align: right;" in qss
 
         # REQ-02: Top-bar buttons have distinct objectNames with muted tinted glass styling
         for obj_name in ("btnTopExport", "btnTopTheme", "btnTopWidth", "btnTopUser"):
@@ -467,5 +483,7 @@ def test_v511_req06_req10_req11_print_parens_docx_and_report12(tmp_path):
     doc = Document(docx_path)
     assert round(doc.sections[0].bottom_margin.mm) == 13
 
-    # Report 12 includes تخفیف (-) / تشدید (+)
-    assert "تخفیف (-) / تشدید (+)" in main_mod.REPORT_AVAILABLE_COLUMNS["۱۲. گزارش کامل خدمات انجام‌شده"]
+    # Report 12 uses explicit separate discount and markup columns (no combined +/- column)
+    rep12_cols = main_mod.REPORT_AVAILABLE_COLUMNS["۱۲. گزارش کامل خدمات انجام‌شده"]
+    assert "تخفیف (تومان)" in rep12_cols and "تشدید (تومان)" in rep12_cols
+    assert "تخفیف (-) / تشدید (+)" not in rep12_cols

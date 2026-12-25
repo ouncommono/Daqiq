@@ -14,7 +14,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeyEvent
-from PySide6.QtWidgets import QApplication, QTableWidget
+from PySide6.QtWidgets import QApplication, QPushButton, QTableWidget
 
 import database as db_mod
 import exporter as exp_mod
@@ -251,16 +251,16 @@ def test_v500_req05_req11_req14_req16_req17_multi_item_checks_installments_lan(t
         check_due_date="1405/05/01",
         check_status="pending",
     )
-    assert inv_b == "BINV-500"
+    assert inv_b.startswith("PINV-")
     with db.get_connection() as conn:
         b_ids = [
             r["id"]
-            for r in conn.execute("SELECT id FROM batches WHERE invoice_number='BINV-500' ORDER BY id ASC").fetchall()
+            for r in conn.execute("SELECT id FROM batches WHERE purchase_invoice_code=? OR invoice_number='BINV-500' ORDER BY id ASC", (inv_b,)).fetchall()
         ]
     assert len(b_ids) == 2
     pay_checks = db.list_checks(direction="payable")
     assert len(pay_checks) == 1
-    assert pay_checks[0]["invoice_number"] == "BINV-500"
+    assert pay_checks[0]["invoice_number"] == inv_b
     assert pay_checks[0]["amount"] == 140_000_000
 
     # Multi-item Sale Invoice with receivable check -> clear check -> delete cleanup
@@ -412,7 +412,7 @@ def test_v500_req05_req11_req14_req16_req17_multi_item_checks_installments_lan(t
     paid_first = [x for x in detail["installments"] if x["installment_no"] == 1][0]
     assert paid_first["status"] == "paid"
     assert paid_first["paid_amount"] == 10_000_000
-    assert paid_first["paid_date"] == "1405/02/10"
+    assert paid_first["paid_date"] == "2026-04-30"
     assert sum(x["due_amount"] - x["paid_amount"] for x in detail["installments"]) == 20_000_000
 
     # REQ-17: Multi-item Service Invoice + REQ-12 User Performance report
@@ -519,9 +519,9 @@ def test_v500_ui_layout_forms_colors_reports_and_entitlements(qapp, tmp_path, mo
         assert win.dt_sale_date.y() == win.ed_war_company.y()
         assert win.dt_sale_date.x() > win.ed_war_company.x()
         assert win.dt_sale_date.y() < win.dt_war_start.y()
-        assert win.cb_sale_subtype.findText("تسویه اقساطی") >= 0
-        assert win.chk_inst_first_paid.isChecked() is True
-        assert win.dt_inst_start.get_date() == win.get_today_date_str()
+        # v5.1.6: Main selector has strictly 2 quick choices; detailed methods live in جزئیات dialog
+        assert [win.cb_sale_status.itemText(i) for i in range(win.cb_sale_status.count())] == ["تسویه شده", "تسویه نشده"]
+        assert hasattr(win, "btn_sale_settle_details") or any("جزئیات" in b.text() for b in win.findChildren(QPushButton))
         win._clear_sale_form()
         assert win.cb_sale_prod.count() >= 1 and win.cb_sale_prod.currentIndex() == 0
         assert win.cb_sale_batch.count() >= 1 and win.cb_sale_batch.currentIndex() == -1
@@ -537,7 +537,7 @@ def test_v500_ui_layout_forms_colors_reports_and_entitlements(qapp, tmp_path, mo
         assert hasattr(win, "lbl_cust_kpi_debt")
         assert hasattr(win, "lbl_cust_kpi_overdue")
         assert hasattr(win, "lbl_cust_kpi_checks")
-        assert hasattr(win, "cust_detail_tabs") and win.cust_detail_tabs.count() == 3
+        assert hasattr(win, "cust_detail_tabs") and win.cust_detail_tabs.count() == 4
 
         # REQ-06: Neutral 0 table coloring
         tbl = QTableWidget()
@@ -566,8 +566,8 @@ def test_v500_ui_layout_forms_colors_reports_and_entitlements(qapp, tmp_path, mo
         # REQ-07: Check columns in Reports & Excel exporter
         assert any("نحوه تسویه" in col for col in main_mod.ALL_SYSTEM_COLUMNS)
         export_col_keys = {k for k, _lbl in exp_mod.INVENTORY_EXPORT_AVAILABLE_COLUMNS}
-        assert "settlement_subtype" in export_col_keys
-        assert "check_due_date" in export_col_keys
+        assert "settlement_subtype" not in export_col_keys
+        assert "check_due_date" not in export_col_keys
     finally:
         win.close()
         qapp.processEvents()

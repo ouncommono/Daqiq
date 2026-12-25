@@ -1831,6 +1831,7 @@ class MainWindow(QMainWindow):
                 self._select_default_operator(cb)
 
     def closeEvent(self, event):
+        self._is_closing = True
         try:
             datetime_format.ntp_service.shutdown()
             for pop_dlg in list(getattr(self, "_cart_popups", {}).values()):
@@ -3861,6 +3862,8 @@ class MainWindow(QMainWindow):
         self._restart_backup_timer()
 
     def _update_clock(self):
+        if getattr(self, "_is_closing", False) or not qt_is_valid(self) or not qt_is_valid(getattr(self, "lbl_live_clock", None)):
+            return
         cal = self.get_active_calendar()
         tf = self.get_active_time_format()
         tz_name = self.get_active_timezone()
@@ -5687,8 +5690,14 @@ class MainWindow(QMainWindow):
         hl.setSpacing(6)
         cb_mode = QComboBox()
         cb_mode.setLayoutDirection(Qt.RightToLeft)
+        _mode_tips = {
+            pricing_domain.EXTRA_MODE_EQUAL: "هزینه بر تک‌تک واحدهای فیزیکی اقلام تقسیم می‌شود.",
+            pricing_domain.EXTRA_MODE_PROPORTIONAL: "سهم هر ردیف متناسب با ارزش کل ردیف افزوده می‌شود (پیش‌فرض).",
+            pricing_domain.EXTRA_MODE_SEPARATE: "تنها در جمع کل فاکتور درج می‌شود بدون افزایش قیمت واحد.",
+        }
         for mode_code, mode_lbl in pricing_domain.EXTRA_MODE_OPTIONS:
             cb_mode.addItem(mode_lbl, mode_code)
+            cb_mode.setItemData(cb_mode.count() - 1, _mode_tips.get(mode_code, mode_lbl), Qt.ToolTipRole)
         default_idx = cb_mode.findData(pricing_domain.DEFAULT_EXTRA_MODE)
         if default_idx >= 0:
             cb_mode.setCurrentIndex(default_idx)
@@ -23064,9 +23073,19 @@ def _run_headless_ui_crawl(app: QApplication, db_path: str = "") -> int:
         if tab_count < 10:
             raise RuntimeError(f"Expected >=10 main tabs during UI crawl, got {tab_count}")
 
+        nested_tabs_visited = 0
         for idx in range(tab_count):
             win.tabs.setCurrentIndex(idx)
             app.processEvents()
+            page = win.tabs.widget(idx)
+            if page is not None:
+                for sub_tw in page.findChildren(QTabWidget):
+                    if sub_tw is win.tabs:
+                        continue
+                    for s_idx in range(sub_tw.count()):
+                        sub_tw.setCurrentIndex(s_idx)
+                        nested_tabs_visited += 1
+                        app.processEvents()
 
         # Cycle Report presets/types & Charts
         if hasattr(win, "cb_rep_type"):

@@ -529,66 +529,68 @@ class SecureCredentialStore:
     def _dpapi_protect(cls, data: bytes, entropy: bytes) -> bytes:
         import ctypes
         from ctypes import wintypes
+
         class DATA_BLOB(ctypes.Structure):
             _fields_ = [('cbData', wintypes.DWORD), ('pbData', ctypes.POINTER(ctypes.c_byte))]
 
         crypt32 = ctypes.windll.crypt32
         kernel32 = ctypes.windll.kernel32
-        crypt32.CryptProtectData.argtypes = [
-            ctypes.POINTER(DATA_BLOB),
+        protect_fn = ctypes.WINFUNCTYPE(
+            wintypes.BOOL,
+            ctypes.c_void_p,
             wintypes.LPCWSTR,
-            ctypes.POINTER(DATA_BLOB),
+            ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_void_p,
             wintypes.DWORD,
-            ctypes.POINTER(DATA_BLOB),
-        ]
-        crypt32.CryptProtectData.restype = wintypes.BOOL
-        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
-        kernel32.LocalFree.restype = ctypes.c_void_p
+            ctypes.c_void_p,
+        )(("CryptProtectData", crypt32))
+        local_free_fn = ctypes.WINFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(("LocalFree", kernel32))
         data_in = DATA_BLOB(len(data), ctypes.cast(ctypes.create_string_buffer(data), ctypes.POINTER(ctypes.c_byte)))
         ent_blob = DATA_BLOB(len(entropy), ctypes.cast(ctypes.create_string_buffer(entropy), ctypes.POINTER(ctypes.c_byte))) if entropy else None
         ent_ptr = ctypes.byref(ent_blob) if ent_blob else None
         data_out = DATA_BLOB()
         # CRYPTPROTECT_UI_FORBIDDEN = 0x01
-        if not crypt32.CryptProtectData(ctypes.byref(data_in), "DaqiqAutoUnlock", ent_ptr, None, None, 0x01, ctypes.byref(data_out)):
+        if not protect_fn(ctypes.byref(data_in), "DaqiqAutoUnlock", ent_ptr, None, None, 0x01, ctypes.byref(data_out)):
             raise ctypes.WinError()
         try:
             return ctypes.string_at(data_out.pbData, data_out.cbData)
         finally:
-            kernel32.LocalFree(data_out.pbData)
+            if data_out.pbData:
+                local_free_fn(data_out.pbData)
 
     @classmethod
     def _dpapi_unprotect(cls, cipher: bytes, entropy: bytes) -> bytes:
         import ctypes
         from ctypes import wintypes
+
         class DATA_BLOB(ctypes.Structure):
             _fields_ = [('cbData', wintypes.DWORD), ('pbData', ctypes.POINTER(ctypes.c_byte))]
 
         crypt32 = ctypes.windll.crypt32
         kernel32 = ctypes.windll.kernel32
-        crypt32.CryptUnprotectData.argtypes = [
-            ctypes.POINTER(DATA_BLOB),
+        unprotect_fn = ctypes.WINFUNCTYPE(
+            wintypes.BOOL,
             ctypes.c_void_p,
-            ctypes.POINTER(DATA_BLOB),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_void_p,
             wintypes.DWORD,
-            ctypes.POINTER(DATA_BLOB),
-        ]
-        crypt32.CryptUnprotectData.restype = wintypes.BOOL
-        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
-        kernel32.LocalFree.restype = ctypes.c_void_p
+            ctypes.c_void_p,
+        )(("CryptUnprotectData", crypt32))
+        local_free_fn = ctypes.WINFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(("LocalFree", kernel32))
         data_in = DATA_BLOB(len(cipher), ctypes.cast(ctypes.create_string_buffer(cipher), ctypes.POINTER(ctypes.c_byte)))
         ent_blob = DATA_BLOB(len(entropy), ctypes.cast(ctypes.create_string_buffer(entropy), ctypes.POINTER(ctypes.c_byte))) if entropy else None
         ent_ptr = ctypes.byref(ent_blob) if ent_blob else None
         data_out = DATA_BLOB()
-        if not crypt32.CryptUnprotectData(ctypes.byref(data_in), None, ent_ptr, None, None, 0x01, ctypes.byref(data_out)):
+        if not unprotect_fn(ctypes.byref(data_in), None, ent_ptr, None, None, 0x01, ctypes.byref(data_out)):
             raise ctypes.WinError()
         try:
             return ctypes.string_at(data_out.pbData, data_out.cbData)
         finally:
-            kernel32.LocalFree(data_out.pbData)
+            if data_out.pbData:
+                local_free_fn(data_out.pbData)
 
     @classmethod
     def _protect_bytes(cls, raw: bytes, entropy: bytes) -> bytes:
@@ -9086,7 +9088,7 @@ class DatabaseManager:
         candidates = []
         if not os.path.isdir(directory):
             return candidates
-        pattern = re.compile(rf"^{re.escape(database_name)}_(?:backup_)?(\d{{8}}_\d{{6}})(?:_\d+)?\.db$")
+        pattern = re.compile(rf"^{re.escape(database_name)}_(?:backup_)?(\d{{8}}_\d{{6}})(?:_(\d+))?\.db$")
         with os.scandir(directory) as entries:
             for entry in entries:
                 if not entry.is_file() or not entry.name.endswith(".db"):
@@ -9098,9 +9100,11 @@ class DatabaseManager:
                     stat = entry.stat()
                 except OSError:
                     continue
-                candidates.append((stat.st_mtime_ns, entry.name, entry.path))
-        candidates.sort(key=lambda item: (item[0], item[1]))
-        return candidates
+                stamp_key = match.group(1)
+                suffix_num = int(match.group(2) or 0)
+                candidates.append((stat.st_mtime_ns, stamp_key, suffix_num, entry.name, entry.path))
+        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        return [(item[0], item[3], item[4]) for item in candidates]
 
     def get_last_automatic_backup_timestamp(self):
         """Return this database's last successful automatic backup epoch timestamp."""

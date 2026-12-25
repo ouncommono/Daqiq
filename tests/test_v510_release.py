@@ -118,9 +118,10 @@ def test_v510_req00_version_and_proforma_items_additive_upgrade(tmp_path, monkey
     raw.close()
 
     # v5.1.6 intentionally refuses incompatible legacy schemas without mutating them
+    before_bytes = db_path.read_bytes()
     with pytest.raises(db_mod.IncompatibleDatabaseError):
         DatabaseManager(str(db_path))
-    upgraded.close()
+    assert db_path.read_bytes() == before_bytes
 
 
 def test_v510_req01_detailed_settlements_across_db_exporter_and_reports(tmp_path, monkeypatch, qapp):
@@ -129,8 +130,9 @@ def test_v510_req01_detailed_settlements_across_db_exporter_and_reports(tmp_path
     assert resolve_detailed_settlement_subtype("cash", "تسویه شده", "") == "تسویه نقدی"
     assert resolve_detailed_settlement_subtype("check", "تسویه شده", "") == "تسویه چکی"
     assert resolve_detailed_settlement_subtype("partial", "تسویه ناقص", "") == "تسویه ناقص (نقدی)"
-    assert resolve_detailed_settlement_subtype("installment", "فروش اقساطی", "") == "تسویه ناقص (اقساطی)"
-    assert resolve_detailed_settlement_subtype("installment", "خرید اقساطی", "", is_purchase=True) == "تسویه ناقص (اقساطی)"
+    assert resolve_detailed_settlement_subtype("installment", "فروش اقساطی", "") == "تسویه نشده (اقساطی)"
+    assert resolve_detailed_settlement_subtype("installment", "خرید اقساطی", "", is_purchase=True) == "تسویه نشده (اقساطی)"
+    assert resolve_detailed_settlement_subtype("installment", "تسویه ناقص", "") == "تسویه ناقص (اقساطی)"
 
     # Partial purchase & installment purchase
     b_part = db.add_purchase_invoice(
@@ -172,8 +174,8 @@ def test_v510_req01_detailed_settlements_across_db_exporter_and_reports(tmp_path
         assert "نحوه تسویه" in rep_headers
         sub_col = rep_headers.index("نحوه تسویه")
         sub_vals = {win.tbl_report.item(r, sub_col).text() for r in range(win.tbl_report.rowCount())}
-        assert "تسویه جزئی (نقدی)" in sub_vals
-        assert "تسویه جزئی (اقساطی)" in sub_vals
+        assert "تسویه ناقص (نقدی)" in sub_vals
+        assert "تسویه ناقص (اقساطی)" in sub_vals
     finally:
         win.close()
 
@@ -233,7 +235,7 @@ def test_v510_req03_req04_req05_req06_cart_popup_proforma_and_mode_switch(tmp_pa
         assert hasattr(win, "cb_pf_status") and hasattr(win, "pr_pf_paid")
         pf_grid = win.dt_pf_valid_until.parentWidget().layout()
         r_v, c_v, _, _ = pf_grid.getItemPosition(pf_grid.indexOf(win.dt_pf_valid_until))
-        r_e, c_e, _, _ = pf_grid.getItemPosition(pf_grid.indexOf(win.pf_extra_wrap))
+        r_e, c_e, _, _ = pf_grid.getItemPosition(pf_grid.indexOf(win._pf_extra_outer))
         assert r_e == r_v and c_e > c_v
 
         # Seed a batch and create a multi-item proforma with per-item settlements
@@ -244,7 +246,7 @@ def test_v510_req03_req04_req05_req06_cart_popup_proforma_and_mode_switch(tmp_pa
             paid_amount=40_000_000,
         )
         with db.get_connection() as conn:
-            bid = conn.execute("SELECT id FROM batches WHERE invoice_number=?", (b_code,)).fetchone()[0]
+            bid = conn.execute("SELECT id FROM batches WHERE purchase_invoice_code=? OR invoice_number=?", (b_code, b_code)).fetchone()[0]
         pf_no = db.add_proforma_invoice(
             "PI-510",
             [
@@ -271,8 +273,8 @@ def test_v510_req03_req04_req05_req06_cart_popup_proforma_and_mode_switch(tmp_pa
                 (sale_inv,),
             ).fetchall()
             assert [(int(r["paid_amount"]), r["settlement_status"]) for r in sale_rows] == [
-                (10_000_000, "تسویه‌شده"),
-                (4_000_000, "تسویه جزئی"),
+                (10_000_000, "تسویه شده"),
+                (4_000_000, "تسویه ناقص"),
             ]
     finally:
         win.close()
@@ -298,8 +300,8 @@ def test_v510_req02_req07_req08_req09_req11_ui_theme_banner_and_dialogs(tmp_path
         assert "QPushButton#btnAccent" in win.styleSheet()
         assert "QPushButton#btnPurple" in win.styleSheet()
         sale_btns = {b.text(): b.objectName() for b in win.findChildren(QPushButton)}
-        assert sale_btns.get("✅ ثبت فروش", "") == ""  # primary blue
-        assert sale_btns.get("✏️ ویرایش فروش") == "btnSuccess"
+        assert sale_btns.get("✅ ثبت فروش") == "btnSuccess"  # Prompt 6: Add = Green
+        assert sale_btns.get("✏️ ویرایش فروش") in ("", "btnPrimary", "btnEdit")  # Prompt 6: Edit = Blue
         assert sale_btns.get("🗑️ حذف فروش (برگشت کالا به انبار)") == "btnDanger"
 
         # REQ-08: تمدید لایسنس stretched horizontally and vertically centered
@@ -337,7 +339,9 @@ def test_v510_req10_print_brand_model_and_clean_rtl_parens(tmp_path):
         {"shop_name": "فروشگاه دقیق", "theme": "light"},
     )
     html_out = render_spec_to_html(spec)
-    assert "Asus G102" in html_out
+    import re as _re
+    assert "Asus G102" in _re.sub(r"<[^>]+>", "", html_out)
+    assert "<bdo dir='ltr'" in html_out
     assert "برند کالا + مدل کالا" not in html_out
     assert not any(0x2066 <= ord(ch) <= 0x2069 for ch in html_out)
 

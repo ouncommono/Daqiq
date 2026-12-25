@@ -362,7 +362,7 @@ def test_scenario4_schema_v484_and_store_workflow_sweep(qapp, tmp_path):
     # Schema integrity check
     with db.get_connection() as conn:
         validate_schema_column_order(conn)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 484
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 516
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         emp_cols = tuple(r["name"] for r in conn.execute("PRAGMA table_info(employees)").fetchall())
         assert emp_cols == EXPECTED_SCHEMA_COLUMNS["employees"]

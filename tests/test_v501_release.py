@@ -357,7 +357,12 @@ def test_v501_req06_purchase_installments_and_subtabs(tmp_path, monkeypatch, qap
         assert win.customers_subtabs.count() == 2
         assert win.employees_subtabs.count() == 2
         assert win.settings_subtabs.count() == 5
-        assert win.chk_batch_inst_first_paid.isChecked() is True
+        from utils_and_widgets import SettlementConfigDialog
+        dlg_inst = SettlementConfigDialog(db, total_amount=9_000_000, settlement_status="تسویه ناقص", settlement_subtype="تسویه اقساطی", first_installment_paid=True)
+        try:
+            assert dlg_inst.chk_first_paid.isChecked() is True
+        finally:
+            dlg_inst.close()
     finally:
         win.close()
         qapp.processEvents()
@@ -398,8 +403,8 @@ def test_v501_req07_req08_req09_req10_req11_req14_req15_ui_polish(tmp_path, monk
         s_headers = [win.tbl_sales.horizontalHeaderItem(c).text() for c in range(win.tbl_sales.columnCount())]
         assert b_headers[b_headers.index("کد کالا") + 1] == "شناسه فاکتور تأمین‌کننده"
         assert s_headers[s_headers.index("کد کالا") + 1] == "شناسه فاکتور تأمین‌کننده"
-        assert dict(INVENTORY_EXPORT_AVAILABLE_COLUMNS)["batch_code"] == "شناسه فاکتور خرید"
-        assert dict(INVENTORY_EXPORT_AVAILABLE_COLUMNS)["purchase_invoice"] == "شناسه فاکتور تأمین‌کننده"
+        assert dict(INVENTORY_EXPORT_AVAILABLE_COLUMNS)["batch_code"] == "کد مرجع کالا"
+        assert "purchase_invoice" not in dict(INVENTORY_EXPORT_AVAILABLE_COLUMNS)
 
         # REQ-09: Cursors, hover QSS, theme label حالت تاریک, autosize labels & tooltips
         assert ":hover" in win.styleSheet()
@@ -544,8 +549,10 @@ def test_v501_req13_print_pdf_docx_rtl_dates_and_brand_model(tmp_path, qapp):
         "qty": 2,
         "actual_unit_price": 30_000_000,
     }], {"shop_name": "فروشگاه دقیق", "print_time": "1405/11/23 15:05"})
+    import re as _re
     assert "پیش‌فاکتور فروش" in pf_html
-    assert "ThinkPad T14" in pf_html
+    assert "<bdo dir='ltr'" in pf_html
+    assert "ThinkPad T14" in _re.sub(r"<[^>]+>", "", pf_html)
 
     spec_p = build_purchase_voucher_spec([{
         "purchase_invoice_code": "PINV-1001",

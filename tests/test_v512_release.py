@@ -223,6 +223,8 @@ def test_v512_phase3_strict_newest_first_ordering_and_reports(tmp_path, monkeypa
         paid_amount=5_000_000,
     )
     with db.get_connection() as conn:
+        # Update only updated_at (created_at is immutable via trg_batches_created_at_immutable)
+        conn.execute("UPDATE batches SET updated_at='2026-12-02 08:00:00.100' WHERE id=?", (bid,))
         conn.execute("UPDATE sales SET updated_at='2026-12-02 09:00:00.200' WHERE invoice_number='INV-ORD-MULTI'")
         conn.execute("UPDATE service_records SET updated_at='2026-12-02 10:00:00.300' WHERE invoice_number='SINV-ORD-1'")
         conn.execute("UPDATE sales SET updated_at='2026-12-02 11:00:00.400' WHERE invoice_number='INV-ORD-NEWEST'")

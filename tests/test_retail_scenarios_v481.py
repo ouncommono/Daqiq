@@ -131,7 +131,8 @@ def test_scenario1_sequential_db_and_isolated_backups(qapp, tmp_path, monkeypatc
         assert name.startswith("Daqiq_3_")
 
     # 5. Remove Daqiq_2.db using MainWindow._remove_recent_database logic
-    window = MainWindow(db1, {"id": 1, "name": "مدیر", "role": "مدیر کل", "permissions": "all"})
+    admin_id = db1.add_employee("مدیر", "مدیر کل", "", "", "دسترسی کامل (مدیر کل)")
+    window = MainWindow(db1, {"id": admin_id, "name": "مدیر", "role": "مدیر کل", "permissions": "دسترسی کامل (مدیر کل)"})
     window.db.cfg["recent_databases"] = [path1, path2, path3]
     save_app_config(window.db.cfg)
 
@@ -402,48 +403,50 @@ def test_scenario4_transactional_password_removal(qapp, tmp_path, monkeypatch):
     vault_file = str(tmp_path / ".secure_vault.dat")
     SecureCredentialStore.set_vault_path(vault_file)
     monkeypatch.setattr("database.CONFIG_FILE", str(tmp_path / "app_config.json"))
+    try:
+        db = create_and_initialize_database(db_path)
+        # Set password
+        db.set_database_password("pass123", require_startup_prompt=False)
+        assert db.is_password_protected()
+        assert SecureCredentialStore.retrieve_database_credential(db_path) == "pass123"
 
-    db = create_and_initialize_database(db_path)
-    # Set password
-    db.set_database_password("pass123", require_startup_prompt=False)
-    assert db.is_password_protected()
-    assert SecureCredentialStore.retrieve_database_credential(db_path) == "pass123"
+        admin_id = db.add_employee("مدیر", "مدیر کل", "", "", "دسترسی کامل (مدیر کل)")
+        window = MainWindow(db, {"id": admin_id, "name": "مدیر", "role": "مدیر کل", "permissions": "دسترسی کامل (مدیر کل)"})
 
-    admin_id = db.add_employee("مدیر", "مدیر کل", "", "", "دسترسی کامل (مدیر کل)")
-    window = MainWindow(db, {"id": admin_id, "name": "مدیر", "role": "مدیر کل", "permissions": "دسترسی کامل (مدیر کل)"})
+        # Mock dialog inputs
+        monkeypatch.setattr("main._ask_yes_no", lambda *args, **kwargs: True)
+        monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.information", lambda *args, **kwargs: None)
+        monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.warning", lambda *args, **kwargs: None)
 
-    # Mock dialog inputs
-    monkeypatch.setattr("main._ask_yes_no", lambda *args, **kwargs: True)
-    monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.information", lambda *args, **kwargs: None)
-    monkeypatch.setattr("PySide6.QtWidgets.QMessageBox.warning", lambda *args, **kwargs: None)
+        # 1. Trigger remove password
+        # Stage removal
+        window._staged_db_password_action = {"action": "remove", "pwd": "pass123"}
+        window._refresh_db_password_status()
+        assert window._staged_db_password_action["action"] == "remove"
 
-    # 1. Trigger remove password
-    # Stage removal
-    window._staged_db_password_action = {"action": "remove", "pwd": "pass123"}
-    window._refresh_db_password_status()
-    assert window._staged_db_password_action["action"] == "remove"
+        # DB file MUST still be encrypted on disk!
+        assert db.is_password_protected()
+        assert SecureCredentialStore.retrieve_database_credential(db_path) == "pass123"
 
-    # DB file MUST still be encrypted on disk!
-    assert db.is_password_protected()
-    assert SecureCredentialStore.retrieve_database_credential(db_path) == "pass123"
+        # 2. Cancel (انصراف) -> verify rollback
+        window._rollback_settings()
+        assert window._staged_db_password_action is None
+        assert db.is_password_protected()
+        assert SecureCredentialStore.retrieve_database_credential(db_path) == "pass123"
 
-    # 2. Cancel (انصراف) -> verify rollback
-    window._rollback_settings()
-    assert window._staged_db_password_action is None
-    assert db.is_password_protected()
-    assert SecureCredentialStore.retrieve_database_credential(db_path) == "pass123"
+        # 3. Stage removal again and click save settings
+        window._staged_db_password_action = {"action": "remove", "pwd": "pass123"}
+        window._on_save_settings_clicked()
 
-    # 3. Stage removal again and click save settings
-    window._staged_db_password_action = {"action": "remove", "pwd": "pass123"}
-    window._on_save_settings_clicked()
+        # DB must now be decrypted plaintext SQLite!
+        assert not db.is_password_protected()
+        assert SecureCredentialStore.retrieve_database_credential(db_path) is None
+        assert window._staged_db_password_action is None
 
-    # DB must now be decrypted plaintext SQLite!
-    assert not db.is_password_protected()
-    assert SecureCredentialStore.retrieve_database_credential(db_path) is None
-    assert window._staged_db_password_action is None
-
-    window.close()
-    db.close()
+        window.close()
+        db.close()
+    finally:
+        SecureCredentialStore.set_vault_path(None)
 
 
 # =========================================================================
@@ -463,56 +466,58 @@ def test_scenario5_multi_db_vault_and_self_healing(qapp, tmp_path, monkeypatch):
     vault_file = str(tmp_path / ".secure_vault.dat")
     SecureCredentialStore.set_vault_path(vault_file)
     monkeypatch.setattr("database.CONFIG_FILE", str(tmp_path / "app_config.json"))
+    try:
+        path1 = str(tmp_path / "db1.db")
+        path2 = str(tmp_path / "db2.db")
+        path3 = str(tmp_path / "db3.db")
 
-    path1 = str(tmp_path / "db1.db")
-    path2 = str(tmp_path / "db2.db")
-    path3 = str(tmp_path / "db3.db")
+        db1 = create_and_initialize_database(path1)
+        db1.set_database_password("pw1", require_startup_prompt=False)
 
-    db1 = create_and_initialize_database(path1)
-    db1.set_database_password("pw1", require_startup_prompt=False)
+        db2 = create_and_initialize_database(path2)
+        db2.set_database_password("pw2", require_startup_prompt=True)
 
-    db2 = create_and_initialize_database(path2)
-    db2.set_database_password("pw2", require_startup_prompt=True)
+        db3 = create_and_initialize_database(path3)
+        db3.set_database_password("pw3", require_startup_prompt=False)
 
-    db3 = create_and_initialize_database(path3)
-    db3.set_database_password("pw3", require_startup_prompt=False)
+        # Verify initial auto-unlock capabilities
+        assert db1.can_auto_unlock_locally() is True
+        assert db2.can_auto_unlock_locally() is False
+        assert db3.can_auto_unlock_locally() is True
 
-    # Verify initial auto-unlock capabilities
-    assert db1.can_auto_unlock_locally() is True
-    assert db2.can_auto_unlock_locally() is False
-    assert db3.can_auto_unlock_locally() is True
+        # 1. Self-Heal Test A: Delete .secure_vault.dat
+        if os.path.exists(vault_file):
+            os.remove(vault_file)
+        assert not os.path.exists(vault_file)
 
-    # 1. Self-Heal Test A: Delete .secure_vault.dat
-    if os.path.exists(vault_file):
-        os.remove(vault_file)
-    assert not os.path.exists(vault_file)
+        # Now db1 cannot auto-unlock because vault is gone
+        assert db1.can_auto_unlock_locally() is False
 
-    # Now db1 cannot auto-unlock because vault is gone
-    assert db1.can_auto_unlock_locally() is False
+        # Simulate entering valid password
+        assert db1.verify_database_password("pw1") is True
+        # Verify .secure_vault.dat was AUTOMATICALLY self-healed!
+        assert os.path.isfile(vault_file)
+        assert db1.can_auto_unlock_locally() is True
+        assert SecureCredentialStore.retrieve_database_credential(path1) == "pw1"
 
-    # Simulate entering valid password
-    assert db1.verify_database_password("pw1") is True
-    # Verify .secure_vault.dat was AUTOMATICALLY self-healed!
-    assert os.path.isfile(vault_file)
-    assert db1.can_auto_unlock_locally() is True
-    assert SecureCredentialStore.retrieve_database_credential(path1) == "pw1"
+        # 2. Self-Heal Test B: Corrupt .secure_vault.dat with garbage bytes
+        with open(vault_file, "wb") as f:
+            f.write(b"CORRUPTED_GARBAGE_BYTES_#$!@#^&*")
 
-    # 2. Self-Heal Test B: Corrupt .secure_vault.dat with garbage bytes
-    with open(vault_file, "wb") as f:
-        f.write(b"CORRUPTED_GARBAGE_BYTES_#$!@#^&*")
+        # Now db3 cannot auto-unlock because vault is corrupt
+        assert db3.can_auto_unlock_locally() is False
 
-    # Now db3 cannot auto-unlock because vault is corrupt
-    assert db3.can_auto_unlock_locally() is False
+        # Simulate entering valid password for db3
+        assert db3.verify_database_password("pw3") is True
+        # Verify vault was repaired and db3 auto-unlocks again
+        assert db3.can_auto_unlock_locally() is True
+        assert SecureCredentialStore.retrieve_database_credential(path3) == "pw3"
 
-    # Simulate entering valid password for db3
-    assert db3.verify_database_password("pw3") is True
-    # Verify vault was repaired and db3 auto-unlocks again
-    assert db3.can_auto_unlock_locally() is True
-    assert SecureCredentialStore.retrieve_database_credential(path3) == "pw3"
-
-    db1.close()
-    db2.close()
-    db3.close()
+        db1.close()
+        db2.close()
+        db3.close()
+    finally:
+        SecureCredentialStore.set_vault_path(None)
 
 
 # =========================================================================

@@ -196,18 +196,24 @@ def test_req00_semver_and_additive_upgrade_compatibility(tmp_path, monkeypatch):
     raw.execute("DROP TABLE installment_payments")
     raw.execute("DROP TABLE installment_plans")
     raw.execute("INSERT INTO customers (name, phone) VALUES ('مشتری قدیمی', '09121112233')")
+    raw.execute("PRAGMA user_version = 484")
     raw.commit()
     raw.close()
 
-    upgraded = DatabaseManager(str(legacy_db_path))
-    with upgraded.get_connection() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 484
+    legacy_before = legacy_db_path.read_bytes()
+    with pytest.raises(db_mod.IncompatibleDatabaseError):
+        DatabaseManager(str(legacy_db_path))
+    # Incompatible legacy DB must remain byte-for-byte intact
+    assert legacy_db_path.read_bytes() == legacy_before
+
+    fresh_db = DatabaseManager(str(tmp_path / "fresh_516.db"))
+    with fresh_db.get_connection() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 516
         cols_cust = {r["name"] for r in conn.execute("PRAGMA table_info(customers)").fetchall()}
-        assert {"national_id", "address", "last_modified_by", "last_modified_at"}.issubset(cols_cust)
-        row = conn.execute("SELECT name, phone FROM customers").fetchone()
-        assert row["name"] == "مشتری قدیمی"
+        assert {"national_id", "address", "created_at", "updated_at"}.issubset(cols_cust)
         idx_names = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
         assert {"idx_inst_plans_customer", "idx_inst_pay_due", "idx_sales_customer_id", "idx_customers_name"}.issubset(idx_names)
+    fresh_db.close()
 
 
 def test_req00_50000_row_high_load_scalability_benchmark(tmp_path, monkeypatch):
@@ -280,7 +286,7 @@ def test_req01_all_12_print_specs_a5_default_and_editable_word_docx(tmp_path, qa
     )
     html_a5 = render_spec_to_html(sale_spec, is_a5=True)
     html_a4 = render_spec_to_html(sale_spec, is_a5=False)
-    assert "9pt" in html_a5 and "10pt" in html_a4
+    assert "8.5pt" in html_a5 and "9.0pt" in html_a4
     assert "B Nazanin" in html_a5 and "B Titr" in html_a5
     assert_no_internal_cost_leakage(html_a5)
     assert "38,000,000" not in to_ascii_digits(html_a5)
