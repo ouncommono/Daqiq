@@ -53,7 +53,8 @@ def verify_binary(binary_path: Path, is_standalone: bool = False) -> int:
             return 1
         print(f"[PASS] tzdata (Asia/Tehran) verified in standalone dist: {[str(p.relative_to(binary_path.parent)) for p in tz_hits[:3]]}")
 
-    smoke_log = binary_path.parent / "smoke_test.log"
+    import tempfile
+    smoke_log = Path(tempfile.gettempdir()) / f"daqiq_smoke_test_{os.getpid()}.log"
     if smoke_log.is_file():
         try:
             smoke_log.unlink()
@@ -119,6 +120,12 @@ def verify_binary(binary_path: Path, is_standalone: bool = False) -> int:
     except Exception as e:
         print(f"[FAIL] Failed to execute binary: {e}", file=sys.stderr, flush=True)
         return 1
+    finally:
+        if smoke_log.is_file():
+            try:
+                smoke_log.unlink()
+            except OSError:
+                pass
 
     print("\nAll binary acceptance checks passed successfully!", flush=True)
     return 0
