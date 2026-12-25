@@ -24,7 +24,7 @@ jobs:
   validate-and-test:
     name: Validate and Test
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -87,7 +87,7 @@ jobs:
     name: Build Nuitka Standalone (Stage A)
     needs: validate-and-test
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -140,7 +140,7 @@ jobs:
     name: Build Nuitka Onefile (Stage B)
     needs: build-nuitka-standalone
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
