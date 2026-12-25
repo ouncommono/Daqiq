@@ -25,10 +25,10 @@ def _ensure_qapp() -> QApplication:
 
 
 def test_v514_version_consistency():
-    assert pathlib.Path("VERSION").read_text(encoding="utf-8").strip() == "5.1.4"
-    assert db_mod.get_live_app_version() == "5.1.4"
-    assert main_mod.APP_VERSION == "5.1.4"
-    assert create_device_request_dict(store_name="دقیق")["app_version"] == "5.1.4"
+    assert pathlib.Path("VERSION").read_text(encoding="utf-8").strip() == "5.1.6"
+    assert db_mod.get_live_app_version() == "5.1.6"
+    assert main_mod.APP_VERSION == "5.1.6"
+    assert create_device_request_dict(store_name="دقیق")["app_version"] == "5.1.6"
 
 
 def test_v514_static_mainwindow_method_resolution():
@@ -65,11 +65,11 @@ def test_v514_settlement_config_dialog_all_scenarios(tmp_path):
     _ensure_qapp()
     db = db_mod.DatabaseManager(str(tmp_path / "settle_dlg.db"))
 
-    # 1. Partial Installment under تسویه جزئی
-    dlg1 = SettlementConfigDialog(db, total_amount=10_000_000, settlement_status="تسویه جزئی", settlement_subtype="تسویه اقساطی", paid_amount=2_000_000)
+    # 1. Partial Installment under تسویه ناقص
+    dlg1 = SettlementConfigDialog(db, total_amount=10_000_000, settlement_status="تسویه ناقص", settlement_subtype="تسویه اقساطی", paid_amount=2_000_000)
     res1 = dlg1.get_result()
-    assert res1["settlement_status"] == "تسویه جزئی"
-    assert res1["settlement_subtype"] == "تسویه اقساطی"
+    assert res1["settlement_status"] == "تسویه ناقص"
+    assert res1["settlement_subtype"] == "تسویه ناقص (اقساطی)"
     assert res1["payment_type"] == "installment"
     assert res1["paid_amount"] == 2_000_000
     dlg1.close()

@@ -55,6 +55,37 @@ STATUS_MESSAGES_FA: Dict[ValidationStatus, str] = {
 }
 
 
+STATUS_MESSAGES_EN: Dict[ValidationStatus, str] = {
+    ValidationStatus.VALID: "Software license is valid and active.",
+    ValidationStatus.MISSING: "No active license found on this system. Please load your license file.",
+    ValidationStatus.NOT_YET_VALID: "The license start date has not arrived yet. Please check your system clock.",
+    ValidationStatus.EXPIRED: "This license has expired. Please contact support to renew.",
+    ValidationStatus.INVALID_SIGNATURE: "The license file signature is invalid or does not match this build.",
+    ValidationStatus.UNAUTHORIZED_DEVICE: "This license was not issued for this device.",
+    ValidationStatus.HARDWARE_MISMATCH: "This license does not match the hardware identity of this system.",
+    ValidationStatus.WRONG_PRODUCT: "This license file does not belong to Daqiq Desktop.",
+    ValidationStatus.UNSUPPORTED_FORMAT: "The license file format is unsupported.",
+    ValidationStatus.UNSUPPORTED_APP_VERSION: "This application version is outside the version bounds of the license.",
+    ValidationStatus.VERSION_INCOMPATIBLE: "The application version is incompatible with this license.",
+    ValidationStatus.INVALID_ENTITLEMENT: "The license entitlement configuration is invalid.",
+    ValidationStatus.CORRUPTED_LICENSE: "The license file is corrupted or unreadable. Please select a valid file.",
+    ValidationStatus.HARDWARE_IDENTITY_UNAVAILABLE: "Unable to read a stable hardware identity for this system.",
+    ValidationStatus.CLOCK_ROLLBACK: "System clock rollback was detected. Please synchronize your Windows date and time.",
+    ValidationStatus.CLOCK_TAMPERED: "System clock does not match recorded runtime anchors. Please synchronize your clock.",
+    ValidationStatus.GRACE_PERIOD: "This license has expired and is currently operating inside a temporary grace period.",
+    ValidationStatus.TRIAL: "Trial license is active.",
+    ValidationStatus.PUBLIC_KEY_NOT_CONFIGURED: "Software verification key configuration is incomplete.",
+    ValidationStatus.KEY_INTEGRITY_ERROR: "Application security key integrity check failed.",
+    ValidationStatus.UNTRUSTED_KEY: "The license was not signed by a trusted key for this release.",
+}
+
+
+def get_status_message(status: ValidationStatus, lang: str = "fa") -> str:
+    if str(lang or "fa").strip().lower() == "en":
+        return STATUS_MESSAGES_EN.get(status, STATUS_MESSAGES_FA.get(status, ""))
+    return STATUS_MESSAGES_FA.get(status, "")
+
+
 def _reject_duplicate_keys(pairs: List[Tuple[Any, Any]]) -> Dict[Any, Any]:
     """JSON object_pairs_hook that raises ValueError on duplicate keys."""
     res = {}
@@ -331,6 +362,8 @@ class LicenseVerifier:
         fps = p_raw.get("device_fingerprints")
         if not isinstance(fps, list) or len(fps) == 0:
             raise LicensingError("لیست شناسه‌های دستگاه مجاز (device_fingerprints) خالی است.")
+        if any(not isinstance(fp_item, str) or not fp_item.strip() for fp_item in fps):
+            raise LicensingError("تمام شناسه‌های دستگاه مجاز باید رشته غیرخالی باشند.")
         if len(fps) != len(set(fps)):
             raise LicensingError("شناسه‌های دستگاه تکراری در لایسنس مجاز نیست.")
         if len(fps) > max_dev:
@@ -451,7 +484,7 @@ class LicenseVerifier:
         self,
         envelope: LicenseEnvelope,
         current_hardware_fingerprint: str,
-        current_app_version: str = "5.1.4",
+        current_app_version: str = "5.1.6",
         now_utc: Optional[datetime.datetime] = None,
         available_hardware_tiers: Optional[Dict[str, str]] = None,
         high_water_mark_utc: Optional[datetime.datetime] = None,
@@ -620,15 +653,6 @@ class LicenseVerifier:
                 )
             skew_hours = skew_int
 
-        if now_utc < dt_not_before:
-            return ValidationResult(
-                status=ValidationStatus.NOT_YET_VALID,
-                is_valid=False,
-                license=envelope,
-                message_fa=STATUS_MESSAGES_FA[ValidationStatus.NOT_YET_VALID],
-                detail=f"تاریخ شروع: {envelope.payload.not_before}، زمان جاری: {now_utc.isoformat()}",
-            )
-
         anchor_floor = min(dt_issued, dt_not_before)
         is_sub_or_trial = envelope.payload.license_type in ("subscription", "trial", "timed")
         if is_sub_or_trial and now_utc < (anchor_floor - datetime.timedelta(hours=skew_hours)):
@@ -638,6 +662,15 @@ class LicenseVerifier:
                 license=envelope,
                 message_fa=STATUS_MESSAGES_FA[ValidationStatus.CLOCK_TAMPERED],
                 detail=f"زمان سیستم ({now_utc.isoformat()}) عقب‌تر از تاریخ شروع مجاز است.",
+            )
+
+        if now_utc < dt_not_before:
+            return ValidationResult(
+                status=ValidationStatus.NOT_YET_VALID,
+                is_valid=False,
+                license=envelope,
+                message_fa=STATUS_MESSAGES_FA[ValidationStatus.NOT_YET_VALID],
+                detail=f"تاریخ شروع: {envelope.payload.not_before}، زمان جاری: {now_utc.isoformat()}",
             )
 
         is_trial = envelope.payload.license_type == "trial"

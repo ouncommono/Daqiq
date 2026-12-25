@@ -234,8 +234,8 @@ def test_scenario3_brand_logo_assets_and_packaging():
 # =========================================================================
 def test_scenario4_schema_v483_and_store_workflow_sweep(qapp, tmp_path):
     """End-to-end retail store scenario on clean schema v483."""
-    assert APP_VERSION == "4.8.4"
-    assert SCHEMA_VERSION == 484
+    assert APP_VERSION == "5.1.6"
+    assert SCHEMA_VERSION == 516
 
     db_path = str(tmp_path / "Daqiq.db")
     db = create_and_initialize_database(db_path)

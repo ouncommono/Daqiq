@@ -30,8 +30,8 @@ class ReleaseV41Tests(unittest.TestCase):
 
     def test_greenfield_database_schema_and_version(self):
         """Requirement 0 & 6: Verify clean greenfield DB initialization with 4.1.0/410 schema."""
-        self.assertEqual(APP_VERSION, "4.8.4")
-        self.assertEqual(SCHEMA_VERSION, 484)
+        self.assertEqual(APP_VERSION, "5.1.6")
+        self.assertEqual(SCHEMA_VERSION, 516)
         with tempfile.TemporaryDirectory() as tmp:
             db_path = os.path.join(tmp, "test_v410.db")
             config_path = os.path.join(tmp, "app_config.json")
@@ -39,7 +39,7 @@ class ReleaseV41Tests(unittest.TestCase):
                 db = DatabaseManager(db_path)
                 with db.get_connection() as conn:
                     # User version matches 483
-                    self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 484)
+                    self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 516)
                     
                     # Columns match contract
                     prod_cols = tuple(r["name"] for r in conn.execute("PRAGMA table_info(products)"))
@@ -167,7 +167,11 @@ class ReleaseV41Tests(unittest.TestCase):
         mock_win.db = Mock()
         mock_win.db.cfg = {"default_profit_pct": 20, "shop_name": "فروشگاه من"}
         mock_win._taxonomy_draft = {"categories": ["قطعات"]}
+        mock_win._pending_category_renames = []
+        mock_win._pending_subcategory_renames = []
         mock_win._pending_attribute_renames = []
+        mock_win._pending_color_renames = []
+        mock_win._pending_service_type_renames = []
         mock_win.db.get_setting.return_value = "فروشگاه من"
         mock_win.ed_cfg_category = Mock()
         mock_win.ed_cfg_category.text.return_value = "دسته‌بندی اولیه"

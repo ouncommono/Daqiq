@@ -1,15 +1,19 @@
 # database.py
 from __future__ import annotations
 import os
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import sys
 import json
 import re
 import threading
 try:
     import sqlcipher3 as sqlite3
+    HAS_SQLCIPHER = True
 except ImportError:
     import sqlite3
+    HAS_SQLCIPHER = False
+import hmac
+import secrets
 import shutil
 import jdatetime
 import time
@@ -17,12 +21,40 @@ import hashlib
 import random
 from decimal import Decimal, ROUND_HALF_EVEN
 from utils import datetime_format
+from utils import settlement as settlement_domain
+from utils import pricing as pricing_domain
 from utils.datetime_format import chronological_sort_key
 
-APP_VERSION = "4.8.4"
+
+class IncompatibleDatabaseError(RuntimeError):
+    """Raised when an existing SQLite database does not match the v5.1.6 schema contract."""
+
+
+def get_live_app_version() -> str:
+    """Resolve the running application's live version string from VERSION."""
+    candidates = []
+    try:
+        from utils.paths import get_resource_path
+        candidates.append(str(get_resource_path("VERSION")))
+    except Exception:
+        pass
+    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION"))
+    for ver_path in candidates:
+        try:
+            if os.path.isfile(ver_path):
+                with open(ver_path, "r", encoding="utf-8") as vf:
+                    text = vf.read().strip()
+                if text:
+                    return text
+        except OSError:
+            pass
+    return "5.1.6"
+
+
+APP_VERSION = get_live_app_version()
 # SQLite database schema version written into PRAGMA user_version and settings.schema_version.
-# Preserved as 484 for 100% zero-breaking compatibility with existing commercial retail DBs.
-SCHEMA_VERSION = 484
+# Strictly independent from semantic APP_VERSION per ADR-013; v5.1.6 freezes schema 516.
+SCHEMA_VERSION = 516
 # app_config.json configuration format version (distinct from SQLite DB SCHEMA_VERSION).
 CONFIG_SCHEMA_VERSION = 2
 
@@ -103,6 +135,121 @@ class DuplicateInvoiceConflictError(RuntimeError):
         super().__init__(self.message_fa)
 
 
+DEFAULT_ACCESS_LEVELS = [
+    {"name": "دسترسی کامل (مدیر کل)", "policy": "دسترسی کامل (مدیر کل)"},
+    {"name": "مدیر ارشد (بدون مدیریت کارکنان)", "policy": "مدیر ارشد (بدون مدیریت کارکنان)"},
+    {"name": "سرپرست عملیات (گزارش‌های محدود به عملکرد خود)", "policy": "سرپرست عملیات (گزارش‌های محدود به عملکرد خود)"},
+    {"name": "فروش و خدمات (گزارش محدود به عملکرد خود)", "policy": "فروش و خدمات (گزارش محدود به عملکرد خود)"},
+    {"name": "ثبت خرید و انبارداری (گزارش محدود به خریدهای خود)", "policy": "ثبت خرید و انبارداری (گزارش محدود به خریدهای خود)"},
+]
+
+DASHBOARD_PERMISSION_ACTIONS = [
+    ("metric.sales_today", "فروش امروز"),
+    ("metric.profit_today", "سود فروش امروز"),
+    ("metric.sales_count_today", "تعداد فروش امروز"),
+    ("metric.purchase_today", "خرید امروز"),
+    ("metric.total_stock", "کل موجودی انبار"),
+    ("metric.low_stock_count", "تعداد کالاهای کم‌موجود"),
+    ("metric.supplier_debt", "بدهی تأمین‌کنندگان"),
+    ("metric.service_profit_today", "سود خدمات امروز"),
+    ("table.low_stock", "جدول هشدار موجودی"),
+    ("table.employee_performance", "جدول عملکرد فروشندگان"),
+]
+
+PERMISSION_GROUPS = [
+    (
+        "داشبورد", "dashboard",
+        [("view", "مشاهده")] + DASHBOARD_PERMISSION_ACTIONS,
+    ),
+    ("مدیریت کالاها", "products", [
+        ("view", "مشاهده"), ("create", "ثبت"), ("edit", "ویرایش"), ("delete", "حذف"),
+    ]),
+    ("ثبت خرید و محموله‌ها", "batches", [
+        ("view", "مشاهده"), ("create", "ثبت"), ("edit", "ویرایش"), ("delete", "حذف"),
+    ]),
+    ("ثبت فروش", "sales", [
+        ("view", "مشاهده"), ("create", "ثبت"), ("edit", "ویرایش"), ("delete", "حذف"),
+    ]),
+    ("پیش‌فاکتورها", "proforma", [
+        ("view", "مشاهده"), ("create", "ثبت"), ("edit", "ویرایش"), ("delete", "حذف"),
+    ]),
+    ("میز خدمت", "services", [
+        ("view", "مشاهده"), ("create", "ثبت"), ("edit", "ویرایش"), ("delete", "حذف"),
+    ]),
+    ("ارتقای کالا", "upgrades", [
+        ("view", "مشاهده"), ("create", "ثبت"), ("edit", "ویرایش"), ("delete", "حذف"),
+    ]),
+    ("تأمین‌کنندگان و پرداخت‌ها", "suppliers", [
+        ("view", "مشاهده"), ("create", "ثبت"), ("edit", "ویرایش"), ("delete", "حذف"),
+    ]),
+    ("مشتریان و اقساط", "customers", [
+        ("view", "مشاهده"), ("create", "ثبت"), ("edit", "ویرایش"), ("delete", "حذف"),
+    ]),
+    ("گزارش‌های جامع", "reports", [
+        ("view", "مشاهده"), ("export", "خروجی اکسل"),
+    ]),
+    ("گزارش‌های نموداری", "charts", [
+        ("view", "مشاهده"), ("export", "خروجی تصویر/چاپ"),
+    ]),
+    ("مدیریت کاربران", "employees", [
+        ("view", "مشاهده"), ("create", "افزودن"), ("edit", "ویرایش"),
+        ("delete", "حذف"), ("manage_access", "مدیریت سطوح دسترسی"),
+    ]),
+    ("تنظیمات", "settings", [
+        ("view", "مشاهده"), ("edit", "ویرایش تنظیمات"),
+        ("manage_database", "مدیریت پایگاه داده و پشتیبان"),
+        ("manage_access", "مدیریت مجوزها"),
+    ]),
+    ("خروجی موجودی همکار", "inventory_export", [("export", "تهیه خروجی")]),
+]
+
+ALL_PERMISSION_KEYS = tuple(
+    f"{module}.{action}"
+    for _title, module, actions in PERMISSION_GROUPS
+    for action, _label in actions
+)
+
+ROLE_PERMISSION_PRESETS = {
+    "دسترسی کامل (مدیر کل)": list(ALL_PERMISSION_KEYS),
+    "مدیر ارشد (بدون مدیریت کارکنان)": [
+        key for key in ALL_PERMISSION_KEYS
+        if not key.startswith("employees.")
+    ],
+    "سرپرست عملیات (گزارش‌های محدود به عملکرد خود)": [
+        "dashboard.view",
+        "dashboard.metric.sales_today", "dashboard.metric.profit_today",
+        "dashboard.metric.sales_count_today", "dashboard.metric.purchase_today",
+        "dashboard.metric.total_stock", "dashboard.metric.low_stock_count",
+        "dashboard.metric.supplier_debt", "dashboard.metric.service_profit_today",
+        "dashboard.table.low_stock", "dashboard.table.employee_performance",
+        "products.view", "batches.view", "sales.view", "proforma.view", "customers.view",
+        "services.view", "upgrades.view", "reports.view", "charts.view",
+    ],
+    "فروش و خدمات (گزارش محدود به عملکرد خود)": [
+        "dashboard.view",
+        "dashboard.metric.sales_today", "dashboard.metric.profit_today",
+        "dashboard.metric.sales_count_today", "dashboard.metric.service_profit_today",
+        "dashboard.table.employee_performance",
+        "sales.view", "sales.create", "sales.edit",
+        "proforma.view", "proforma.create", "proforma.edit",
+        "customers.view", "customers.create", "customers.edit",
+        "services.view", "services.create", "services.edit", "reports.view", "charts.view",
+    ],
+    "ثبت خرید و انبارداری (گزارش محدود به خریدهای خود)": [
+        "dashboard.view",
+        "dashboard.metric.purchase_today", "dashboard.metric.total_stock",
+        "dashboard.metric.low_stock_count", "dashboard.metric.supplier_debt",
+        "dashboard.table.low_stock",
+        "products.view", "batches.view", "batches.create",
+        "batches.edit", "suppliers.view", "reports.view",
+    ],
+}
+
+
+def _norm_access_label(value: str) -> str:
+    return " ".join(str(value or "").replace("\u200c", " ").split()).strip().casefold()
+
+
 def is_network_database_path(db_path: str) -> bool:
     """Return True when db_path points to an SMB/UNC share or Windows mapped network drive."""
     raw = str(db_path or "").strip()
@@ -146,28 +293,8 @@ ROW_VERSION_TABLES = (
     "invoice_headers",
     "proforma_invoices",
     "proforma_items",
+    "settlement_bundles",
 )
-
-
-def get_live_app_version() -> str:
-    """Resolve the running application's live version string from VERSION."""
-    candidates = []
-    try:
-        from utils.paths import get_resource_path
-        candidates.append(str(get_resource_path("VERSION")))
-    except Exception:
-        pass
-    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION"))
-    for ver_path in candidates:
-        try:
-            if os.path.isfile(ver_path):
-                with open(ver_path, "r", encoding="utf-8") as vf:
-                    text = vf.read().strip()
-                if text:
-                    return text
-        except OSError:
-            pass
-    return "5.1.4"
 
 SQLITE_INTEGER_MIN = -(1 << 63)
 SQLITE_INTEGER_MAX = (1 << 63) - 1
@@ -188,53 +315,46 @@ EXPECTED_SCHEMA_COLUMNS = {
     "sales": ("id", "invoice_number", "product_id", "batch_id", "serial_number", "seller_employee_id", "customer_name", "customer_phone", "qty", "returned_qty", "suggested_unit_price", "actual_unit_price", "unit_cost_price", "unit_discount", "total_discount", "price_Markup_unit", "unit_profit", "total_profit", "total_amount", "paid_amount", "settlement_status", "sale_datetime", "warranty_company", "warranty_start", "warranty_months", "warranty_days", "warranty_end", "specifications", "colors_json", "notes", "created_at", "updated_at", "row_version", "customer_id", "payment_type", "settlement_subtype", "check_due_date", "check_status", "extra_cost_share"),
     "service_catalog": ("id", "code", "service_type", "name", "default_fee", "default_side_cost", "description", "is_active", "created_at", "updated_at", "row_version"),
     "service_price_history": ("id", "service_id", "change_date", "old_fee", "new_fee", "created_at", "updated_at"),
-    "service_records": ("id", "invoice_number", "service_id", "seller_employee_id", "technician_employee_id", "service_type", "service_name", "customer_name", "historical_tariff", "service_fee", "side_cost", "paid_amount", "net_profit", "settlement_status", "service_datetime", "description", "created_at", "updated_at", "row_version", "settlement_subtype", "check_due_date", "check_status", "customer_phone", "customer_id", "payment_type", "extra_cost_share"),
+    "service_records": ("id", "invoice_number", "service_id", "seller_employee_id", "technician_employee_id", "service_type", "service_name", "customer_name", "historical_tariff", "service_fee", "side_cost", "paid_amount", "net_profit", "settlement_status", "service_datetime", "description", "created_at", "updated_at", "row_version", "settlement_subtype", "check_due_date", "check_status", "customer_phone", "customer_id", "payment_type", "extra_cost_share", "qty", "unit_service_fee"),
     "payments": ("id", "ref_type", "ref_id", "amount", "payment_date", "notes", "created_at", "updated_at", "row_version"),
     "audit_logs": ("id", "action_time", "action_type", "details", "created_at", "updated_at"),
-    "installment_plans": ("id", "sale_id", "customer_id", "total_bill", "down_payment", "financed_amount", "installment_count", "interval_days", "start_due_date", "status", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version", "first_installment_paid", "ref_type", "service_record_id"),
-    "installment_payments": ("id", "plan_id", "installment_no", "due_date", "due_amount", "paid_amount", "paid_date", "status", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version"),
-    "supplier_installment_plans": ("id", "purchase_invoice_code", "batch_id", "supplier_id", "total_bill", "down_payment", "financed_amount", "installment_count", "interval_days", "start_due_date", "status", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version", "first_installment_paid"),
-    "supplier_installment_payments": ("id", "plan_id", "installment_no", "due_date", "due_amount", "paid_amount", "paid_date", "status", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version"),
-    "checks": ("id", "direction", "ref_type", "ref_id", "invoice_number", "customer_id", "supplier_id", "party_name", "party_phone", "check_number", "amount", "due_date", "status", "cleared_date", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version"),
-    "invoice_headers": ("id", "invoice_kind", "invoice_number", "party_id", "party_name", "party_phone", "operator_id", "total_amount", "paid_amount", "settlement_status", "settlement_subtype", "check_due_date", "check_status", "first_installment_paid", "item_count", "invoice_datetime", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version", "extra_cost_total", "extra_cost_mode"),
-    "proforma_invoices": ("id", "proforma_number", "customer_id", "customer_name", "customer_phone", "seller_employee_id", "proforma_datetime", "valid_until", "status", "converted_sale_invoice", "total_amount", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version", "extra_cost_total", "payment_type", "settlement_status", "settlement_subtype", "paid_amount", "check_due_date", "check_status", "first_installment_paid", "installment_count", "installment_interval_days", "installment_start_due", "converted_service_invoice", "extra_cost_mode"),
+    "installment_plans": ("id", "sale_id", "customer_id", "total_bill", "down_payment", "financed_amount", "installment_count", "interval_days", "start_due_date", "status", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version", "first_installment_paid", "ref_type", "service_record_id", "due_timezone"),
+    "installment_payments": ("id", "plan_id", "installment_no", "due_date", "due_amount", "paid_amount", "paid_date", "status", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version", "due_timezone"),
+    "supplier_installment_plans": ("id", "purchase_invoice_code", "batch_id", "supplier_id", "total_bill", "down_payment", "financed_amount", "installment_count", "interval_days", "start_due_date", "status", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version", "first_installment_paid", "due_timezone"),
+    "supplier_installment_payments": ("id", "plan_id", "installment_no", "due_date", "due_amount", "paid_amount", "paid_date", "status", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version", "due_timezone"),
+    "checks": ("id", "direction", "ref_type", "ref_id", "invoice_number", "customer_id", "supplier_id", "party_name", "party_phone", "check_number", "amount", "due_date", "status", "cleared_date", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version", "due_timezone"),
+    "invoice_headers": ("id", "invoice_kind", "invoice_number", "party_id", "party_name", "party_phone", "operator_id", "total_amount", "paid_amount", "settlement_status", "settlement_subtype", "check_due_date", "check_status", "first_installment_paid", "item_count", "invoice_datetime", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version", "extra_cost_total", "extra_cost_mode", "timezone_snapshot"),
+    "proforma_invoices": ("id", "proforma_number", "customer_id", "customer_name", "customer_phone", "seller_employee_id", "proforma_datetime", "valid_until", "status", "converted_sale_invoice", "total_amount", "notes", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version", "extra_cost_total", "payment_type", "settlement_status", "settlement_subtype", "paid_amount", "check_due_date", "check_status", "first_installment_paid", "installment_count", "installment_interval_days", "installment_start_due", "converted_service_invoice", "extra_cost_mode", "timezone_snapshot"),
     "proforma_items": ("id", "proforma_id", "line_no", "product_id", "batch_id", "qty", "suggested_unit_price", "actual_unit_price", "line_total", "serial_number", "warranty_company", "warranty_start", "warranty_months", "warranty_days", "warranty_end", "specifications", "colors_json", "notes", "created_at", "updated_at", "row_version", "item_kind", "service_id", "service_type", "service_name", "side_cost", "extra_cost_share", "settlement_status", "settlement_subtype", "paid_amount", "payment_type", "check_due_date", "check_status"),
+    "settlement_bundles": ("id", "ref_type", "invoice_number", "direction", "total_amount", "settled_paid", "unpaid_balance", "overpaid_credit", "progress_state", "timing_state", "payment_method_label", "components_json", "last_modified_by", "last_modified_at", "created_at", "updated_at", "row_version"),
+    "payment_events": ("id", "event_uid", "ref_type", "ref_id", "invoice_number", "component_id", "event_type", "method", "amount", "affects_settled", "direction", "party_id", "occurred_at_utc", "due_date", "due_at_utc", "operator_id", "operator_name", "reference", "note", "linked_event_id", "check_id", "installment_slot_id", "timezone_snapshot", "due_timezone", "created_at", "updated_at"),
 }
 
 def validate_schema_column_order(conn):
-    """Fail fast when a database does not match the exact v4 column contract."""
+    """Fail fast when a database does not match the exact v5.1.6 column contract."""
     for table_name, expected_columns in EXPECTED_SCHEMA_COLUMNS.items():
         actual_columns = tuple(
             row["name"] for row in conn.execute(f"PRAGMA table_info({table_name})")
         )
         if actual_columns == expected_columns:
             continue
-        raise RuntimeError(
+        raise IncompatibleDatabaseError(
             f"ساختار ستون‌های جدول {table_name} با قرارداد نسخه {APP_VERSION} سازگار نیست."
         )
 
 
 def round_integer_division(numerator, denominator):
-    """Round an integer ratio using exact round-half-to-even arithmetic."""
-    numerator = int(numerator)
+    """Delegate integer round-half-to-even division to the canonical pricing engine."""
     denominator = int(denominator)
     if denominator <= 0:
         raise ValueError("مقسوم‌علیه باید بزرگ‌تر از صفر باشد.")
-    sign = -1 if numerator < 0 else 1
-    quotient, remainder = divmod(abs(numerator), denominator)
-    doubled_remainder = remainder * 2
-    if doubled_remainder > denominator or (
-        doubled_remainder == denominator and quotient % 2
-    ):
-        quotient += 1
-    return sign * quotient
+    return pricing_domain.round_integer_division(int(numerator), denominator)
 
 
 def round_percentage_amount(amount, percentage):
-    """Apply a percentage to an integer amount without binary-float precision loss."""
+    """Apply a margin percentage (`100 + pct`) via the canonical pricing engine."""
     multiplier = Decimal(100) + Decimal(str(percentage))
-    result = Decimal(int(amount)) * multiplier / Decimal(100)
-    return int(result.quantize(Decimal("1"), rounding=ROUND_HALF_EVEN))
+    return pricing_domain.round_percentage_amount(int(amount), multiplier)
 
 
 def get_app_data_dir():
@@ -345,7 +465,11 @@ def generate_timestamped_database_filename(base_dir=None, prefix="Daqiq", extens
     from datetime import datetime
     if base_dir is None:
         base_dir = get_default_database_dir()
-    now_str = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    now_str = (
+        datetime_format.now_utc()
+        .astimezone(datetime_format.resolve_timezone(datetime_format.DEFAULT_TIMEZONE))
+        .strftime("%Y-%m-%d_%H-%M-%S")
+    )
     filename = f"{prefix}_{now_str}{extension}"
     candidate = os.path.join(base_dir, filename)
     suffix = 1
@@ -366,6 +490,10 @@ def create_and_initialize_database(target_path: str, password: str = None) -> "D
     tax = load_default_taxonomy_from_seed()
     if tax and isinstance(tax, dict):
         db.save_product_catalog_config(tax)
+        if tax.get("color_field_title"):
+            db.set_setting("color_field_title", str(tax.get("color_field_title")).strip())
+        if tax.get("color_button_text"):
+            db.set_setting("color_button_text", str(tax.get("color_button_text")).strip())
     else:
         db.save_product_catalog_config({
             "categories": [],
@@ -465,16 +593,10 @@ class SecureCredentialStore:
     @classmethod
     def _protect_bytes(cls, raw: bytes, entropy: bytes) -> bytes:
         if sys.platform == "win32":
-            try:
-                return b"DPAPI:" + cls._dpapi_protect(raw, entropy)
-            except Exception:
-                pass
-        # Cross-platform fallback: machine/entropy-bound cryptographic transformation
-        salt = hashlib.sha256(entropy + b"DaqiqSecureSalt").digest()
-        key = hashlib.pbkdf2_hmac("sha256", entropy, salt, 50000, 32)
-        stream = hashlib.sha256(key + salt).digest()
-        cipher = bytes(b ^ stream[i % len(stream)] for i, b in enumerate(raw))
-        return b"FALLBACK:" + cipher
+            return b"DPAPI:" + cls._dpapi_protect(raw, entropy)
+        raise RuntimeError(
+            "ذخیره خودکار کلید پایگاه داده بدون محافظت سخت‌افزاری DPAPI ویندوز غیرفعال است."
+        )
 
     @classmethod
     def _unprotect_bytes(cls, payload: bytes, entropy: bytes) -> bytes:
@@ -482,13 +604,7 @@ class SecureCredentialStore:
             if sys.platform == "win32":
                 return cls._dpapi_unprotect(payload[6:], entropy)
             raise RuntimeError("DPAPI payload cannot be decrypted on non-Windows.")
-        if payload.startswith(b"FALLBACK:"):
-            cipher = payload[9:]
-            salt = hashlib.sha256(entropy + b"DaqiqSecureSalt").digest()
-            key = hashlib.pbkdf2_hmac("sha256", entropy, salt, 50000, 32)
-            stream = hashlib.sha256(key + salt).digest()
-            return bytes(b ^ stream[i % len(stream)] for i, b in enumerate(cipher))
-        raise ValueError("Unknown ciphertext format.")
+        raise ValueError("Unsupported or insecure credential vault payload format.")
 
     @classmethod
     def _read_vault(cls) -> dict:
@@ -664,8 +780,15 @@ def reconcile_app_config(raw_cfg=None):
         "app_version": live_version,
         "schema_version": CONFIG_SCHEMA_VERSION,
         "theme": "light",
+        "language": "fa",
         "calendar_type": datetime_format.CALENDAR_JALALI,
         "time_format": datetime_format.TIME_FORMAT_24H,
+        "display_timezone": datetime_format.DEFAULT_TIMEZONE,
+        "business_timezone": datetime_format.DEFAULT_TIMEZONE,
+        "historical_render_scope": "all",
+        "ntp_enabled": True,
+        "ntp_server": "",
+        "ntp_servers": list(datetime_format.DEFAULT_NTP_SERVERS),
         "last_store_name": "فروشگاه من",
         "databases": {},
     }
@@ -688,6 +811,8 @@ def reconcile_app_config(raw_cfg=None):
     cfg["config_schema_version"] = CONFIG_SCHEMA_VERSION
     cfg["schema_version"] = CONFIG_SCHEMA_VERSION
     cfg["theme"] = "dark" if str(cfg.get("theme") or "").strip().lower() == "dark" else "light"
+    raw_lang = str(cfg.get("language") or "fa").strip().lower()
+    cfg["language"] = "en" if raw_lang in ("en", "english") else "fa"
     cfg["calendar_type"] = datetime_format.CALENDAR_LOOKUP.get(
         str(cfg.get("calendar_type") or "").strip().lower(),
         datetime_format.CALENDAR_JALALI,
@@ -696,6 +821,19 @@ def reconcile_app_config(raw_cfg=None):
         str(cfg.get("time_format") or "").strip().lower(),
         datetime_format.TIME_FORMAT_24H,
     )
+    cfg["business_timezone"] = datetime_format.normalize_timezone_name(cfg.get("business_timezone"))
+    cfg["display_timezone"] = datetime_format.normalize_timezone_name(
+        cfg.get("display_timezone") or cfg.get("business_timezone")
+    )
+    raw_scope = str(cfg.get("historical_render_scope") or "all").strip().lower()
+    cfg["historical_render_scope"] = "new_only" if raw_scope == "new_only" else "all"
+    cfg["ntp_enabled"] = bool(cfg.get("ntp_enabled", True))
+    cfg["ntp_server"] = str(cfg.get("ntp_server") or "").strip()
+    raw_ntp_list = cfg.get("ntp_servers")
+    if isinstance(raw_ntp_list, list) and raw_ntp_list:
+        cfg["ntp_servers"] = list(dict.fromkeys(str(x).strip() for x in raw_ntp_list if str(x or "").strip()))
+    else:
+        cfg["ntp_servers"] = list(datetime_format.DEFAULT_NTP_SERVERS)
     cfg["last_store_name"] = str(cfg.get("last_store_name") or "فروشگاه من").strip() or "فروشگاه من"
     cfg["auto_backup_enabled"] = bool(cfg.get("auto_backup_enabled", True))
     cfg["default_window_maximized"] = bool(cfg.get("default_window_maximized", True))
@@ -793,8 +931,15 @@ def reconcile_app_config(raw_cfg=None):
         "app_version",
         "schema_version",
         "theme",
+        "language",
         "calendar_type",
         "time_format",
+        "display_timezone",
+        "business_timezone",
+        "historical_render_scope",
+        "ntp_enabled",
+        "ntp_server",
+        "ntp_servers",
         "last_store_name",
         "databases",
     }
@@ -827,11 +972,58 @@ def load_app_config():
     return cfg
 
 
+PASSWORD_HASH_PREFIX = "pbkdf2_sha256$"
+PASSWORD_PBKDF2_ITERATIONS = 600_000
+
+
 def hash_password(raw_password: str) -> str:
-    """هش کردن یک‌طرفه و امن رمز عبور با الگوریتم SHA-256"""
+    """هش کردن یک‌طرفه و امن رمز عبور با PBKDF2-HMAC-SHA256 و نمک تصادفی"""
     if not raw_password:
         return ""
-    return hashlib.sha256(raw_password.encode("utf-8")).hexdigest()
+    salt_hex = secrets.token_hex(16)
+    digest_hex = hashlib.pbkdf2_hmac(
+        "sha256",
+        str(raw_password).encode("utf-8"),
+        bytes.fromhex(salt_hex),
+        PASSWORD_PBKDF2_ITERATIONS,
+    ).hex()
+    return f"{PASSWORD_HASH_PREFIX}{PASSWORD_PBKDF2_ITERATIONS}${salt_hex}${digest_hex}"
+
+
+def verify_password(raw_password: str, stored_hash: str) -> Tuple[bool, bool]:
+    """Verify employee password against PBKDF2 or legacy SHA-256 hash -> (is_valid, needs_rehash)."""
+    raw = str(raw_password or "")
+    stored = str(stored_hash or "").strip()
+    if not stored:
+        return (raw == "", False)
+    if not raw:
+        return (False, False)
+    if stored.startswith(PASSWORD_HASH_PREFIX):
+        parts = stored.split("$")
+        if len(parts) != 4:
+            return (False, False)
+        try:
+            iters = int(parts[1])
+            salt_bytes = bytes.fromhex(parts[2])
+            expected_hex = parts[3].lower()
+            if iters < 10_000 or not salt_bytes or len(expected_hex) != 64:
+                return (False, False)
+            actual_hex = hashlib.pbkdf2_hmac(
+                "sha256",
+                raw.encode("utf-8"),
+                salt_bytes,
+                iters,
+            ).hex()
+            ok = hmac.compare_digest(actual_hex, expected_hex)
+            return (ok, ok and iters < PASSWORD_PBKDF2_ITERATIONS)
+        except Exception:
+            return (False, False)
+    # Legacy SHA-256 hash compatibility (strictly no plaintext fallback)
+    if len(stored) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in stored):
+        legacy_hex = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        ok = hmac.compare_digest(legacy_hex, stored.lower())
+        return (ok, ok)
+    return (False, False)
 
 
 def hash_database_password(raw_password: str, salt: bytes) -> str:
@@ -845,39 +1037,20 @@ def hash_database_password(raw_password: str, salt: bytes) -> str:
 
 def normalize_extra_cost_mode(mode, default: str = "proportional") -> str:
     """Normalize incidental-cost allocation mode to proportional|equal|separate."""
-    raw = str(mode or "").strip().lower()
-    if raw in ("equal", "تقسیم مساوی بین اقلام", "مساوی"):
-        return "equal"
-    if raw in ("separate", "header", "درج مجزا در کل فاکتور", "مجزا", "جداگانه"):
-        return "separate"
-    if raw in ("proportional", "تقسیم به نسبت مبلغ اقلام", "نسبی", "به نسبت مبلغ"):
-        return "proportional"
-    return default if default in ("proportional", "equal", "separate") else "proportional"
+    return pricing_domain.normalize_extra_cost_mode(mode, default=default)
 
 
-def allocate_extra_cost(total_extra: int, weights, mode: str = "proportional") -> list[int]:
-    """Deterministically allocate integer incidental cost across lines without losing or gaining Tomans."""
-    n = len(weights or [])
-    if n <= 0:
-        return []
-    tot = max(0, int(total_extra or 0))
-    resolved = normalize_extra_cost_mode(mode)
-    if tot == 0 or resolved == "separate":
-        return [0] * n
-    if resolved == "equal":
-        eff_w = [1] * n
-    else:
-        eff_w = [max(0, int(w or 0)) for w in weights]
-        if sum(eff_w) <= 0:
-            eff_w = [1] * n
-    total_w = sum(eff_w)
-    shares = [(tot * w) // total_w for w in eff_w]
-    rem = tot - sum(shares)
-    if rem > 0:
-        order = sorted(range(n), key=lambda i: ((tot * eff_w[i]) % total_w, -i), reverse=True)
-        for idx in order[:rem]:
-            shares[idx] += 1
-    return shares
+def allocate_extra_cost(
+    total_extra: int,
+    weights,
+    mode: str = "proportional",
+    *,
+    quantities=None,
+) -> list[int]:
+    """Deterministically allocate integer incidental cost across physical units or aggregate row values."""
+    return pricing_domain.allocate_extra_cost(
+        total_extra, weights, mode, quantities=quantities
+    )
 
 
 def normalize_settlement_status_label(
@@ -885,26 +1058,17 @@ def normalize_settlement_status_label(
     payment_type: str = "",
     paid_amount: int = 0,
     total_amount: int = 0,
+    *,
+    pending_check_amount: int = 0,
 ) -> str:
-    """Normalize Persian settlement status into one of: تسویه‌شده | تسویه جزئی | تسویه‌نشده."""
-    raw = str(status or "").strip()
-    compact = raw.replace(" ", "").replace("\u200c", "")
-    tot = int(total_amount or 0)
-    paid = int(paid_amount or 0)
-    if compact in ("تسویهنشده",):
-        return "تسویه‌نشده"
-    if tot > 0:
-        if paid >= tot:
-            return "تسویه‌شده"
-        if 0 < paid < tot:
-            return "تسویه جزئی"
-        if paid <= 0 and compact in ("تسویهنشده",):
-            return "تسویه‌نشده"
-    if compact in ("تسویهشده", "تسویهکامل"):
-        return "تسویه‌شده"
-    if compact in ("تسویهجزئی", "فروشاقساطی", "خریداقساطی"):
-        return "تسویه جزئی"
-    return raw or "تسویه‌شده"
+    """Normalize Persian settlement status into: تسویه شده | تسویه ناقص | تسویه نشده."""
+    return settlement_domain.normalize_settlement_status_label(
+        status,
+        payment_type=payment_type,
+        paid_amount=paid_amount,
+        total_amount=total_amount,
+        pending_check_amount=pending_check_amount,
+    )
 
 
 def resolve_detailed_settlement_subtype(
@@ -926,37 +1090,32 @@ def resolve_detailed_settlement_subtype(
         ptype = "check"
     elif ptype in ("اقساطی", "installment"):
         ptype = "installment"
+    elif ptype in ("ترکیبی", "mixed"):
+        ptype = "mixed"
     elif ptype == "partial" or not ptype:
-        if "اقساط" in sub or "اقساط" in st_raw:
+        if "ترکیب" in sub or "ترکیب" in st_raw:
+            ptype = "mixed"
+        elif "اقساط" in sub or "اقساط" in st_raw:
             ptype = "installment"
         elif "چک" in sub:
             ptype = "check"
         else:
             ptype = "cash"
 
-    if st == "تسویه جزئی":
-        if ptype == "installment":
-            return "تسویه جزئی (اقساطی)"
-        if ptype == "check":
-            return "تسویه جزئی (چکی)"
-        return "تسویه جزئی (نقدی)"
-    if st == "تسویه‌نشده":
-        if ptype == "installment":
-            return "تسویه‌نشده (اقساطی)"
-        if ptype == "check":
-            return "تسویه‌نشده (چکی)"
-        return "تسویه‌نشده"
-    if ptype == "installment":
-        return "تسویه اقساطی"
-    if ptype == "check":
-        return "تسویه چکی"
-    return "تسویه نقدی"
+    method_lbl = settlement_domain.METHOD_LABELS.get(ptype, "نقدی")
+    if st == settlement_domain.PROGRESS_PARTIAL:
+        return f"{settlement_domain.PROGRESS_PARTIAL} ({method_lbl})"
+    if st == settlement_domain.PROGRESS_UNSETTLED:
+        if ptype in ("installment", "check", "mixed"):
+            return f"{settlement_domain.PROGRESS_UNSETTLED} ({method_lbl})"
+        return settlement_domain.PROGRESS_UNSETTLED
+    return f"تسویه {method_lbl}"
 
 
 def receivable_balance(total_amount, paid_amount, settlement_status):
     """Only partially-settled, installment, or unsettled transactions carry a receivable."""
-    status = str(settlement_status or "").strip().replace(" ", "")
-    if status not in ("تسویهجزئی", "تسویه‌نشده", "تسویهنشده", "فروشاقساطی", "خریداقساطی"):
+    st = normalize_settlement_status_label(settlement_status)
+    if st == settlement_domain.PROGRESS_SETTLED:
         return 0
     return max(0, int(total_amount or 0) - int(paid_amount or 0))
 
@@ -970,8 +1129,8 @@ def service_financial_breakdown(service_fee, paid_amount, settlement_status):
     """
     fee = int(service_fee or 0)
     paid = int(paid_amount or 0)
-    status = str(settlement_status or "").strip().replace(" ", "")
-    if status in ("تسویه‌شده", "تسویهشده"):
+    st = normalize_settlement_status_label(settlement_status)
+    if st == settlement_domain.PROGRESS_SETTLED:
         return paid - fee, 0
     return 0, receivable_balance(fee, paid, settlement_status)
 
@@ -1007,17 +1166,39 @@ class ManagedConnection(sqlite3.Connection):
 
 
 class ManagedConnectionContext:
-    """Connection proxy managing transactions on a cached connection without derivation overhead."""
+    """Thread-reentrant connection proxy managing cached encrypted connection transactions safely."""
 
-    def __init__(self, conn):
+    def __init__(self, conn, db_manager=None):
         self._conn = conn
+        self._db_manager = db_manager
+        self._entered = False
 
     def __enter__(self):
-        self._conn.__enter__()
+        tl = getattr(self._db_manager, "_thread_local", None) if self._db_manager is not None else None
+        depth = int(getattr(tl, "tx_depth", 0) or 0) if tl is not None else 0
+        if depth == 0:
+            self._conn.__enter__()
+        if tl is not None:
+            tl.tx_depth = depth + 1
+        self._entered = True
         return self._conn
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        return self._conn.__exit__(exc_type, exc_val, exc_tb)
+        if not self._entered:
+            return False
+        self._entered = False
+        tl = getattr(self._db_manager, "_thread_local", None) if self._db_manager is not None else None
+        if tl is not None:
+            depth = max(0, int(getattr(tl, "tx_depth", 1) or 1) - 1)
+            tl.tx_depth = depth
+        else:
+            depth = 0
+        if depth == 0:
+            try:
+                return self._conn.__exit__(exc_type, exc_val, exc_tb)
+            except sqlite3.ProgrammingError:
+                return False
+        return False
 
     def close(self):
         pass
@@ -1047,13 +1228,18 @@ class DatabaseManager:
             pass
 
     def _close_cached_conn(self):
-        conn = getattr(getattr(self, "_thread_local", None), "cached_conn", None)
+        tl = getattr(self, "_thread_local", None)
+        conn = getattr(tl, "cached_conn", None) if tl is not None else None
         if conn is not None:
+            with getattr(self, "_conn_lock", threading.Lock()):
+                if hasattr(self, "_open_conns"):
+                    self._open_conns.discard(conn)
             try:
                 conn.close()
             except Exception:
                 pass
-            self._thread_local.cached_conn = None
+            tl.cached_conn = None
+            tl.tx_depth = 0
 
     def _close_observer_conn(self):
         conn = getattr(self, "_observer_conn", None)
@@ -1079,6 +1265,242 @@ class DatabaseManager:
                 or "سامانه در دوره مهلت فقط خواندنی است و ثبت یا ویرایش داده جدید مجاز نیست."
             )
 
+    def set_acting_employee(self, employee: Optional[dict] | Optional[int]):
+        """Bind or clear the active logged-in employee for service/DB-boundary RBAC enforcement."""
+        if employee is None:
+            self._acting_employee = None
+        elif isinstance(employee, int):
+            self._acting_employee = {"id": int(employee)}
+        else:
+            self._acting_employee = dict(employee)
+
+    def get_acting_employee(self, conn=None) -> Optional[dict]:
+        """Resolve the current active employee record from DB (live permissions, fails closed if deleted/deactivated)."""
+        act = getattr(self, "_acting_employee", None)
+        if not act:
+            return None
+        eid = act.get("id")
+        if eid is None:
+            return dict(act)
+        def _fetch(c):
+            row = c.execute(
+                "SELECT id, name, role, phone, is_active, permissions FROM employees WHERE id=?",
+                (int(eid),),
+            ).fetchone()
+            return dict(row) if row else None
+        if conn is not None:
+            live = _fetch(conn)
+        else:
+            with self.get_connection() as c:
+                live = _fetch(c)
+        if live is None:
+            raise PermissionError("حساب کاربری فعال در پایگاه داده یافت نشد.")
+        if int(live.get("is_active") or 0) != 1:
+            raise PermissionError("این حساب کاربری غیرفعال است.")
+        return live
+
+    @staticmethod
+    def _default_access_scope_for_policy(policy: str) -> dict:
+        p = str(policy or "")
+        mode = "all" if ("دسترسی کامل" in p or "مدیر ارشد" in p) else "self"
+        return {"mode": mode, "access_levels": [], "user_ids": []}
+
+    def _get_access_levels_data(self, *, conn=None) -> list[dict]:
+        def _read(c):
+            row = c.execute("SELECT value FROM settings WHERE key='access_levels'").fetchone()
+            raw = row["value"] if row else ""
+            try:
+                saved = json.loads(raw) if raw else None
+            except (TypeError, ValueError, json.JSONDecodeError):
+                saved = None
+            if not isinstance(saved, list):
+                saved = [dict(x) for x in DEFAULT_ACCESS_LEVELS]
+            allowed_policies = {item["policy"] for item in DEFAULT_ACCESS_LEVELS}
+            result, seen = [], set()
+            for item in saved:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()
+                policy = str(item.get("policy") or "").strip()
+                key = _norm_access_label(name)
+                if not name or policy not in allowed_policies or not key or key in seen:
+                    continue
+                raw_perms = item.get("permissions")
+                perms = (
+                    [p for p in raw_perms if p in ALL_PERMISSION_KEYS]
+                    if isinstance(raw_perms, list)
+                    else list(ROLE_PERMISSION_PRESETS.get(policy, []))
+                )
+                s_row = c.execute(
+                    "SELECT mode FROM access_level_data_scopes WHERE access_level_name=?",
+                    (name,),
+                ).fetchone()
+                def_scope = self._default_access_scope_for_policy(policy)
+                if s_row:
+                    mode = str(s_row["mode"] or def_scope["mode"])
+                    lvl_names = [
+                        r["selected_access_level_name"]
+                        for r in c.execute(
+                            "SELECT selected_access_level_name FROM access_level_scope_levels WHERE access_level_name=? ORDER BY selected_access_level_name",
+                            (name,),
+                        ).fetchall()
+                    ]
+                    u_ids = [
+                        int(r["employee_id"])
+                        for r in c.execute(
+                            "SELECT employee_id FROM access_level_scope_users WHERE access_level_name=? ORDER BY employee_id",
+                            (name,),
+                        ).fetchall()
+                    ]
+                else:
+                    fb = item.get("data_scope") if isinstance(item.get("data_scope"), dict) else {}
+                    mode = str(fb.get("mode") or def_scope["mode"])
+                    lvl_names = list(fb.get("access_levels") or [])
+                    u_ids = list(fb.get("user_ids") or [])
+                if mode not in {"all", "self", "access_levels", "users"}:
+                    mode = def_scope["mode"]
+                result.append({
+                    "name": name,
+                    "policy": policy,
+                    "permissions": list(dict.fromkeys(perms)),
+                    "data_scope": {
+                        "mode": mode,
+                        "access_levels": list(dict.fromkeys(str(v).strip() for v in lvl_names if str(v).strip())),
+                        "user_ids": list(dict.fromkeys(int(v) for v in u_ids if str(v).strip().lstrip("-").isdigit() and int(v) > 0)),
+                    },
+                })
+                seen.add(key)
+            if not result:
+                return [
+                    {
+                        **dict(lv),
+                        "permissions": list(ROLE_PERMISSION_PRESETS.get(lv["policy"], [])),
+                        "data_scope": self._default_access_scope_for_policy(lv["policy"]),
+                    }
+                    for lv in DEFAULT_ACCESS_LEVELS
+                ]
+            return result
+
+        if conn is not None:
+            return _read(conn)
+        with self.get_connection() as c:
+            return _read(c)
+
+    def get_employee_permission_grants(self, employee=None, *, conn=None) -> set[str]:
+        emp = employee if employee is not None else self.get_acting_employee(conn=conn)
+        if not emp:
+            return set(ALL_PERMISSION_KEYS)
+        target = str(emp.get("permissions") or "").strip()
+        def _expand_compat(raw_perms) -> set[str]:
+            grants = set(raw_perms or [])
+            if not any(k.startswith("proforma.") for k in grants):
+                for act in ("view", "create", "edit", "delete"):
+                    if f"sales.{act}" in grants:
+                        grants.add(f"proforma.{act}")
+            return grants
+        levels = self._get_access_levels_data(conn=conn)
+        for lv in levels:
+            if lv["name"] == target:
+                return _expand_compat(lv.get("permissions") or [])
+        for lv in levels:
+            if lv["policy"] == target:
+                return _expand_compat(lv.get("permissions") or [])
+        if target in ("all", "دسترسی کامل"):
+            return set(ALL_PERMISSION_KEYS)
+        return set()
+
+    def has_permission(self, permission_key: str, *, employee=None, conn=None) -> bool:
+        emp = employee if employee is not None else self.get_acting_employee(conn=conn)
+        if not emp:
+            return True
+        grants = self.get_employee_permission_grants(emp, conn=conn)
+        if isinstance(permission_key, (tuple, list, set, frozenset)):
+            return any(str(k) in grants for k in permission_key)
+        return str(permission_key) in grants
+
+    def require_permission(self, permission_key, action_label: str = "", *, employee=None, conn=None) -> None:
+        emp = employee if employee is not None else self.get_acting_employee(conn=conn)
+        if not emp:
+            return
+        if not self.has_permission(permission_key, employee=emp, conn=conn):
+            lbl = action_label or str(permission_key)
+            raise PermissionError(f"دسترسی برای عملیات «{lbl}» برای کاربر فعلی مجاز نیست.")
+
+    def _require_perm_if_acting(self, permission_key, action_label: str = "", *, conn=None) -> None:
+        if getattr(self, "_acting_employee", None) is not None:
+            self.require_permission(permission_key, action_label, conn=conn)
+
+    def get_visible_employee_ids(self, *, employee=None, conn=None) -> Optional[set[int]]:
+        emp = employee if employee is not None else self.get_acting_employee(conn=conn)
+        if not emp:
+            return None
+        access_name = str(emp.get("permissions") or "").strip()
+        levels = self._get_access_levels_data(conn=conn)
+        level = next((it for it in levels if it["name"] == access_name), None)
+        if level is None:
+            if "دسترسی کامل" in access_name or access_name == "all":
+                return None
+            return {int(emp["id"])}
+        scope = level.get("data_scope") or self._default_access_scope_for_policy(level.get("policy", ""))
+        mode = scope.get("mode", "self")
+        if mode == "all":
+            return None
+        if mode == "self":
+            return {int(emp["id"])}
+        if mode == "users":
+            return {int(v) for v in scope.get("user_ids", [])}
+        names = list(dict.fromkeys(scope.get("access_levels", [])))
+        if not names:
+            return set()
+        marks = ",".join("?" for _ in names)
+        def _query(c):
+            rows = c.execute(f"SELECT id FROM employees WHERE permissions IN ({marks})", tuple(names)).fetchall()
+            return {int(r["id"]) for r in rows}
+        if conn is not None:
+            return _query(conn)
+        with self.get_connection() as c:
+            return _query(c)
+
+    def _ensure_last_admin_safety(
+        self,
+        conn,
+        *,
+        excluding_emp_ids: tuple[int, ...] = (),
+        updated_emp_id: Optional[int] = None,
+        new_permissions: Optional[str] = None,
+        new_is_active: Optional[int] = None,
+    ) -> None:
+        """Prevent deleting or demoting the last active full-administrator while active users exist (§6.9)."""
+        levels = self._get_access_levels_data(conn=conn)
+        admin_level_names = {
+            lv["name"]
+            for lv in levels
+            if (
+                "دسترسی کامل" in str(lv.get("policy") or "")
+                or "employees.manage_access" in (lv.get("permissions") or [])
+            )
+        } | {"all", "دسترسی کامل", "دسترسی کامل (مدیر کل)"}
+        rows = conn.execute("SELECT id, permissions, is_active FROM employees").fetchall()
+        if not rows:
+            return
+        excl = {int(x) for x in (excluding_emp_ids or ())}
+        remaining_active_total = 0
+        remaining_active_admins = 0
+        for r in rows:
+            eid = int(r["id"])
+            if eid in excl:
+                continue
+            eff_active = int(new_is_active) if (updated_emp_id is not None and eid == int(updated_emp_id) and new_is_active is not None) else int(r["is_active"] or 0)
+            eff_perm = str(new_permissions) if (updated_emp_id is not None and eid == int(updated_emp_id) and new_permissions is not None) else str(r["permissions"] or "")
+            if eff_active == 1:
+                remaining_active_total += 1
+                if eff_perm.strip() in admin_level_names:
+                    remaining_active_admins += 1
+        if remaining_active_total > 0 and remaining_active_admins == 0:
+            raise ValueError(
+                "حداقل یک کاربر فعال با سطح «دسترسی کامل (مدیر کل)» باید در سیستم باقی بماند."
+            )
+
     @staticmethod
     def _check_row_version(conn, table: str, record_id: int, expected_row_version, entity_label: str):
         if expected_row_version is None:
@@ -1091,6 +1513,34 @@ class DatabaseManager:
             raise ConcurrencyConflictError(
                 table,
                 int(record_id),
+                int(expected_row_version),
+                actual_version,
+                dict(row),
+                f"اطلاعات «{entity_label}» هم‌زمان توسط کاربر یا سیستم دیگری تغییر کرده است.",
+            )
+        return row
+
+    def _check_invoice_header_version_tx(
+        self,
+        conn,
+        invoice_kind: str,
+        invoice_number: str,
+        expected_row_version,
+        entity_label: str,
+    ):
+        if expected_row_version is None:
+            return None
+        row = conn.execute(
+            "SELECT * FROM invoice_headers WHERE invoice_kind=? AND invoice_number=?",
+            (str(invoice_kind or "").strip(), str(invoice_number or "").strip()),
+        ).fetchone()
+        if row is None:
+            return None
+        actual_version = int(row["row_version"] if "row_version" in row.keys() else 1)
+        if actual_version != int(expected_row_version):
+            raise ConcurrencyConflictError(
+                f"invoice_{invoice_kind}",
+                int(row["id"] or 0),
                 int(expected_row_version),
                 actual_version,
                 dict(row),
@@ -1152,6 +1602,7 @@ class DatabaseManager:
         self._last_data_version = None
         self._read_only_mode = False
         self._read_only_reason = ""
+        self._acting_employee = None
         self.cfg = load_app_config()
         self.db_path = os.path.abspath(db_path or self.cfg["db_path"])
         os.makedirs(os.path.dirname(self.db_path) or ".", exist_ok=True)
@@ -1186,7 +1637,23 @@ class DatabaseManager:
         if self.is_password_protected() and not self._encryption_key:
             raise PermissionError("پایگاه داده دارای رمز عبور است و قفل آن باز نشده است.")
         if self._encryption_key:
+            if not HAS_SQLCIPHER:
+                raise RuntimeError(
+                    "ماژول رمزنگاری SQLCipher در این محیط در دسترس نیست؛ اتصال به پایگاه داده رمزنگاری‌شده مجاز نیست."
+                )
             conn = getattr(self._thread_local, "cached_conn", None)
+            if conn is not None:
+                with self._conn_lock:
+                    still_tracked = conn in self._open_conns
+                if not still_tracked:
+                    conn = None
+                else:
+                    try:
+                        conn.execute("SELECT 1")
+                    except sqlite3.Error:
+                        with self._conn_lock:
+                            self._open_conns.discard(conn)
+                        conn = None
             if conn is None:
                 conn = sqlite3.connect(
                     self.db_path,
@@ -1194,13 +1661,21 @@ class DatabaseManager:
                     isolation_level="DEFERRED",
                     check_same_thread=False,
                 )
-                conn.row_factory = sqlite3.Row
-                conn.execute(f"PRAGMA key = {self._quote_key(self._encryption_key)}")
-                self._configure_connection_pragmas(conn)
+                try:
+                    conn.row_factory = sqlite3.Row
+                    conn.execute(f"PRAGMA key = {self._quote_key(self._encryption_key)}")
+                    self._configure_connection_pragmas(conn)
+                except Exception:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    raise
                 self._thread_local.cached_conn = conn
+                self._thread_local.tx_depth = 0
                 with self._conn_lock:
                     self._open_conns.add(conn)
-            return ManagedConnectionContext(conn)
+            return ManagedConnectionContext(conn, self)
 
         conn = sqlite3.connect(
             self.db_path,
@@ -1208,8 +1683,15 @@ class DatabaseManager:
             isolation_level="DEFERRED",
             factory=ManagedConnection,
         )
-        conn.row_factory = sqlite3.Row
-        self._configure_connection_pragmas(conn)
+        try:
+            conn.row_factory = sqlite3.Row
+            self._configure_connection_pragmas(conn)
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
         return conn
 
     def run_write_transaction(self, fn, *, check_writable: bool = True, max_retries: int = 8):
@@ -1264,20 +1746,21 @@ class DatabaseManager:
 
     def sync_database(self):
         """همگام‌سازی و اطمینان از ثبت کامل تراکنش‌های باز روی دیسک"""
+        self._close_cached_conn()
+        self._close_observer_conn()
         try:
             conn = sqlite3.connect(self.db_path, timeout=15.0)
-            if self._encryption_key:
-                conn.execute(f"PRAGMA key = {self._quote_key(self._encryption_key)}")
-            jm = str(conn.execute("PRAGMA journal_mode").fetchone()[0] or "").lower()
-            if jm == "wal":
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            conn.commit()
-            conn.close()
+            try:
+                if self._encryption_key:
+                    conn.execute(f"PRAGMA key = {self._quote_key(self._encryption_key)}")
+                jm = str(conn.execute("PRAGMA journal_mode").fetchone()[0] or "").lower()
+                if jm == "wal":
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                conn.commit()
+            finally:
+                conn.close()
         except Exception:
             pass
-        finally:
-            self._close_cached_conn()
-            self._close_observer_conn()
 
     def init_db(self):
         def _apply_journal_mode(conn):
@@ -1292,7 +1775,6 @@ class DatabaseManager:
                 conn.execute("PRAGMA journal_mode = WAL")
 
         with self.get_connection() as conn:
-            _apply_journal_mode(conn)
             current_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
             existing_tables = {
                 row["name"]
@@ -1302,11 +1784,12 @@ class DatabaseManager:
                 ).fetchall()
             }
             if existing_tables and current_version != SCHEMA_VERSION:
-                raise RuntimeError(
+                raise IncompatibleDatabaseError(
                     f"این پایگاه داده برای نسخه {APP_VERSION} ساخته نشده است. "
                     f"نسخه {APP_VERSION} به پایگاه داده تازه نیاز دارد و مهاجرت خودکار "
                     "از نسخه‌های قبلی پشتیبانی نمی‌شود."
                 )
+            _apply_journal_mode(conn)
             cur = conn.cursor()
 
             cur.execute("""
@@ -1442,7 +1925,7 @@ class DatabaseManager:
                     suggested_sell_price INTEGER NOT NULL CHECK (suggested_sell_price >= 0),
                     profit_pct REAL NOT NULL DEFAULT 0,
                     paid_amount INTEGER NOT NULL DEFAULT 0 CHECK (paid_amount >= 0),
-                    settlement_status TEXT NOT NULL DEFAULT 'تسویه‌شده',
+                    settlement_status TEXT NOT NULL DEFAULT 'تسویه شده',
                     colors_json TEXT NOT NULL DEFAULT '[]',
                     initial_specs TEXT DEFAULT '',
                     final_specs TEXT DEFAULT '',
@@ -1455,7 +1938,8 @@ class DatabaseManager:
                     check_due_date TEXT DEFAULT '',
                     check_status TEXT DEFAULT '',
                     purchase_invoice_code TEXT NOT NULL DEFAULT '',
-                    payment_type TEXT NOT NULL DEFAULT 'cash',
+                    payment_type TEXT NOT NULL DEFAULT 'cash'
+                        CHECK (payment_type IN ('cash', 'check', 'installment', 'partial', 'mixed')),
                     CONSTRAINT ck_batches_stock_balance CHECK (
                         sold_qty + returned_qty <= initial_qty
                         AND remaining_qty = initial_qty - sold_qty - returned_qty
@@ -1518,7 +2002,7 @@ class DatabaseManager:
                     total_profit INTEGER NOT NULL DEFAULT 0,
                     total_amount INTEGER NOT NULL CHECK (total_amount >= 0),
                     paid_amount INTEGER NOT NULL CHECK (paid_amount >= 0),
-                    settlement_status TEXT NOT NULL DEFAULT 'تسویه‌شده',
+                    settlement_status TEXT NOT NULL DEFAULT 'تسویه شده',
                     sale_datetime TEXT NOT NULL,
                     warranty_company TEXT DEFAULT '',
                     warranty_start TEXT DEFAULT '',
@@ -1533,7 +2017,7 @@ class DatabaseManager:
                     row_version INTEGER NOT NULL DEFAULT 1,
                     customer_id INTEGER,
                     payment_type TEXT NOT NULL DEFAULT 'cash'
-                        CHECK (payment_type IN ('cash', 'check', 'installment', 'partial')),
+                        CHECK (payment_type IN ('cash', 'check', 'installment', 'partial', 'mixed')),
                     settlement_subtype TEXT NOT NULL DEFAULT '',
                     check_due_date TEXT DEFAULT '',
                     check_status TEXT DEFAULT '',
@@ -1589,7 +2073,7 @@ class DatabaseManager:
                     side_cost INTEGER NOT NULL DEFAULT 0 CHECK (side_cost >= 0),
                     paid_amount INTEGER NOT NULL CHECK (paid_amount >= 0),
                     net_profit INTEGER NOT NULL DEFAULT 0,
-                    settlement_status TEXT NOT NULL DEFAULT 'تسویه‌شده',
+                    settlement_status TEXT NOT NULL DEFAULT 'تسویه شده',
                     service_datetime TEXT NOT NULL,
                     description TEXT DEFAULT '',
                     created_at TEXT NOT NULL DEFAULT '',
@@ -1601,8 +2085,10 @@ class DatabaseManager:
                     customer_phone TEXT DEFAULT '',
                     customer_id INTEGER,
                     payment_type TEXT NOT NULL DEFAULT 'cash'
-                        CHECK (payment_type IN ('cash', 'check', 'installment', 'partial')),
+                        CHECK (payment_type IN ('cash', 'check', 'installment', 'partial', 'mixed')),
                     extra_cost_share INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_share >= 0),
+                    qty INTEGER NOT NULL DEFAULT 1 CHECK (qty > 0),
+                    unit_service_fee INTEGER NOT NULL DEFAULT 0 CHECK (unit_service_fee >= 0),
                     FOREIGN KEY(service_id) REFERENCES service_catalog(id) ON DELETE SET NULL,
                     FOREIGN KEY(seller_employee_id) REFERENCES employees(id),
                     FOREIGN KEY(technician_employee_id) REFERENCES employees(id),
@@ -1657,8 +2143,9 @@ class DatabaseManager:
                     first_installment_paid INTEGER NOT NULL DEFAULT 0 CHECK (first_installment_paid IN (0, 1)),
                     ref_type TEXT NOT NULL DEFAULT 'sale' CHECK (ref_type IN ('sale', 'service')),
                     service_record_id INTEGER UNIQUE,
+                    due_timezone TEXT NOT NULL DEFAULT 'Asia/Tehran',
                     FOREIGN KEY(sale_id) REFERENCES sales(id) ON DELETE CASCADE,
-                    FOREIGN KEY(customer_id) REFERENCES customers(id) ON DELETE CASCADE,
+                    FOREIGN KEY(customer_id) REFERENCES customers(id) ON DELETE SET NULL,
                     FOREIGN KEY(service_record_id) REFERENCES service_records(id) ON DELETE CASCADE
                 )
             """)
@@ -1688,6 +2175,7 @@ class DatabaseManager:
                     created_at TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL DEFAULT '',
                     row_version INTEGER NOT NULL DEFAULT 1,
+                    due_timezone TEXT NOT NULL DEFAULT 'Asia/Tehran',
                     FOREIGN KEY(customer_id) REFERENCES customers(id) ON DELETE SET NULL,
                     FOREIGN KEY(supplier_id) REFERENCES suppliers(id) ON DELETE SET NULL
                 )
@@ -1704,7 +2192,7 @@ class DatabaseManager:
                     operator_id INTEGER,
                     total_amount INTEGER NOT NULL DEFAULT 0 CHECK (total_amount >= 0),
                     paid_amount INTEGER NOT NULL DEFAULT 0 CHECK (paid_amount >= 0),
-                    settlement_status TEXT NOT NULL DEFAULT 'تسویه‌شده',
+                    settlement_status TEXT NOT NULL DEFAULT 'تسویه شده',
                     settlement_subtype TEXT NOT NULL DEFAULT '',
                     check_due_date TEXT DEFAULT '',
                     check_status TEXT DEFAULT '',
@@ -1719,6 +2207,7 @@ class DatabaseManager:
                     row_version INTEGER NOT NULL DEFAULT 1,
                     extra_cost_total INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_total >= 0),
                     extra_cost_mode TEXT NOT NULL DEFAULT 'proportional',
+                    timezone_snapshot TEXT NOT NULL DEFAULT 'Asia/Tehran',
                     UNIQUE(invoice_kind, invoice_number)
                 )
             """)
@@ -1740,6 +2229,7 @@ class DatabaseManager:
                     created_at TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL DEFAULT '',
                     row_version INTEGER NOT NULL DEFAULT 1,
+                    due_timezone TEXT NOT NULL DEFAULT 'Asia/Tehran',
                     UNIQUE(plan_id, installment_no),
                     FOREIGN KEY(plan_id) REFERENCES installment_plans(id) ON DELETE CASCADE
                 )
@@ -1750,7 +2240,7 @@ class DatabaseManager:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     purchase_invoice_code TEXT NOT NULL UNIQUE,
                     batch_id INTEGER NOT NULL,
-                    supplier_id INTEGER NOT NULL,
+                    supplier_id INTEGER,
                     total_bill INTEGER NOT NULL CHECK (total_bill >= 0),
                     down_payment INTEGER NOT NULL DEFAULT 0 CHECK (down_payment >= 0),
                     financed_amount INTEGER NOT NULL CHECK (financed_amount >= 0),
@@ -1766,8 +2256,9 @@ class DatabaseManager:
                     updated_at TEXT NOT NULL DEFAULT '',
                     row_version INTEGER NOT NULL DEFAULT 1,
                     first_installment_paid INTEGER NOT NULL DEFAULT 0 CHECK (first_installment_paid IN (0, 1)),
+                    due_timezone TEXT NOT NULL DEFAULT 'Asia/Tehran',
                     FOREIGN KEY(batch_id) REFERENCES batches(id) ON DELETE CASCADE,
-                    FOREIGN KEY(supplier_id) REFERENCES suppliers(id) ON DELETE CASCADE
+                    FOREIGN KEY(supplier_id) REFERENCES suppliers(id) ON DELETE SET NULL
                 )
             """)
 
@@ -1788,6 +2279,7 @@ class DatabaseManager:
                     created_at TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL DEFAULT '',
                     row_version INTEGER NOT NULL DEFAULT 1,
+                    due_timezone TEXT NOT NULL DEFAULT 'Asia/Tehran',
                     UNIQUE(plan_id, installment_no),
                     FOREIGN KEY(plan_id) REFERENCES supplier_installment_plans(id) ON DELETE CASCADE
                 )
@@ -1815,8 +2307,8 @@ class DatabaseManager:
                     row_version INTEGER NOT NULL DEFAULT 1,
                     extra_cost_total INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_total >= 0),
                     payment_type TEXT NOT NULL DEFAULT 'cash'
-                        CHECK (payment_type IN ('cash', 'check', 'installment', 'partial')),
-                    settlement_status TEXT NOT NULL DEFAULT 'تسویه‌شده',
+                        CHECK (payment_type IN ('cash', 'check', 'installment', 'partial', 'mixed')),
+                    settlement_status TEXT NOT NULL DEFAULT 'تسویه شده',
                     settlement_subtype TEXT NOT NULL DEFAULT 'تسویه نقدی',
                     paid_amount INTEGER NOT NULL DEFAULT 0 CHECK (paid_amount >= 0),
                     check_due_date TEXT DEFAULT '',
@@ -1827,6 +2319,7 @@ class DatabaseManager:
                     installment_start_due TEXT DEFAULT '',
                     converted_service_invoice TEXT DEFAULT '',
                     extra_cost_mode TEXT NOT NULL DEFAULT 'proportional',
+                    timezone_snapshot TEXT NOT NULL DEFAULT 'Asia/Tehran',
                     FOREIGN KEY(customer_id) REFERENCES customers(id) ON DELETE SET NULL,
                     FOREIGN KEY(seller_employee_id) REFERENCES employees(id) ON DELETE SET NULL
                 )
@@ -1861,10 +2354,10 @@ class DatabaseManager:
                     service_name TEXT DEFAULT '',
                     side_cost INTEGER NOT NULL DEFAULT 0 CHECK (side_cost >= 0),
                     extra_cost_share INTEGER NOT NULL DEFAULT 0 CHECK (extra_cost_share >= 0),
-                    settlement_status TEXT NOT NULL DEFAULT 'تسویه‌شده',
+                    settlement_status TEXT NOT NULL DEFAULT 'تسویه شده',
                     settlement_subtype TEXT NOT NULL DEFAULT 'تسویه نقدی',
                     paid_amount INTEGER NOT NULL DEFAULT 0 CHECK (paid_amount >= 0),
-                    payment_type TEXT NOT NULL DEFAULT 'cash' CHECK (payment_type IN ('cash', 'check', 'installment', 'partial')),
+                    payment_type TEXT NOT NULL DEFAULT 'cash' CHECK (payment_type IN ('cash', 'check', 'installment', 'partial', 'mixed')),
                     check_due_date TEXT DEFAULT '',
                     check_status TEXT DEFAULT '',
                     FOREIGN KEY(proforma_id) REFERENCES proforma_invoices(id) ON DELETE CASCADE,
@@ -1874,22 +2367,59 @@ class DatabaseManager:
                 )
             """)
 
-            # Targeted additive upgrade for v5.0.3 -> v5.1.0 databases (per-item proforma settlement columns).
-            if existing_tables and "proforma_items" in existing_tables:
-                pfi_cols = {
-                    row["name"]
-                    for row in conn.execute("PRAGMA table_info(proforma_items)").fetchall()
-                }
-                for col_name, col_def in (
-                    ("settlement_status", "TEXT NOT NULL DEFAULT 'تسویه‌شده'"),
-                    ("settlement_subtype", "TEXT NOT NULL DEFAULT 'تسویه نقدی'"),
-                    ("paid_amount", "INTEGER NOT NULL DEFAULT 0 CHECK (paid_amount >= 0)"),
-                    ("payment_type", "TEXT NOT NULL DEFAULT 'cash' CHECK (payment_type IN ('cash', 'check', 'installment', 'partial'))"),
-                    ("check_due_date", "TEXT DEFAULT ''"),
-                    ("check_status", "TEXT DEFAULT ''"),
-                ):
-                    if col_name not in pfi_cols:
-                        conn.execute(f"ALTER TABLE proforma_items ADD COLUMN {col_name} {col_def}")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS settlement_bundles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ref_type TEXT NOT NULL CHECK (ref_type IN ('sale', 'batch', 'service', 'proforma')),
+                    invoice_number TEXT NOT NULL,
+                    direction TEXT NOT NULL DEFAULT 'receivable' CHECK (direction IN ('receivable', 'payable')),
+                    total_amount INTEGER NOT NULL DEFAULT 0 CHECK (total_amount >= 0),
+                    settled_paid INTEGER NOT NULL DEFAULT 0 CHECK (settled_paid >= 0),
+                    unpaid_balance INTEGER NOT NULL DEFAULT 0 CHECK (unpaid_balance >= 0),
+                    overpaid_credit INTEGER NOT NULL DEFAULT 0 CHECK (overpaid_credit >= 0),
+                    progress_state TEXT NOT NULL DEFAULT 'تسویه شده',
+                    timing_state TEXT NOT NULL DEFAULT '',
+                    payment_method_label TEXT NOT NULL DEFAULT 'نقدی',
+                    components_json TEXT NOT NULL DEFAULT '[]',
+                    last_modified_by TEXT DEFAULT '',
+                    last_modified_at TEXT DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT '',
+                    row_version INTEGER NOT NULL DEFAULT 1,
+                    UNIQUE(ref_type, invoice_number)
+                )
+            """)
+
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS payment_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_uid TEXT NOT NULL UNIQUE,
+                    ref_type TEXT NOT NULL CHECK (ref_type IN ('sale', 'batch', 'service', 'proforma', 'party')),
+                    ref_id INTEGER NOT NULL DEFAULT 0,
+                    invoice_number TEXT NOT NULL DEFAULT '',
+                    component_id TEXT DEFAULT '',
+                    event_type TEXT NOT NULL CHECK (event_type IN ('payment', 'scheduled', 'allocation', 'reversal', 'bounce', 'recovery', 'cancel', 'adjustment', 'overpayment_credit')),
+                    method TEXT NOT NULL CHECK (method IN ('cash', 'check', 'installment')),
+                    amount INTEGER NOT NULL CHECK (amount >= 0),
+                    affects_settled INTEGER NOT NULL DEFAULT 1 CHECK (affects_settled IN (-1, 0, 1)),
+                    direction TEXT NOT NULL DEFAULT 'receivable' CHECK (direction IN ('receivable', 'payable')),
+                    party_id INTEGER,
+                    occurred_at_utc TEXT NOT NULL,
+                    due_date TEXT DEFAULT '',
+                    due_at_utc TEXT DEFAULT '',
+                    operator_id INTEGER,
+                    operator_name TEXT DEFAULT '',
+                    reference TEXT DEFAULT '',
+                    note TEXT DEFAULT '',
+                    linked_event_id TEXT DEFAULT '',
+                    check_id INTEGER,
+                    installment_slot_id TEXT DEFAULT '',
+                    timezone_snapshot TEXT NOT NULL DEFAULT 'Asia/Tehran',
+                    due_timezone TEXT NOT NULL DEFAULT 'Asia/Tehran',
+                    created_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT ''
+                )
+            """)
 
             validate_schema_column_order(conn)
 
@@ -1899,6 +2429,14 @@ class DatabaseManager:
                 "shop_name": str(self.cfg.get("last_store_name") or self.cfg.get("shop_name") or "فروشگاه من"),
                 "app_version": APP_VERSION,
                 "schema_version": str(SCHEMA_VERSION),
+                "display_timezone": str(
+                    self.cfg.get("display_timezone")
+                    or self.cfg.get("business_timezone")
+                    or datetime_format.DEFAULT_TIMEZONE
+                ),
+                "business_timezone": str(self.cfg.get("business_timezone") or datetime_format.DEFAULT_TIMEZONE),
+                "ntp_enabled": "1" if self.cfg.get("ntp_enabled", True) else "0",
+                "ntp_server": str(self.cfg.get("ntp_server") or ""),
             }
             for k, v in default_settings.items():
                 cur.execute(
@@ -1917,6 +2455,7 @@ class DatabaseManager:
                 "installment_plans", "installment_payments",
                 "supplier_installment_plans", "supplier_installment_payments",
                 "checks", "invoice_headers", "proforma_invoices", "proforma_items",
+                "settlement_bundles", "payment_events",
             )
             for table_name in activity_tables:
                 conn.execute(f"DROP TRIGGER IF EXISTS trg_{table_name}_updated_at_insert")
@@ -1929,11 +2468,11 @@ class DatabaseManager:
                         UPDATE {table_name}
                         SET created_at = CASE
                                 WHEN NEW.created_at IS NULL OR NEW.created_at=''
-                                THEN strftime('%Y-%m-%d %H:%M:%f', 'now', 'localtime')
+                                THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                                 ELSE NEW.created_at END,
                             updated_at = CASE
                                 WHEN NEW.updated_at IS NULL OR NEW.updated_at=''
-                                THEN strftime('%Y-%m-%d %H:%M:%f', 'now', 'localtime')
+                                THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                                 ELSE NEW.updated_at END
                         WHERE id = NEW.id;
                     END
@@ -1953,19 +2492,31 @@ class DatabaseManager:
                         UPDATE {table_name}
                         SET updated_at = CASE
                             WHEN julianday(OLD.updated_at) IS NOT NULL
-                             AND strftime('%Y-%m-%d %H:%M:%f', 'now', 'localtime') <= OLD.updated_at
+                             AND strftime('%Y-%m-%dT%H:%M:%fZ', 'now') <= OLD.updated_at
                             THEN strftime(
-                                '%Y-%m-%d %H:%M:%f',
+                                '%Y-%m-%dT%H:%M:%fZ',
                                 julianday(OLD.updated_at) + (2.0 / 86400000.0)
                             )
-                            ELSE strftime('%Y-%m-%d %H:%M:%f', 'now', 'localtime')
+                            ELSE strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                         END{rv_set_sql}
+                        WHERE id = NEW.id;
+                    END
+                """)
+                conn.execute(f"DROP TRIGGER IF EXISTS trg_{table_name}_created_at_immutable")
+                conn.execute(f"""
+                    CREATE TRIGGER trg_{table_name}_created_at_immutable
+                    AFTER UPDATE OF created_at ON {table_name}
+                    FOR EACH ROW
+                    WHEN OLD.created_at IS NOT NULL AND OLD.created_at != '' AND NEW.created_at IS NOT OLD.created_at
+                    BEGIN
+                        UPDATE {table_name}
+                        SET created_at = OLD.created_at
                         WHERE id = NEW.id;
                     END
                 """)
 
             # User lifecycle audit triggers:
-            # created_at: immutable timestamp initialized on insert.
+            # created_at: immutable UTC ISO-8601 instant initialized on insert.
             # updated_at: NULL on insert, updated ONLY when core user data changes.
             # last_login_at: NULL on insert, updated without affecting updated_at or created_at.
             conn.execute("DROP TRIGGER IF EXISTS trg_employees_updated_at_insert")
@@ -1978,7 +2529,7 @@ class DatabaseManager:
                     UPDATE employees
                     SET created_at = CASE
                             WHEN NEW.created_at IS NULL OR NEW.created_at=''
-                            THEN strftime('%Y-%m-%d %H:%M:%f', 'now', 'localtime')
+                            THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                             ELSE NEW.created_at END,
                         updated_at = NEW.updated_at,
                         last_login_at = NEW.last_login_at
@@ -2001,12 +2552,12 @@ class DatabaseManager:
                     SET updated_at = CASE
                         WHEN OLD.updated_at IS NOT NULL
                          AND julianday(OLD.updated_at) IS NOT NULL
-                         AND strftime('%Y-%m-%d %H:%M:%f', 'now', 'localtime') <= OLD.updated_at
+                         AND strftime('%Y-%m-%dT%H:%M:%fZ', 'now') <= OLD.updated_at
                         THEN strftime(
-                            '%Y-%m-%d %H:%M:%f',
+                            '%Y-%m-%dT%H:%M:%fZ',
                             julianday(OLD.updated_at) + (2.0 / 86400000.0)
                         )
-                        ELSE strftime('%Y-%m-%d %H:%M:%f', 'now', 'localtime')
+                        ELSE strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                     END,
                     row_version = CASE
                         WHEN NEW.row_version = OLD.row_version THEN OLD.row_version + 1
@@ -2024,6 +2575,7 @@ class DatabaseManager:
                 "installment_plans", "installment_payments",
                 "supplier_installment_plans", "supplier_installment_payments",
                 "checks", "invoice_headers", "proforma_invoices", "proforma_items",
+                "settlement_bundles", "payment_events",
             ):
                 conn.execute(
                     f"CREATE INDEX IF NOT EXISTS idx_{table_name}_activity "
@@ -2094,10 +2646,15 @@ class DatabaseManager:
                 "CREATE INDEX IF NOT EXISTS idx_service_records_cust_dt ON service_records(customer_id, service_datetime DESC, id DESC)",
                 "CREATE INDEX IF NOT EXISTS idx_service_records_cust_phone ON service_records(customer_phone)",
                 "CREATE INDEX IF NOT EXISTS idx_audit_logs_activity ON audit_logs(COALESCE(updated_at, created_at) DESC, id DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_settlement_bundles_ref ON settlement_bundles(ref_type, invoice_number)",
+                "CREATE INDEX IF NOT EXISTS idx_payment_events_ref ON payment_events(ref_type, invoice_number, id ASC)",
+                "CREATE INDEX IF NOT EXISTS idx_payment_events_party ON payment_events(direction, party_id, occurred_at_utc DESC, id DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_payment_events_check ON payment_events(check_id, id ASC)",
             ):
                 conn.execute(index_sql)
 
             # Seed default taxonomy if new database has no taxonomy configuration yet
+            self._taxonomy_seed_missing = False
             cat_row = cur.execute("SELECT value FROM settings WHERE key='product_catalog_config'").fetchone()
             if not cat_row:
                 seed_data = load_default_taxonomy_from_seed()
@@ -2106,7 +2663,18 @@ class DatabaseManager:
                         "INSERT INTO settings (key, value) VALUES (?, ?)",
                         ("product_catalog_config", json.dumps(seed_data, ensure_ascii=False)),
                     )
+                    if seed_data.get("color_field_title"):
+                        cur.execute(
+                            "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                            ("color_field_title", str(seed_data.get("color_field_title")).strip()),
+                        )
+                    if seed_data.get("color_button_text"):
+                        cur.execute(
+                            "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                            ("color_button_text", str(seed_data.get("color_button_text")).strip()),
+                        )
                 else:
+                    self._taxonomy_seed_missing = True
                     cur.execute(
                         "INSERT INTO settings (key, value) VALUES (?, ?)",
                         ("product_catalog_config", json.dumps({
@@ -2141,6 +2709,37 @@ class DatabaseManager:
                 self.cfg["time_format"] = datetime_format.TIME_FORMAT_LOOKUP.get(
                     str(db_tf).strip().lower(), self.cfg["time_format"]
                 )
+            db_tz = self.get_setting("business_timezone", "")
+            if db_tz:
+                self.cfg["business_timezone"] = datetime_format.normalize_timezone_name(db_tz)
+            db_dtz = self.get_setting("display_timezone", "")
+            if db_dtz:
+                self.cfg["display_timezone"] = datetime_format.normalize_timezone_name(db_dtz)
+            db_ntp_en = self.get_setting("ntp_enabled", "")
+            if db_ntp_en != "":
+                self.cfg["ntp_enabled"] = str(db_ntp_en).strip() in ("1", "true", "True")
+            db_ntp_srv = self.get_setting("ntp_server", "")
+            if db_ntp_srv:
+                self.cfg["ntp_server"] = str(db_ntp_srv).strip()
+            db_ntp_list = self.get_setting("ntp_servers", "")
+            if db_ntp_list:
+                try:
+                    parsed_srvs = json.loads(db_ntp_list)
+                    if isinstance(parsed_srvs, list) and parsed_srvs:
+                        self.cfg["ntp_servers"] = datetime_format.normalize_ntp_server_list(parsed_srvs)
+                except Exception:
+                    pass
+            db_lang = self.get_setting("app_language", "")
+            if db_lang:
+                self.cfg["language"] = "en" if str(db_lang).strip().lower() == "en" else "fa"
+            db_scope = self.get_setting("historical_render_scope", "")
+            if db_scope in ("all", "new_only"):
+                self.cfg["historical_render_scope"] = db_scope
+            datetime_format.ntp_service.configure(
+                enabled=bool(self.cfg.get("ntp_enabled", True)),
+                preferred_server=str(self.cfg.get("ntp_server") or ""),
+                server_configs=self.cfg.get("ntp_servers"),
+            )
             db_shop = self.get_setting("shop_name", "")
             if db_shop:
                 self.cfg["last_store_name"] = str(db_shop).strip()
@@ -2156,6 +2755,8 @@ class DatabaseManager:
 
     def set_setting(self, key, value, conn=None):
         self._ensure_writable()
+        if str(key) == "access_levels":
+            self._require_perm_if_acting(("settings.manage_access", "employees.manage_access"), "تغییر سطوح دسترسی", conn=conn)
         if conn is not None:
             conn.execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
@@ -2176,6 +2777,8 @@ class DatabaseManager:
         if not mapping:
             return
         self._ensure_writable()
+        if "access_levels" in mapping:
+            self._require_perm_if_acting(("settings.manage_access", "employees.manage_access"), "تغییر سطوح دسترسی", conn=conn)
         items = [(str(k), str(v)) for k, v in mapping.items()]
         if conn is not None:
             conn.executemany(
@@ -2283,6 +2886,10 @@ class DatabaseManager:
         }
         if isinstance(raw_removed_defaults, dict):
             result["removed_default_subcategories"] = removed_default_subcategories
+        if config.get("color_field_title"):
+            result["color_field_title"] = str(config.get("color_field_title")).strip()
+        if config.get("color_button_text"):
+            result["color_button_text"] = str(config.get("color_button_text")).strip()
         return result
 
     def save_product_catalog_config(self, config, conn=None):
@@ -2387,6 +2994,10 @@ class DatabaseManager:
                 if value is not None and str(value).strip()
             )),
         }
+        if config.get("color_field_title"):
+            clean["color_field_title"] = str(config.get("color_field_title")).strip()
+        if config.get("color_button_text"):
+            clean["color_button_text"] = str(config.get("color_button_text")).strip()
         serialized = json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
         self._ensure_writable()
         if conn is not None:
@@ -2400,8 +3011,8 @@ class DatabaseManager:
 
     def _active_datetime_prefs(self, conn=None):
         """Return active (calendar_format, time_format) from settings without opening nested connections."""
-        cal = "jalali"
-        tf = "24h"
+        cal = self.cfg.get("calendar_type", datetime_format.CALENDAR_JALALI) or datetime_format.CALENDAR_JALALI
+        tf = self.cfg.get("time_format", datetime_format.TIME_FORMAT_24H) or datetime_format.TIME_FORMAT_24H
         try:
             if conn is not None:
                 rows = conn.execute(
@@ -2413,18 +3024,113 @@ class DatabaseManager:
                     elif row["key"] == "time_format" and row["value"]:
                         tf = row["value"]
             else:
-                cal = self.get_setting("calendar_format", "jalali") or "jalali"
-                tf = self.get_setting("time_format", "24h") or "24h"
+                cal = self.get_setting("calendar_format", cal) or cal
+                tf = self.get_setting("time_format", tf) or tf
         except Exception:
             pass
         return cal, tf
 
+    def _active_timezone_name(self, conn=None) -> str:
+        """Return validated default business/due IANA timezone name (default ``Asia/Tehran``)."""
+        tz_name = str(self.cfg.get("business_timezone") or datetime_format.DEFAULT_TIMEZONE)
+        try:
+            if conn is not None:
+                row = conn.execute(
+                    "SELECT value FROM settings WHERE key='business_timezone'"
+                ).fetchone()
+                if row and row["value"]:
+                    tz_name = str(row["value"])
+            else:
+                db_tz = self.get_setting("business_timezone", "")
+                if db_tz:
+                    tz_name = str(db_tz)
+        except Exception:
+            pass
+        return datetime_format.normalize_timezone_name(tz_name)
+
+    def _display_timezone_name(self, conn=None) -> str:
+        """Return validated display IANA timezone name for clock/report rendering (distinct from saved due_timezone)."""
+        tz_name = str(
+            self.cfg.get("display_timezone")
+            or self.cfg.get("business_timezone")
+            or datetime_format.DEFAULT_TIMEZONE
+        )
+        try:
+            if conn is not None:
+                row = conn.execute(
+                    "SELECT value FROM settings WHERE key='display_timezone'"
+                ).fetchone()
+                if row and row["value"]:
+                    tz_name = str(row["value"])
+            else:
+                db_dtz = self.get_setting("display_timezone", "")
+                if db_dtz:
+                    tz_name = str(db_dtz)
+        except Exception:
+            pass
+        return datetime_format.normalize_timezone_name(tz_name)
+
+    def _canon_utc(self, value: Optional[str], conn=None, *, use_now_if_date_only: bool = True) -> str:
+        """Convert any UI/ISO date or datetime string into canonical UTC ISO-8601 ``YYYY-MM-DDTHH:MM:SS.fffZ``."""
+        raw = str(value or "").strip()
+        if not raw:
+            return datetime_format.now_utc_iso()
+        cal, _tf = self._active_datetime_prefs(conn=conn)
+        tz_name = self._active_timezone_name(conn=conn)
+        try:
+            return datetime_format.to_canonical_utc_instant(
+                raw, active_cal=cal, tz_name=tz_name, use_current_time_if_date_only=use_now_if_date_only
+            )
+        except ValueError:
+            return raw
+
+    def _canon_greg(self, value: Optional[str], conn=None, *, default_today: bool = False) -> str:
+        """Convert any Jalali/Hijri/Gregorian/UTC string into canonical Gregorian ``YYYY-MM-DD``."""
+        cal, _tf = self._active_datetime_prefs(conn=conn)
+        tz_name = self._active_timezone_name(conn=conn)
+        raw = str(value or "").strip()
+        if not raw:
+            return datetime_format.today_gregorian_str(tz_name=tz_name) if default_today else ""
+        try:
+            return datetime_format.to_canonical_gregorian_date(raw, active_cal=cal, tz_name=tz_name)
+        except ValueError:
+            return raw
+
+    def _local_date_range_to_utc(self, date_from: str = "", date_to: str = "", conn=None) -> tuple[str, str]:
+        """Convert inclusive local business-date filter bounds into UTC ISO-8601 bounds."""
+        from datetime import datetime as _dt, timezone as _tz
+        cal, _tf = self._active_datetime_prefs(conn=conn)
+        tz_name = self._display_timezone_name(conn=conn)
+        tz = datetime_format.resolve_timezone(tz_name)
+        start_utc = ""
+        end_utc = ""
+        d_from = self._canon_greg(date_from, conn=conn) if str(date_from or "").strip() else ""
+        d_to = self._canon_greg(date_to, conn=conn) if str(date_to or "").strip() else ""
+        if d_from and len(d_from) >= 10:
+            try:
+                y, m, d = [int(x) for x in d_from[:10].split("-")]
+                local_start = _dt(y, m, d, 0, 0, 0, 0, tzinfo=tz)
+                start_utc = local_start.astimezone(_tz.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+            except (ValueError, TypeError):
+                start_utc = d_from
+        if d_to and len(d_to) >= 10:
+            try:
+                y, m, d = [int(x) for x in d_to[:10].split("-")]
+                local_end = _dt(y, m, d, 23, 59, 59, 999000, tzinfo=tz)
+                end_utc = local_end.astimezone(_tz.utc).strftime("%Y-%m-%dT%H:%M:%S.999Z")
+            except (ValueError, TypeError):
+                end_utc = d_to
+        return start_utc, end_utc
+
     def log_audit(self, conn, action_type, details):
-        cal, tf = self._active_datetime_prefs(conn=conn)
-        now_str = datetime_format.get_now_datetime(cal, tf)
+        tz_snap = datetime_format.timezone_snapshot_label(self._active_timezone_name(conn=conn))
+        now_utc_str = datetime_format.now_utc_iso()
+        detail_txt = str(details or "")
+        if tz_snap and f"[{tz_snap}]" not in detail_txt:
+            detail_txt = f"{detail_txt} [{tz_snap}]".strip()
         conn.execute(
             "INSERT INTO audit_logs (action_time, action_type, details) VALUES (?, ?, ?)",
-            (now_str, action_type, details),
+            (now_utc_str, action_type, detail_txt),
         )
 
     def generate_next_code(
@@ -2623,6 +3329,25 @@ class DatabaseManager:
                 if upd.rowcount != 1:
                     raise ValueError("بازگشت موجودی فاکتور قبلی هنگام جایگزینی با ناسازگاری مواجه شد.")
             if sale_ids:
+                prior_evts = conn.execute(
+                    "SELECT amount, affects_settled, party_id FROM payment_events WHERE ref_type='sale' AND invoice_number=?",
+                    (clean_val,),
+                ).fetchall()
+                prior_net = sum(int(e["amount"] or 0) * int(e["affects_settled"] or 0) for e in prior_evts)
+                if prior_net > 0:
+                    self._append_payment_event_tx(
+                        conn,
+                        ref_type="sale",
+                        ref_id=sale_ids[0],
+                        invoice_number=clean_val,
+                        event_type=settlement_domain.EVENT_REVERSAL,
+                        method=settlement_domain.METHOD_CASH,
+                        amount=prior_net,
+                        affects_settled=-1,
+                        direction=settlement_domain.DIRECTION_RECEIVABLE,
+                        party_id=prior_evts[-1]["party_id"] if prior_evts else None,
+                        note="بازگشت تسویه قبلی هنگام ویرایش/جایگزینی فاکتور فروش",
+                    )
                 marks = ",".join("?" for _ in sale_ids)
                 conn.execute(
                     f"DELETE FROM installment_payments WHERE plan_id IN (SELECT id FROM installment_plans WHERE sale_id IN ({marks}))",
@@ -2640,6 +3365,25 @@ class DatabaseManager:
             prev_ver = int(prev_hdr["row_version"]) if prev_hdr else (max(int(r["row_version"] or 1) for r in rows) if rows else 1)
             srv_ids = [int(r["id"]) for r in rows]
             if srv_ids:
+                prior_evts = conn.execute(
+                    "SELECT amount, affects_settled, party_id FROM payment_events WHERE ref_type='service' AND invoice_number=?",
+                    (clean_val,),
+                ).fetchall()
+                prior_net = sum(int(e["amount"] or 0) * int(e["affects_settled"] or 0) for e in prior_evts)
+                if prior_net > 0:
+                    self._append_payment_event_tx(
+                        conn,
+                        ref_type="service",
+                        ref_id=srv_ids[0],
+                        invoice_number=clean_val,
+                        event_type=settlement_domain.EVENT_REVERSAL,
+                        method=settlement_domain.METHOD_CASH,
+                        amount=prior_net,
+                        affects_settled=-1,
+                        direction=settlement_domain.DIRECTION_RECEIVABLE,
+                        party_id=prior_evts[-1]["party_id"] if prior_evts else None,
+                        note="بازگشت تسویه قبلی هنگام ویرایش/جایگزینی فاکتور خدمات",
+                    )
                 marks = ",".join("?" for _ in srv_ids)
                 conn.execute(
                     f"DELETE FROM installment_payments WHERE plan_id IN (SELECT id FROM installment_plans WHERE service_record_id IN ({marks}))",
@@ -2669,6 +3413,26 @@ class DatabaseManager:
                         f"محموله قبلی «{r['batch_code']}» دارای سابقه فروش است و جایگزینی خودکار آن مجاز نیست."
                     )
             if batch_ids:
+                inv_lookup = str(rows[0]["purchase_invoice_code"] or clean_val) if rows else clean_val
+                prior_evts = conn.execute(
+                    "SELECT amount, affects_settled, party_id FROM payment_events WHERE ref_type='batch' AND invoice_number IN (?, ?)",
+                    (clean_val, inv_lookup),
+                ).fetchall()
+                prior_net = sum(int(e["amount"] or 0) * int(e["affects_settled"] or 0) for e in prior_evts)
+                if prior_net > 0:
+                    self._append_payment_event_tx(
+                        conn,
+                        ref_type="batch",
+                        ref_id=batch_ids[0],
+                        invoice_number=inv_lookup,
+                        event_type=settlement_domain.EVENT_REVERSAL,
+                        method=settlement_domain.METHOD_CASH,
+                        amount=prior_net,
+                        affects_settled=-1,
+                        direction=settlement_domain.DIRECTION_PAYABLE,
+                        party_id=prior_evts[-1]["party_id"] if prior_evts else None,
+                        note="بازگشت تسویه قبلی هنگام ویرایش/جایگزینی فاکتور خرید",
+                    )
                 marks = ",".join("?" for _ in batch_ids)
                 has_upg = conn.execute(
                     f"SELECT 1 FROM upgrades WHERE target_batch_id IN ({marks}) OR part_batch_id IN ({marks}) LIMIT 1",
@@ -2766,7 +3530,7 @@ class DatabaseManager:
     ) -> int:
         if not str(invoice_number or "").strip():
             return 0
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.now_utc_iso()
         mod_by = str(operator_name or "").strip()
         clean_extra = self._batch_integer(extra_cost_total, "هزینه جانبی کل")
         clean_extra_mode = normalize_extra_cost_mode(extra_cost_mode)
@@ -2794,23 +3558,25 @@ class DatabaseManager:
                 ),
             )
             return int(existing["id"])
-        cur = conn.execute(
+        ins_cur = conn.execute(
             """
             INSERT INTO invoice_headers (
                 invoice_kind, invoice_number, party_id, party_name, party_phone, operator_id,
                 total_amount, paid_amount, settlement_status, settlement_subtype,
                 check_due_date, check_status, first_installment_paid, item_count,
-                invoice_datetime, notes, last_modified_by, last_modified_at, row_version, extra_cost_total, extra_cost_mode
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                invoice_datetime, notes, last_modified_by, last_modified_at, row_version,
+                extra_cost_total, extra_cost_mode, timezone_snapshot
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 invoice_kind, invoice_number, party_id, party_name, party_phone, operator_id,
                 int(total_amount), int(paid_amount), settlement_status, settlement_subtype,
                 check_due_date, check_status, 1 if first_installment_paid else 0, max(1, int(item_count)),
                 invoice_datetime, notes, mod_by, mod_at, int(forced_version or 1), clean_extra, clean_extra_mode,
+                self._active_timezone_name(conn=conn),
             ),
         )
-        return int(cur.lastrowid)
+        return int(ins_cur.lastrowid)
 
     def _record_check_tx(
         self,
@@ -2832,34 +3598,956 @@ class DatabaseManager:
         notes: str = "",
         operator_name: str = "",
     ) -> int:
-        clean_status = str(status or "pending").strip().lower()
-        if clean_status not in ("pending", "cleared", "bounced"):
-            status_map = {
-                "در انتظار وصول": "pending",
-                "وصول شده": "cleared",
-                "وصول‌شده": "cleared",
-                "برگشتی": "bounced",
-                "برگشت خورده": "bounced",
-            }
-            clean_status = status_map.get(str(status or "").strip(), "pending")
+        clean_status = settlement_domain.normalize_check_status_code(status)
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.now_utc_iso()
+        due_tz = self._active_timezone_name(conn=conn)
         cur = conn.execute(
             """
             INSERT INTO checks (
                 direction, ref_type, ref_id, invoice_number, customer_id, supplier_id,
                 party_name, party_phone, check_number, amount, due_date, status, cleared_date,
-                notes, last_modified_by, last_modified_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                notes, last_modified_by, last_modified_at, due_timezone
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 direction, ref_type, int(ref_id or 0), str(invoice_number or "").strip(),
                 customer_id, supplier_id, str(party_name or "").strip(), str(party_phone or "").strip(),
                 str(check_number or "").strip(), max(0, int(amount)), str(due_date or "").strip(),
-                clean_status, str(cleared_date or "").strip(), str(notes or "").strip(), mod_by, mod_at,
+                clean_status, str(cleared_date or "").strip(), str(notes or "").strip(), mod_by, mod_at, due_tz,
             ),
         )
         return int(cur.lastrowid)
+
+    # ------------------------------------------------------------------
+    # Unified Settlement Bundle & Append-Only Event Ledger Persistence
+    # ------------------------------------------------------------------
+    def _append_payment_event_tx(
+        self,
+        conn,
+        *,
+        ref_type: str,
+        ref_id: int,
+        invoice_number: str,
+        component_id: str = "",
+        event_type: str = settlement_domain.EVENT_PAYMENT,
+        method: str = settlement_domain.METHOD_CASH,
+        amount: int = 0,
+        affects_settled: int = 1,
+        direction: str = settlement_domain.DIRECTION_RECEIVABLE,
+        party_id: Optional[int] = None,
+        occurred_at_utc: str = "",
+        due_date: str = "",
+        due_at_utc: str = "",
+        operator_id: Optional[int] = None,
+        operator_name: str = "",
+        reference: str = "",
+        note: str = "",
+        linked_event_id: str = "",
+        check_id: Optional[int] = None,
+        installment_slot_id: str = "",
+        event_uid: str = "",
+    ) -> str:
+        uid = str(event_uid or "").strip() or settlement_domain.new_component_id("evt")
+        occ = str(occurred_at_utc or "").strip() or settlement_domain.utc_now_iso()
+        aff = int(affects_settled)
+        if aff not in (-1, 0, 1):
+            aff = 1 if aff > 0 else (-1 if aff < 0 else 0)
+        m_clean = str(method or settlement_domain.METHOD_CASH).strip().lower()
+        if m_clean not in ("cash", "check", "installment"):
+            m_clean = "cash"
+        e_clean = str(event_type or settlement_domain.EVENT_PAYMENT).strip().lower()
+        if e_clean not in ("payment", "scheduled", "allocation", "reversal", "bounce", "recovery", "cancel", "adjustment", "overpayment_credit"):
+            e_clean = "payment"
+        d_clean = settlement_domain.DIRECTION_PAYABLE if direction == settlement_domain.DIRECTION_PAYABLE else settlement_domain.DIRECTION_RECEIVABLE
+        tz_snap = self._active_timezone_name(conn=conn)
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO payment_events (
+                event_uid, ref_type, ref_id, invoice_number, component_id,
+                event_type, method, amount, affects_settled, direction, party_id,
+                occurred_at_utc, due_date, due_at_utc, operator_id, operator_name,
+                reference, note, linked_event_id, check_id, installment_slot_id,
+                timezone_snapshot, due_timezone
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                uid,
+                str(ref_type or "sale"),
+                int(ref_id or 0),
+                str(invoice_number or "").strip(),
+                str(component_id or "").strip(),
+                e_clean,
+                m_clean,
+                max(0, int(amount or 0)),
+                aff,
+                d_clean,
+                int(party_id) if party_id is not None else None,
+                occ,
+                str(due_date or "").strip(),
+                str(due_at_utc or "").strip(),
+                int(operator_id) if operator_id is not None else None,
+                str(operator_name or "").strip(),
+                str(reference or "").strip(),
+                str(note or "").strip(),
+                str(linked_event_id or "").strip(),
+                int(check_id) if check_id is not None else None,
+                str(installment_slot_id or "").strip(),
+                tz_snap,
+                tz_snap,
+            ),
+        )
+        return uid
+
+    def _fetch_payment_events_tx(self, conn, ref_type: str, invoice_number: str) -> List[Dict[str, Any]]:
+        rows = conn.execute(
+            """
+            SELECT * FROM payment_events
+            WHERE ref_type=? AND invoice_number=?
+            ORDER BY id ASC
+            """,
+            (str(ref_type or "sale"), str(invoice_number or "").strip()),
+        ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["event_id"] = d.get("event_uid") or str(d.get("id"))
+            out.append(d)
+        return out
+
+    def _sync_settlement_bundle_tx(
+        self,
+        conn,
+        *,
+        ref_type: str,
+        invoice_number: str,
+        direction: str,
+        total_amount: int,
+        components: Sequence[Dict[str, Any]],
+        extra_events: Optional[Sequence[Dict[str, Any]]] = None,
+        operator_name: str = "",
+        eval_time: Any = None,
+        settled_paid_override: Optional[int] = None,
+        party_id: Optional[int] = None,
+        primary_ref_id: int = 0,
+    ) -> settlement_domain.SettlementEvaluation:
+        inv_clean = str(invoice_number or "").strip()
+        if not inv_clean:
+            return settlement_domain.evaluate_settlement(
+                total_amount, components, extra_events or [],
+                settled_paid_override=settled_paid_override,
+                eval_time=eval_time, direction=direction,
+            )
+        for ev in (extra_events or ()):
+            self._append_payment_event_tx(
+                conn,
+                ref_type=ref_type,
+                ref_id=int(ev.get("ref_id") or primary_ref_id or 0),
+                invoice_number=inv_clean,
+                component_id=str(ev.get("component_id") or ""),
+                event_type=str(ev.get("event_type") or settlement_domain.EVENT_PAYMENT),
+                method=str(ev.get("method") or settlement_domain.METHOD_CASH),
+                amount=int(ev.get("amount") or 0),
+                affects_settled=int(ev.get("affects_settled") if ev.get("affects_settled") is not None else 1),
+                direction=direction,
+                party_id=ev.get("party_id") if ev.get("party_id") is not None else party_id,
+                occurred_at_utc=str(ev.get("occurred_at_utc") or ""),
+                due_date=str(ev.get("due_date") or ""),
+                due_at_utc=str(ev.get("due_at_utc") or ""),
+                operator_id=ev.get("operator_id"),
+                operator_name=str(ev.get("operator_name") or operator_name or ""),
+                reference=str(ev.get("reference") or ""),
+                note=str(ev.get("note") or ""),
+                linked_event_id=str(ev.get("linked_event_id") or ""),
+                check_id=ev.get("check_id"),
+                installment_slot_id=str(ev.get("installment_slot_id") or ""),
+                event_uid=str(ev.get("event_id") or ev.get("event_uid") or ""),
+            )
+        db_events = self._fetch_payment_events_tx(conn, ref_type, inv_clean)
+        norm_comps = [settlement_domain.PaymentComponent.from_dict(c).to_dict() for c in (components or ())]
+        ev_res = settlement_domain.evaluate_settlement(
+            total_amount,
+            norm_comps,
+            db_events,
+            settled_paid_override=settled_paid_override,
+            eval_time=eval_time,
+            direction=direction,
+        )
+        mod_by = str(operator_name or "").strip()
+        mod_at = datetime_format.now_utc_iso()
+        comp_json = json.dumps(norm_comps, ensure_ascii=False, separators=(",", ":"))
+        conn.execute(
+            """
+            INSERT INTO settlement_bundles (
+                ref_type, invoice_number, direction, total_amount,
+                settled_paid, unpaid_balance, overpaid_credit,
+                progress_state, timing_state, payment_method_label,
+                components_json, last_modified_by, last_modified_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(ref_type, invoice_number) DO UPDATE SET
+                direction=excluded.direction,
+                total_amount=excluded.total_amount,
+                settled_paid=excluded.settled_paid,
+                unpaid_balance=excluded.unpaid_balance,
+                overpaid_credit=excluded.overpaid_credit,
+                progress_state=excluded.progress_state,
+                timing_state=excluded.timing_state,
+                payment_method_label=excluded.payment_method_label,
+                components_json=excluded.components_json,
+                last_modified_by=excluded.last_modified_by,
+                last_modified_at=excluded.last_modified_at
+            """,
+            (
+                ref_type,
+                inv_clean,
+                direction,
+                ev_res.total_amount,
+                ev_res.settled_paid,
+                ev_res.unpaid_balance,
+                ev_res.overpaid_credit,
+                ev_res.progress_state,
+                ev_res.timing_state,
+                ev_res.payment_method_label,
+                comp_json,
+                mod_by,
+                mod_at,
+            ),
+        )
+        return ev_res
+
+    def _synthesize_legacy_components_for_invoice_tx(
+        self,
+        conn,
+        ref_type: str,
+        invoice_number: str,
+    ) -> Tuple[List[Dict[str, Any]], int, str]:
+        """Reconstruct component dicts for invoices saved without an explicit bundle."""
+        inv_no = str(invoice_number or "").strip()
+        direction = settlement_domain.DIRECTION_PAYABLE if ref_type == "batch" else settlement_domain.DIRECTION_RECEIVABLE
+        hdr = conn.execute(
+            "SELECT * FROM invoice_headers WHERE invoice_kind=? AND invoice_number=?",
+            (ref_type, inv_no),
+        ).fetchone()
+        total_amt = int(hdr["total_amount"] or 0) if hdr else 0
+        paid_amt = int(hdr["paid_amount"] or 0) if hdr else 0
+        checks_rows = conn.execute(
+            "SELECT * FROM checks WHERE ref_type=? AND invoice_number=? ORDER BY id ASC",
+            (ref_type, inv_no),
+        ).fetchall()
+        comps: List[Dict[str, Any]] = []
+        for chk in checks_rows:
+            comps.append(
+                settlement_domain.PaymentComponent(
+                    method=settlement_domain.METHOD_CHECK,
+                    amount=int(chk["amount"] or 0),
+                    paid_amount=int(chk["amount"] or 0) if chk["status"] == "cleared" else 0,
+                    due_date=settlement_domain.format_gregorian_date_str(chk["due_date"] or ""),
+                    status=str(chk["status"] or "pending"),
+                    is_immediate=False,
+                    reference=str(chk["check_number"] or ""),
+                    counterparty=str(chk["party_name"] or ""),
+                    direction=direction,
+                    cleared_date=settlement_domain.format_gregorian_date_str(chk["cleared_date"] or ""),
+                    note=str(chk["notes"] or ""),
+                    check_id=int(chk["id"]),
+                ).to_dict()
+            )
+        if ref_type == "batch":
+            plan = conn.execute(
+                "SELECT * FROM supplier_installment_plans WHERE purchase_invoice_code=? ORDER BY id DESC LIMIT 1",
+                (inv_no,),
+            ).fetchone()
+            if plan:
+                slots_rows = conn.execute(
+                    "SELECT * FROM supplier_installment_payments WHERE plan_id=? ORDER BY installment_no ASC",
+                    (int(plan["id"]),),
+                ).fetchall()
+                comps.append(
+                    settlement_domain.PaymentComponent(
+                        method=settlement_domain.METHOD_INSTALLMENT,
+                        amount=int(plan["total_bill"] or total_amt),
+                        paid_amount=int(plan["down_payment"] or 0) + sum(int(sr["paid_amount"] or 0) for sr in slots_rows),
+                        due_date=settlement_domain.format_gregorian_date_str(plan["start_due_date"] or ""),
+                        is_immediate=False,
+                        direction=direction,
+                        installment_count=int(plan["installment_count"] or 1),
+                        interval_days=int(plan["interval_days"] or 30),
+                        down_payment=int(plan["down_payment"] or 0),
+                        first_paid=bool(int(plan["first_installment_paid"] or 0)),
+                        slots=[
+                            {
+                                "slot_id": f"sup_{sr['id']}",
+                                "installment_number": int(sr["installment_no"]),
+                                "due_date": settlement_domain.format_gregorian_date_str(sr["due_date"] or ""),
+                                "due_amount": int(sr["due_amount"] or 0),
+                                "paid_amount": int(sr["paid_amount"] or 0),
+                                "remaining_amount": max(0, int(sr["due_amount"] or 0) - int(sr["paid_amount"] or 0)),
+                                "paid_at_utc": str(sr["paid_date"] or ""),
+                                "note": str(sr["notes"] or ""),
+                            }
+                            for sr in slots_rows
+                        ],
+                        plan_id=int(plan["id"]),
+                    ).to_dict()
+                )
+        else:
+            id_col = "service_record_id" if ref_type == "service" else "sale_id"
+            tbl = "service_records" if ref_type == "service" else "sales"
+            plan = conn.execute(
+                f"SELECT ip.* FROM installment_plans ip JOIN {tbl} t ON t.id = ip.{id_col} WHERE t.invoice_number=? ORDER BY ip.id DESC LIMIT 1",
+                (inv_no,),
+            ).fetchone()
+            if plan:
+                slots_rows = conn.execute(
+                    "SELECT * FROM installment_payments WHERE plan_id=? ORDER BY installment_no ASC",
+                    (int(plan["id"]),),
+                ).fetchall()
+                comps.append(
+                    settlement_domain.PaymentComponent(
+                        method=settlement_domain.METHOD_INSTALLMENT,
+                        amount=int(plan["total_bill"] or total_amt),
+                        paid_amount=int(plan["down_payment"] or 0) + sum(int(sr["paid_amount"] or 0) for sr in slots_rows),
+                        due_date=settlement_domain.format_gregorian_date_str(plan["start_due_date"] or ""),
+                        is_immediate=False,
+                        direction=direction,
+                        installment_count=int(plan["installment_count"] or 1),
+                        interval_days=int(plan["interval_days"] or 30),
+                        down_payment=int(plan["down_payment"] or 0),
+                        first_paid=bool(int(plan["first_installment_paid"] or 0)),
+                        slots=[
+                            {
+                                "slot_id": f"cust_{sr['id']}",
+                                "installment_number": int(sr["installment_no"]),
+                                "due_date": settlement_domain.format_gregorian_date_str(sr["due_date"] or ""),
+                                "due_amount": int(sr["due_amount"] or 0),
+                                "paid_amount": int(sr["paid_amount"] or 0),
+                                "remaining_amount": max(0, int(sr["due_amount"] or 0) - int(sr["paid_amount"] or 0)),
+                                "paid_at_utc": str(sr["paid_date"] or ""),
+                                "note": str(sr["notes"] or ""),
+                            }
+                            for sr in slots_rows
+                        ],
+                        plan_id=int(plan["id"]),
+                    ).to_dict()
+                )
+        if not comps and paid_amt > 0:
+            comps.append(
+                settlement_domain.PaymentComponent(
+                    method=settlement_domain.METHOD_CASH,
+                    amount=paid_amt,
+                    paid_amount=paid_amt,
+                    status="settled",
+                    is_immediate=True,
+                    direction=direction,
+                ).to_dict()
+            )
+        return comps, total_amt, direction
+
+    def _get_settlement_bundle_tx(
+        self,
+        conn,
+        ref_type: str,
+        invoice_number: str,
+        *,
+        eval_time: Any = None,
+    ) -> Dict[str, Any]:
+        inv_clean = str(invoice_number or "").strip()
+        row = conn.execute(
+            "SELECT * FROM settlement_bundles WHERE ref_type=? AND invoice_number=?",
+            (ref_type, inv_clean),
+        ).fetchone()
+        events = self._fetch_payment_events_tx(conn, ref_type, inv_clean)
+        if row:
+            try:
+                comps = json.loads(row["components_json"] or "[]")
+            except Exception:
+                comps = []
+            tot_amt = int(row["total_amount"] or 0)
+            direction = str(row["direction"] or settlement_domain.DIRECTION_RECEIVABLE)
+        else:
+            comps, tot_amt, direction = self._synthesize_legacy_components_for_invoice_tx(conn, ref_type, inv_clean)
+        ev = settlement_domain.evaluate_settlement(
+            tot_amt,
+            comps,
+            events if events else None,
+            eval_time=eval_time,
+            direction=direction,
+        )
+        return {
+            "ref_type": ref_type,
+            "invoice_number": inv_clean,
+            "direction": direction,
+            "total_amount": tot_amt,
+            "components": comps,
+            "events": events,
+            "evaluation": ev.to_dict(),
+        }
+
+    def get_settlement_bundle(
+        self,
+        ref_type: str,
+        invoice_number: str,
+        *,
+        eval_time: Any = None,
+    ) -> Dict[str, Any]:
+        with self.get_connection() as conn:
+            return self._get_settlement_bundle_tx(conn, ref_type, invoice_number, eval_time=eval_time)
+
+    def _sync_invoice_settlement_cache_tx(
+        self,
+        conn,
+        ref_type: str,
+        invoice_number: str,
+        *,
+        settled_paid: int,
+        total_amount: int,
+        progress_state: str,
+        payment_type: str = "",
+        subtype: str = "",
+        check_due_date: Optional[str] = None,
+        check_status: Optional[str] = None,
+        operator_name: str = "",
+    ) -> None:
+        """Synchronize derived settled_paid & progress_state back to invoice_headers and child rows."""
+        inv_clean = str(invoice_number or "").strip()
+        if not inv_clean:
+            return
+        mod_by = str(operator_name or "").strip()
+        mod_at = datetime_format.now_utc_iso()
+        eff_paid = max(0, min(int(total_amount or 0), int(settled_paid or 0)))
+
+        if ref_type == "batch":
+            rows = conn.execute(
+                """
+                SELECT id, initial_qty, unit_purchase_price, extra_cost_total, check_due_date, check_status, payment_type
+                FROM batches
+                WHERE purchase_invoice_code=? OR invoice_number=? OR batch_code=?
+                ORDER BY id ASC
+                """,
+                (inv_clean, inv_clean, inv_clean),
+            ).fetchall()
+            rem = eff_paid
+            for br in rows:
+                lbill = int(br["unit_purchase_price"] or 0) * int(br["initial_qty"] or 0) + int(br["extra_cost_total"] or 0)
+                l_paid = min(lbill, rem)
+                rem = max(0, rem - l_paid)
+                l_st = settlement_domain.normalize_settlement_status_label("", paid_amount=l_paid, total_amount=lbill)
+                if l_paid >= lbill and progress_state != settlement_domain.PROGRESS_SETTLED:
+                    l_st = settlement_domain.PROGRESS_SETTLED if lbill > 0 else progress_state
+                conn.execute(
+                    """
+                    UPDATE batches
+                    SET paid_amount=?, settlement_status=?,
+                        settlement_subtype=CASE WHEN ? <> '' THEN ? ELSE settlement_subtype END,
+                        check_due_date=COALESCE(?, check_due_date),
+                        check_status=COALESCE(?, check_status)
+                    WHERE id=?
+                    """,
+                    (
+                        l_paid,
+                        progress_state if len(rows) == 1 else l_st,
+                        subtype,
+                        subtype,
+                        check_due_date,
+                        check_status,
+                        int(br["id"]),
+                    ),
+                )
+        elif ref_type == "sale":
+            rows = conn.execute(
+                "SELECT id, total_amount FROM sales WHERE invoice_number=? ORDER BY id ASC",
+                (inv_clean,),
+            ).fetchall()
+            rem = eff_paid
+            for sr in rows:
+                ltot = int(sr["total_amount"] or 0)
+                l_paid = min(ltot, rem)
+                rem = max(0, rem - l_paid)
+                l_st = settlement_domain.normalize_settlement_status_label("", paid_amount=l_paid, total_amount=ltot)
+                conn.execute(
+                    """
+                    UPDATE sales
+                    SET paid_amount=?, settlement_status=?,
+                        settlement_subtype=CASE WHEN ? <> '' THEN ? ELSE settlement_subtype END,
+                        check_due_date=COALESCE(?, check_due_date),
+                        check_status=COALESCE(?, check_status)
+                    WHERE id=?
+                    """,
+                    (
+                        l_paid,
+                        progress_state if len(rows) == 1 else l_st,
+                        subtype,
+                        subtype,
+                        check_due_date,
+                        check_status,
+                        int(sr["id"]),
+                    ),
+                )
+        elif ref_type == "service":
+            rows = conn.execute(
+                "SELECT id, service_fee, COALESCE(extra_cost_share, side_cost, 0) AS extra_s FROM service_records WHERE invoice_number=? ORDER BY id ASC",
+                (inv_clean,),
+            ).fetchall()
+            rem = eff_paid
+            for srv in rows:
+                sfee = int(srv["service_fee"] or 0)
+                srv_extra = int(srv["extra_s"] or 0)
+                srv_bill = sfee + srv_extra
+                l_paid = min(srv_bill, rem)
+                rem = max(0, rem - l_paid)
+                l_st = settlement_domain.normalize_settlement_status_label("", paid_amount=l_paid, total_amount=srv_bill)
+                net_p = l_paid - srv_extra
+                conn.execute(
+                    """
+                    UPDATE service_records
+                    SET paid_amount=?, net_profit=?, settlement_status=?,
+                        settlement_subtype=CASE WHEN ? <> '' THEN ? ELSE settlement_subtype END,
+                        check_due_date=COALESCE(?, check_due_date),
+                        check_status=COALESCE(?, check_status)
+                    WHERE id=?
+                    """,
+                    (
+                        l_paid,
+                        net_p,
+                        progress_state if len(rows) == 1 else l_st,
+                        subtype,
+                        subtype,
+                        check_due_date,
+                        check_status,
+                        int(srv["id"]),
+                    ),
+                )
+
+        conn.execute(
+            """
+            UPDATE invoice_headers
+            SET paid_amount=?, settlement_status=?,
+                settlement_subtype=CASE WHEN ? <> '' THEN ? ELSE settlement_subtype END,
+                check_due_date=COALESCE(?, check_due_date),
+                check_status=COALESCE(?, check_status),
+                last_modified_by=?, last_modified_at=?
+            WHERE invoice_kind=? AND invoice_number=?
+            """,
+            (
+                eff_paid,
+                progress_state,
+                subtype,
+                subtype,
+                check_due_date,
+                check_status,
+                mod_by,
+                mod_at,
+                ref_type,
+                inv_clean,
+            ),
+        )
+
+    def _apply_invoice_obligation_adjustment_tx(
+        self,
+        conn,
+        *,
+        ref_type: str,
+        invoice_number: str,
+        delta_amount: int,
+        operator_name: str = "",
+    ) -> int:
+        """Apply an explicit settlement discount (<0) or surcharge (>0) to invoice obligation."""
+        inv_clean = str(invoice_number or "").strip()
+        delta = int(delta_amount or 0)
+        if not inv_clean or delta == 0:
+            bundle = self._get_settlement_bundle_tx(conn, ref_type, inv_clean)
+            return int(bundle.get("total_amount") or 0)
+        mod_by = str(operator_name or "").strip()
+        mod_at = datetime_format.now_utc_iso()
+        hdr = conn.execute(
+            "SELECT id, total_amount FROM invoice_headers WHERE invoice_kind=? AND invoice_number=?",
+            (ref_type, inv_clean),
+        ).fetchone()
+        if hdr:
+            new_tot = max(0, int(hdr["total_amount"] or 0) + delta)
+            conn.execute(
+                "UPDATE invoice_headers SET total_amount=?, last_modified_by=?, last_modified_at=? WHERE id=?",
+                (new_tot, mod_by, mod_at, int(hdr["id"])),
+            )
+        else:
+            bundle = self._get_settlement_bundle_tx(conn, ref_type, inv_clean)
+            new_tot = max(0, int(bundle.get("total_amount") or 0) + delta)
+        if ref_type == "sale":
+            sr = conn.execute(
+                "SELECT id, qty, total_amount, total_discount, unit_cost_price FROM sales WHERE invoice_number=? ORDER BY id DESC LIMIT 1",
+                (inv_clean,),
+            ).fetchone()
+            if sr:
+                line_new = max(0, int(sr["total_amount"] or 0) + delta)
+                disc_new = max(0, int(sr["total_discount"] or 0) + (-delta if delta < 0 else 0))
+                prof_new = line_new - (int(sr["unit_cost_price"] or 0) * max(1, int(sr["qty"] or 1)))
+                conn.execute(
+                    "UPDATE sales SET total_amount=?, total_discount=?, total_profit=? WHERE id=?",
+                    (line_new, disc_new, prof_new, int(sr["id"])),
+                )
+        elif ref_type == "service":
+            srv = conn.execute(
+                "SELECT id, service_fee, COALESCE(extra_cost_share, side_cost, 0) AS extra_s FROM service_records WHERE invoice_number=? ORDER BY id DESC LIMIT 1",
+                (inv_clean,),
+            ).fetchone()
+            if srv:
+                sf_new = max(0, int(srv["service_fee"] or 0) + delta)
+                conn.execute(
+                    "UPDATE service_records SET service_fee=? WHERE id=?",
+                    (sf_new, int(srv["id"])),
+                )
+        return new_tot
+
+    def _apply_components_and_bundle_tx(
+        self,
+        conn,
+        *,
+        ref_type: str,
+        primary_ref_id: int,
+        invoice_number: str,
+        party_id: Optional[int],
+        party_name: str,
+        party_phone: str,
+        total_amount: int,
+        doc_date: str,
+        direction: str,
+        settlement_components: Optional[Sequence[Dict[str, Any]]],
+        legacy_payment_type: str,
+        legacy_settled_paid: int,
+        legacy_progress_state: str,
+        legacy_check_due_date: str,
+        legacy_check_status: str,
+        legacy_installment_plan: Optional[Dict[str, Any]],
+        legacy_first_inst_paid_amt: int,
+        operator_name: str = "",
+        operator_id: Optional[int] = None,
+        allow_excess_credit: bool = False,
+        eval_time: Any = None,
+        notes: str = "",
+        settlement_adjustment: int = 0,
+    ) -> Tuple[settlement_domain.SettlementEvaluation, List[Dict[str, Any]], str, str, str, str, bool]:
+        """Materialize multi-component cash, scheduled cash, multiple cheques & installments atomically."""
+        is_purchase = ref_type == "batch"
+        inv_date_only = self._canon_greg(doc_date, conn=conn, default_today=True)
+        adj_delta = int(settlement_adjustment or 0)
+        adj_evts: List[Dict[str, Any]] = []
+        if adj_delta != 0:
+            total_amount = self._apply_invoice_obligation_adjustment_tx(
+                conn,
+                ref_type=ref_type,
+                invoice_number=invoice_number,
+                delta_amount=adj_delta,
+                operator_name=operator_name,
+            )
+            adj_evts.append(
+                settlement_domain.PaymentEvent(
+                    event_type=settlement_domain.EVENT_ADJUSTMENT,
+                    method=settlement_domain.METHOD_CASH,
+                    amount=abs(adj_delta),
+                    affects_settled=0,
+                    direction=direction,
+                    operator_id=operator_id,
+                    operator_name=operator_name,
+                    note=f"{'تخفیف' if adj_delta < 0 else 'تشدید'} تسویه سند {invoice_number}: {abs(adj_delta):,} ت",
+                ).to_dict()
+            )
+
+        if settlement_components is not None:
+            norm_comps, evts = settlement_domain.normalize_component_payload(
+                total_amount,
+                settlement_components,
+                direction=direction,
+                counterparty=party_name,
+                allow_excess_credit=allow_excess_credit,
+                allow_under_allocation=True,
+                operator_id=operator_id,
+                operator_name=operator_name,
+            )
+            created_inst_plan = False
+            for idx_c, comp in enumerate(norm_comps):
+                c_method = comp["method"]
+                if c_method == settlement_domain.METHOD_CHECK:
+                    c_due = self._canon_greg(
+                        str(comp.get("due_date") or legacy_check_due_date or inv_date_only),
+                        conn=conn,
+                        default_today=True,
+                    )
+                    comp["due_date"] = c_due
+                    c_st = settlement_domain.normalize_check_status_code(comp.get("status"))
+                    chk_id = self._record_check_tx(
+                        conn,
+                        direction=direction,
+                        ref_type=ref_type,
+                        ref_id=primary_ref_id,
+                        invoice_number=invoice_number,
+                        customer_id=party_id if not is_purchase else None,
+                        supplier_id=party_id if is_purchase else None,
+                        party_name=party_name,
+                        party_phone=party_phone,
+                        check_number=str(comp.get("reference") or ""),
+                        amount=int(comp["amount"]),
+                        due_date=c_due,
+                        status=c_st,
+                        cleared_date=inv_date_only if c_st == "cleared" else "",
+                        notes=str(comp.get("note") or notes or ""),
+                        operator_name=operator_name,
+                    )
+                    comp["check_id"] = chk_id
+                    for ev in evts:
+                        if ev.get("component_id") == comp.get("component_id"):
+                            ev["check_id"] = chk_id
+                elif c_method == settlement_domain.METHOD_INSTALLMENT and not created_inst_plan:
+                    financed_c = int(comp["amount"]) - int(comp.get("down_payment") or 0)
+                    if financed_c > 0 and party_id is not None:
+                        created_inst_plan = True
+                        if is_purchase:
+                            plan_res = self._create_supplier_installment_plan_tx(
+                                conn=conn,
+                                purchase_invoice_code=invoice_number,
+                                batch_id=primary_ref_id,
+                                supplier_id=int(party_id),
+                                total_bill=int(comp["amount"]),
+                                down_payment=int(comp.get("down_payment") or 0),
+                                count=int(comp.get("installment_count") or 1),
+                                start_due_date=str(comp.get("due_date") or inv_date_only),
+                                interval_days=int(comp.get("interval_days") or 30),
+                                notes=str(comp.get("note") or notes or ""),
+                                operator_name=operator_name,
+                                cal_type=self._active_datetime_prefs(conn=conn)[0],
+                                first_installment_paid=bool(comp.get("first_paid")),
+                                purchase_date=inv_date_only,
+                            )
+                        else:
+                            plan_res = self._create_installment_plan_tx(
+                                conn=conn,
+                                sale_id=primary_ref_id if ref_type == "sale" else None,
+                                service_record_id=primary_ref_id if ref_type == "service" else None,
+                                ref_type=ref_type,
+                                customer_id=int(party_id),
+                                total_bill=int(comp["amount"]),
+                                down_payment=int(comp.get("down_payment") or 0),
+                                count=int(comp.get("installment_count") or 1),
+                                start_due_date=str(comp.get("due_date") or inv_date_only),
+                                interval_days=int(comp.get("interval_days") or 30),
+                                notes=str(comp.get("note") or notes or ""),
+                                operator_name=operator_name,
+                                cal_type=self._active_datetime_prefs(conn=conn)[0],
+                                first_installment_paid=bool(comp.get("first_paid")),
+                                sale_date=inv_date_only,
+                            )
+                        comp["plan_id"] = int(plan_res.get("plan_id") or 0)
+            cash_in = sum(
+                int(c.get("paid_amount") or c["amount"])
+                for c in norm_comps
+                if c["method"] == settlement_domain.METHOD_CASH and c.get("status") == "settled"
+            )
+            inst_in = sum(
+                int(c.get("paid_amount") or 0)
+                for c in norm_comps
+                if c["method"] == settlement_domain.METHOD_INSTALLMENT
+            )
+            chk_in = sum(
+                int(c.get("paid_amount") or c["amount"])
+                for c in norm_comps
+                if c["method"] == settlement_domain.METHOD_CHECK and c.get("status") == "cleared"
+            )
+            for pay_val, pay_lbl in (
+                (cash_in, "دریافت/پرداخت نقدی هنگام ثبت سند"),
+                (inst_in, "پیش‌پرداخت / قسط اول هنگام ثبت سند"),
+                (chk_in, "وصول فوری چک هنگام ثبت سند"),
+            ):
+                if pay_val > 0:
+                    conn.execute(
+                        "INSERT INTO payments (ref_type, ref_id, amount, payment_date, notes) VALUES (?, ?, ?, ?, ?)",
+                        (ref_type, primary_ref_id, pay_val, inv_date_only, pay_lbl),
+                    )
+            ev_res = self._sync_settlement_bundle_tx(
+                conn,
+                ref_type=ref_type,
+                invoice_number=invoice_number,
+                direction=direction,
+                total_amount=total_amount,
+                components=norm_comps,
+                extra_events=evts + adj_evts,
+                operator_name=operator_name,
+                eval_time=eval_time,
+                party_id=party_id,
+                primary_ref_id=primary_ref_id,
+            )
+            methods = {c["method"] for c in norm_comps if not (c["method"] == "cash" and c.get("status") in ("cancelled", "failed"))}
+            if len(methods) > 1 or sum(1 for c in norm_comps if c["method"] == "cash" and not c.get("is_immediate")) > 1:
+                p_type = "mixed"
+            elif len(methods) == 1:
+                p_type = next(iter(methods))
+            else:
+                p_type = "cash"
+            check_comps = [c for c in norm_comps if c["method"] == settlement_domain.METHOD_CHECK]
+            inst_comps = [c for c in norm_comps if c["method"] == settlement_domain.METHOD_INSTALLMENT]
+            p_chk_due = str(check_comps[0].get("due_date") or "") if check_comps else ""
+            p_chk_st = str(check_comps[0].get("status") or "") if check_comps else ""
+            p_first_paid = any(bool(c.get("first_paid")) for c in inst_comps)
+            p_subtype = resolve_detailed_settlement_subtype(p_type, ev_res.progress_state, is_purchase=is_purchase)
+            return ev_res, norm_comps, ("cash" if p_type == "mixed" else p_type), p_subtype, p_chk_due, p_chk_st, p_first_paid
+
+        # Legacy compatibility path when caller omits settlement_components
+        synth_comps: List[Dict[str, Any]] = []
+        synth_evts: List[Dict[str, Any]] = []
+        if legacy_payment_type == "check":
+            c_st = settlement_domain.normalize_check_status_code(legacy_check_status)
+            cid = self._record_check_tx(
+                conn,
+                direction=direction,
+                ref_type=ref_type,
+                ref_id=primary_ref_id,
+                invoice_number=invoice_number,
+                customer_id=party_id if not is_purchase else None,
+                supplier_id=party_id if is_purchase else None,
+                party_name=party_name,
+                party_phone=party_phone,
+                amount=total_amount,
+                due_date=legacy_check_due_date,
+                status=c_st,
+                cleared_date=inv_date_only if c_st == "cleared" else "",
+                notes=notes,
+                operator_name=operator_name,
+            )
+            comp = settlement_domain.PaymentComponent(
+                method=settlement_domain.METHOD_CHECK,
+                amount=total_amount,
+                paid_amount=total_amount if c_st == "cleared" else 0,
+                due_date=settlement_domain.format_gregorian_date_str(legacy_check_due_date or inv_date_only),
+                status=c_st,
+                is_immediate=False,
+                counterparty=party_name,
+                direction=direction,
+                cleared_date=settlement_domain.format_gregorian_date_str(inv_date_only) if c_st == "cleared" else "",
+                note=notes,
+                check_id=cid,
+            ).to_dict()
+            synth_comps.append(comp)
+            synth_evts.append(
+                settlement_domain.PaymentEvent(
+                    component_id=comp["component_id"],
+                    event_type=settlement_domain.EVENT_PAYMENT if c_st == "cleared" else (settlement_domain.EVENT_BOUNCE if c_st == "bounced" else settlement_domain.EVENT_ALLOCATION),
+                    method=settlement_domain.METHOD_CHECK,
+                    amount=total_amount,
+                    affects_settled=1 if c_st == "cleared" else 0,
+                    direction=direction,
+                    due_date=comp["due_date"],
+                    operator_id=operator_id,
+                    operator_name=operator_name,
+                    note=notes,
+                    check_id=cid,
+                ).to_dict()
+            )
+        elif legacy_installment_plan:
+            down_p = max(0, int(legacy_settled_paid or 0) - int(legacy_first_inst_paid_amt or 0))
+            inst_start_canon = self._canon_greg(
+                str(legacy_installment_plan.get("start_due_date") or inv_date_only),
+                conn=conn,
+                default_today=True,
+            )
+            sched = settlement_domain.build_installment_schedule_exact(
+                total_amount,
+                int(legacy_installment_plan.get("count") or 4),
+                inst_start_canon,
+                int(legacy_installment_plan.get("interval_days") or 30),
+                down_payment=down_p,
+                first_paid=bool(legacy_installment_plan.get("first_installment_paid")),
+            )
+            comp = settlement_domain.PaymentComponent(
+                method=settlement_domain.METHOD_INSTALLMENT,
+                amount=total_amount,
+                paid_amount=int(legacy_settled_paid or 0),
+                due_date=sched["first_due_date"],
+                is_immediate=False,
+                direction=direction,
+                installment_count=sched["count"],
+                interval_days=sched["interval_days"],
+                down_payment=down_p,
+                first_paid=bool(legacy_installment_plan.get("first_installment_paid")),
+                slots=sched["slots"],
+                note=str(legacy_installment_plan.get("notes") or notes or ""),
+            ).to_dict()
+            synth_comps.append(comp)
+            if down_p > 0:
+                synth_evts.append(
+                    settlement_domain.PaymentEvent(
+                        component_id=comp["component_id"],
+                        event_type=settlement_domain.EVENT_PAYMENT,
+                        method=settlement_domain.METHOD_CASH,
+                        amount=down_p,
+                        affects_settled=1,
+                        direction=direction,
+                        operator_id=operator_id,
+                        operator_name=operator_name,
+                        reference="down_payment",
+                    ).to_dict()
+                )
+            if legacy_first_inst_paid_amt > 0:
+                synth_evts.append(
+                    settlement_domain.PaymentEvent(
+                        component_id=comp["component_id"],
+                        event_type=settlement_domain.EVENT_PAYMENT,
+                        method=settlement_domain.METHOD_INSTALLMENT,
+                        amount=int(legacy_first_inst_paid_amt),
+                        affects_settled=1,
+                        direction=direction,
+                        due_date=sched["first_due_date"],
+                        operator_id=operator_id,
+                        operator_name=operator_name,
+                        installment_slot_id=str(sched["slots"][0]["slot_id"]) if sched["slots"] else "",
+                    ).to_dict()
+                )
+        elif int(legacy_settled_paid or 0) > 0:
+            amt_c = int(legacy_settled_paid)
+            comp = settlement_domain.PaymentComponent(
+                method=settlement_domain.METHOD_CASH,
+                amount=amt_c,
+                paid_amount=amt_c,
+                status="settled",
+                is_immediate=True,
+                direction=direction,
+            ).to_dict()
+            synth_comps.append(comp)
+            synth_evts.append(
+                settlement_domain.PaymentEvent(
+                    component_id=comp["component_id"],
+                    event_type=settlement_domain.EVENT_PAYMENT,
+                    method=settlement_domain.METHOD_CASH,
+                    amount=amt_c,
+                    affects_settled=1,
+                    direction=direction,
+                    operator_id=operator_id,
+                    operator_name=operator_name,
+                    note=notes,
+                ).to_dict()
+            )
+        ev_res = self._sync_settlement_bundle_tx(
+            conn,
+            ref_type=ref_type,
+            invoice_number=invoice_number,
+            direction=direction,
+            total_amount=total_amount,
+            components=synth_comps,
+            extra_events=synth_evts + adj_evts,
+            operator_name=operator_name,
+            eval_time=eval_time,
+            party_id=party_id,
+            primary_ref_id=primary_ref_id,
+        )
+        p_subtype = resolve_detailed_settlement_subtype(
+            legacy_payment_type, ev_res.progress_state, is_purchase=is_purchase
+        )
+        return (
+            ev_res,
+            synth_comps,
+            legacy_payment_type,
+            p_subtype,
+            legacy_check_due_date,
+            legacy_check_status,
+            bool(legacy_installment_plan.get("first_installment_paid")) if legacy_installment_plan else False,
+        )
 
     @staticmethod
     def build_product_title(category, sub_category, brand, model):
@@ -2887,6 +4575,7 @@ class DatabaseManager:
         default_profit_pct=20.0,
         serial_number="",
     ):
+        self._require_perm_if_acting("products.create", "ثبت کالا")
         auto_name = (
             name.strip()
             if name and name.strip()
@@ -2947,6 +4636,7 @@ class DatabaseManager:
         serial_number="",
         expected_row_version=None,
     ):
+        self._require_perm_if_acting("products.edit", "ویرایش کالا")
         auto_name = (
             name.strip()
             if name and name.strip()
@@ -3110,7 +4800,9 @@ class DatabaseManager:
                 ).fetchone()
                 if target:
                     added = int(upgrade["added_cost_unit"] or 0)
-                    deducted = round_percentage_amount(added, target["profit_pct"] or 0)
+                    deducted = pricing_domain.round_percentage_amount(
+                        added, 100.0 + float(target["profit_pct"] or 0)
+                    )
                     conn.execute(
                         """UPDATE batches SET upgrade_cost_unit=MAX(0,upgrade_cost_unit-?),
                            unit_cost_price=MAX(0,unit_cost_price-?),
@@ -3140,7 +4832,10 @@ class DatabaseManager:
             params,
         ).fetchall()
         removed_batches = set(batch_ids)
-        touched_invoices = set()
+        sale_ids = [int(sale["id"]) for sale in rows]
+        touched_invoices = {str(sale["invoice_number"] or "").strip() for sale in rows if str(sale["invoice_number"] or "").strip()}
+        if sale_ids:
+            self._reanchor_before_delete_tx(conn, "sale", sale_ids, list(touched_invoices))
         for sale in rows:
             if sale["batch_id"] not in removed_batches:
                 conn.execute(
@@ -3156,16 +4851,8 @@ class DatabaseManager:
             conn.execute("DELETE FROM payments WHERE ref_type='sale' AND ref_id=?", (sale["id"],))
             conn.execute("DELETE FROM checks WHERE ref_type='sale' AND ref_id=?", (sale["id"],))
             conn.execute("DELETE FROM sales WHERE id=?", (sale["id"],))
-            if str(sale["invoice_number"] or "").strip():
-                touched_invoices.add(str(sale["invoice_number"]).strip())
         for inv_no in touched_invoices:
-            rem_cnt = conn.execute(
-                "SELECT COUNT(*) FROM sales WHERE invoice_number=?",
-                (inv_no,),
-            ).fetchone()[0]
-            if int(rem_cnt or 0) == 0:
-                conn.execute("DELETE FROM checks WHERE ref_type='sale' AND invoice_number=?", (inv_no,))
-                conn.execute("DELETE FROM invoice_headers WHERE invoice_kind='sale' AND invoice_number=?", (inv_no,))
+            self._sync_invoice_header_after_delete_tx(conn, "sale", inv_no)
 
     def _reanchor_before_delete_tx(self, conn, invoice_kind: str, deleted_ids: list[int], invoice_numbers: list[str]):
         """Re-anchor invoice-level checks/payments/installments to a surviving line when partially deleting a multi-item invoice."""
@@ -3238,7 +4925,7 @@ class DatabaseManager:
             return
         if invoice_kind == "batch":
             rows = conn.execute(
-                "SELECT id, initial_qty, unit_purchase_price, extra_cost_total, paid_amount FROM batches WHERE purchase_invoice_code=? OR invoice_number=? OR batch_code=?",
+                "SELECT id, supplier_id, initial_qty, unit_purchase_price, upgrade_cost_unit, profit_pct, suggested_sell_price, extra_cost_total, paid_amount FROM batches WHERE purchase_invoice_code=? OR invoice_number=? OR batch_code=?",
                 (inv_no, inv_no, inv_no),
             ).fetchall()
             if not rows:
@@ -3248,6 +4935,8 @@ class DatabaseManager:
                 )
                 conn.execute("DELETE FROM supplier_installment_plans WHERE purchase_invoice_code=?", (inv_no,))
                 conn.execute("DELETE FROM checks WHERE ref_type='batch' AND invoice_number=?", (inv_no,))
+                conn.execute("DELETE FROM settlement_bundles WHERE ref_type='batch' AND invoice_number=?", (inv_no,))
+                conn.execute("DELETE FROM payment_events WHERE ref_type='batch' AND invoice_number=?", (inv_no,))
                 conn.execute("DELETE FROM invoice_headers WHERE invoice_kind='batch' AND invoice_number=?", (inv_no,))
                 return
             hdr = conn.execute(
@@ -3259,23 +4948,68 @@ class DatabaseManager:
             base_sum = sum(int(r["unit_purchase_price"]) * int(r["initial_qty"]) for r in rows)
             paid_sum = sum(int(r["paid_amount"] or 0) for r in rows)
             tot_amt = base_sum + (hdr_extra if hdr_extra > 0 else sum(int(r["extra_cost_total"] or 0) for r in rows))
-            if hdr_extra > 0:
-                shares = allocate_extra_cost(hdr_extra, [int(r["unit_purchase_price"]) * int(r["initial_qty"]) for r in rows], hdr_mode)
+            if hdr_extra > 0 and hdr_mode != "separate":
+                shares = allocate_extra_cost(
+                    hdr_extra,
+                    [int(r["unit_purchase_price"]) * int(r["initial_qty"]) for r in rows],
+                    hdr_mode,
+                    quantities=[max(1, int(r["initial_qty"] or 1)) for r in rows],
+                )
                 for r, sh in zip(rows, shares):
+                    bid_i = int(r["id"])
                     upg_u = int(r["upgrade_cost_unit"] or 0) if "upgrade_cost_unit" in r.keys() else 0
                     u_c = int(r["unit_purchase_price"]) + round_integer_division(sh, int(r["initial_qty"])) + upg_u
-                    conn.execute("UPDATE batches SET extra_cost_total=?, unit_cost_price=? WHERE id=?", (sh, u_c, int(r["id"])))
+                    s_sell = int(r["suggested_sell_price"] or 0)
+                    new_pct = round(((s_sell - u_c) / u_c) * 100, 2) if u_c > 0 else float(r["profit_pct"] or 0.0)
+                    conn.execute(
+                        "UPDATE batches SET extra_cost_total=?, unit_cost_price=?, profit_pct=? WHERE id=?",
+                        (sh, u_c, new_pct, bid_i),
+                    )
+                    for sr in conn.execute("SELECT id, qty, actual_unit_price FROM sales WHERE batch_id=?", (bid_i,)).fetchall():
+                        u_prof = int(sr["actual_unit_price"]) - u_c
+                        conn.execute(
+                            "UPDATE sales SET unit_cost_price=?, unit_profit=?, total_profit=? WHERE id=?",
+                            (u_c, u_prof, u_prof * int(sr["qty"] or 1), int(sr["id"])),
+                        )
+            b_row = conn.execute(
+                "SELECT components_json, settled_paid FROM settlement_bundles WHERE ref_type='batch' AND invoice_number=?",
+                (inv_no,),
+            ).fetchone()
+            if b_row:
+                try:
+                    b_comps = json.loads(b_row["components_json"] or "[]")
+                except Exception:
+                    b_comps = []
+                b_paid = min(tot_amt, max(paid_sum, int(b_row["settled_paid"] or 0))) if hdr_mode == "separate" else paid_sum
+                ev_r = self._sync_settlement_bundle_tx(
+                    conn,
+                    ref_type="batch",
+                    invoice_number=inv_no,
+                    direction=settlement_domain.DIRECTION_PAYABLE,
+                    total_amount=tot_amt,
+                    components=b_comps,
+                    settled_paid_override=b_paid,
+                    party_id=rows[0]["supplier_id"],
+                    primary_ref_id=int(rows[0]["id"]),
+                )
+                hdr_st = ev_r.progress_state
+                hdr_paid_final = min(tot_amt, ev_r.settled_paid)
+            else:
+                hdr_paid_final = min(tot_amt, paid_sum)
+                hdr_st = settlement_domain.normalize_settlement_status_label("", paid_amount=hdr_paid_final, total_amount=tot_amt)
             conn.execute(
-                "UPDATE invoice_headers SET total_amount=?, paid_amount=?, item_count=? WHERE invoice_kind='batch' AND invoice_number=?",
-                (tot_amt, paid_sum, len(rows), inv_no),
+                "UPDATE invoice_headers SET total_amount=?, paid_amount=?, settlement_status=?, item_count=? WHERE invoice_kind='batch' AND invoice_number=?",
+                (tot_amt, hdr_paid_final, hdr_st, len(rows), inv_no),
             )
         elif invoice_kind == "sale":
             rows = conn.execute(
-                "SELECT id, total_amount, paid_amount, extra_cost_share FROM sales WHERE invoice_number=?",
+                "SELECT id, customer_id, qty, total_amount, paid_amount, extra_cost_share FROM sales WHERE invoice_number=?",
                 (inv_no,),
             ).fetchall()
             if not rows:
                 conn.execute("DELETE FROM checks WHERE ref_type='sale' AND invoice_number=?", (inv_no,))
+                conn.execute("DELETE FROM settlement_bundles WHERE ref_type='sale' AND invoice_number=?", (inv_no,))
+                conn.execute("DELETE FROM payment_events WHERE ref_type='sale' AND invoice_number=?", (inv_no,))
                 conn.execute("DELETE FROM invoice_headers WHERE invoice_kind='sale' AND invoice_number=?", (inv_no,))
                 return
             hdr = conn.execute(
@@ -3288,20 +5022,52 @@ class DatabaseManager:
             paid_sum = sum(int(r["paid_amount"] or 0) for r in rows)
             tot_amt = base_sum + hdr_extra
             if hdr_extra > 0:
-                shares = allocate_extra_cost(hdr_extra, [int(r["total_amount"] or 0) for r in rows], hdr_mode)
+                shares = allocate_extra_cost(
+                    hdr_extra,
+                    [int(r["total_amount"] or 0) for r in rows],
+                    hdr_mode,
+                    quantities=[max(1, int(r["qty"] or 1)) for r in rows],
+                )
                 for r, sh in zip(rows, shares):
                     conn.execute("UPDATE sales SET extra_cost_share=? WHERE id=?", (sh, int(r["id"])))
+            b_row = conn.execute(
+                "SELECT components_json, settled_paid FROM settlement_bundles WHERE ref_type='sale' AND invoice_number=?",
+                (inv_no,),
+            ).fetchone()
+            if b_row:
+                try:
+                    b_comps = json.loads(b_row["components_json"] or "[]")
+                except Exception:
+                    b_comps = []
+                ev_r = self._sync_settlement_bundle_tx(
+                    conn,
+                    ref_type="sale",
+                    invoice_number=inv_no,
+                    direction=settlement_domain.DIRECTION_RECEIVABLE,
+                    total_amount=tot_amt,
+                    components=b_comps,
+                    settled_paid_override=min(tot_amt, paid_sum),
+                    party_id=rows[0]["customer_id"],
+                    primary_ref_id=int(rows[0]["id"]),
+                )
+                hdr_st = ev_r.progress_state
+                hdr_paid_final = min(tot_amt, ev_r.settled_paid)
+            else:
+                hdr_paid_final = min(tot_amt, paid_sum)
+                hdr_st = settlement_domain.normalize_settlement_status_label("", paid_amount=hdr_paid_final, total_amount=tot_amt)
             conn.execute(
-                "UPDATE invoice_headers SET total_amount=?, paid_amount=?, item_count=? WHERE invoice_kind='sale' AND invoice_number=?",
-                (tot_amt, paid_sum, len(rows), inv_no),
+                "UPDATE invoice_headers SET total_amount=?, paid_amount=?, settlement_status=?, item_count=? WHERE invoice_kind='sale' AND invoice_number=?",
+                (tot_amt, hdr_paid_final, hdr_st, len(rows), inv_no),
             )
         elif invoice_kind == "service":
             rows = conn.execute(
-                "SELECT id, service_fee, paid_amount, extra_cost_share FROM service_records WHERE invoice_number=?",
+                "SELECT id, customer_id, qty, service_fee, paid_amount, extra_cost_share FROM service_records WHERE invoice_number=?",
                 (inv_no,),
             ).fetchall()
             if not rows:
                 conn.execute("DELETE FROM checks WHERE ref_type='service' AND invoice_number=?", (inv_no,))
+                conn.execute("DELETE FROM settlement_bundles WHERE ref_type='service' AND invoice_number=?", (inv_no,))
+                conn.execute("DELETE FROM payment_events WHERE ref_type='service' AND invoice_number=?", (inv_no,))
                 conn.execute("DELETE FROM invoice_headers WHERE invoice_kind='service' AND invoice_number=?", (inv_no,))
                 return
             hdr = conn.execute(
@@ -3312,14 +5078,45 @@ class DatabaseManager:
             hdr_mode = normalize_extra_cost_mode(hdr["extra_cost_mode"] if hdr else "proportional")
             base_sum = sum(int(r["service_fee"] or 0) for r in rows)
             paid_sum = sum(int(r["paid_amount"] or 0) for r in rows)
-            tot_amt = base_sum + hdr_extra
+            tot_amt = base_sum + (hdr_extra if hdr_extra > 0 else sum(int(r["extra_cost_share"] or 0) for r in rows))
             if hdr_extra > 0:
-                shares = allocate_extra_cost(hdr_extra, [int(r["service_fee"] or 0) for r in rows], hdr_mode)
+                shares = allocate_extra_cost(
+                    hdr_extra,
+                    [int(r["service_fee"] or 0) for r in rows],
+                    hdr_mode,
+                    quantities=[max(1, int(r["qty"] or 1)) for r in rows],
+                )
                 for r, sh in zip(rows, shares):
-                    conn.execute("UPDATE service_records SET extra_cost_share=? WHERE id=?", (sh, int(r["id"])))
+                    net_p = int(r["service_fee"] or 0) - sh
+                    conn.execute("UPDATE service_records SET extra_cost_share=?, net_profit=? WHERE id=?", (sh, net_p, int(r["id"])))
+            b_row = conn.execute(
+                "SELECT components_json, settled_paid FROM settlement_bundles WHERE ref_type='service' AND invoice_number=?",
+                (inv_no,),
+            ).fetchone()
+            if b_row:
+                try:
+                    b_comps = json.loads(b_row["components_json"] or "[]")
+                except Exception:
+                    b_comps = []
+                ev_r = self._sync_settlement_bundle_tx(
+                    conn,
+                    ref_type="service",
+                    invoice_number=inv_no,
+                    direction=settlement_domain.DIRECTION_RECEIVABLE,
+                    total_amount=tot_amt,
+                    components=b_comps,
+                    settled_paid_override=min(tot_amt, paid_sum),
+                    party_id=rows[0]["customer_id"],
+                    primary_ref_id=int(rows[0]["id"]),
+                )
+                hdr_st = ev_r.progress_state
+                hdr_paid_final = min(tot_amt, ev_r.settled_paid)
+            else:
+                hdr_paid_final = min(tot_amt, paid_sum)
+                hdr_st = settlement_domain.normalize_settlement_status_label("", paid_amount=hdr_paid_final, total_amount=tot_amt)
             conn.execute(
-                "UPDATE invoice_headers SET total_amount=?, paid_amount=?, item_count=? WHERE invoice_kind='service' AND invoice_number=?",
-                (tot_amt, paid_sum, len(rows), inv_no),
+                "UPDATE invoice_headers SET total_amount=?, paid_amount=?, settlement_status=?, item_count=? WHERE invoice_kind='service' AND invoice_number=?",
+                (tot_amt, hdr_paid_final, hdr_st, len(rows), inv_no),
             )
 
     def delete_full_invoice(self, invoice_kind: str, invoice_number: str) -> int:
@@ -3388,28 +5185,55 @@ class DatabaseManager:
             f"DELETE FROM checks WHERE ref_type='batch' AND ref_id IN ({marks})",
             batch_ids,
         )
+        affected_pfs = [
+            int(r["proforma_id"])
+            for r in conn.execute(
+                f"SELECT DISTINCT proforma_id FROM proforma_items WHERE batch_id IN ({marks})",
+                batch_ids,
+            ).fetchall()
+        ]
         conn.execute(f"DELETE FROM proforma_items WHERE batch_id IN ({marks})", batch_ids)
+        for pf_id in affected_pfs:
+            rem_sum = int(conn.execute("SELECT COALESCE(SUM(line_total), 0) FROM proforma_items WHERE proforma_id=?", (pf_id,)).fetchone()[0] or 0)
+            pf_row = conn.execute("SELECT extra_cost_total FROM proforma_invoices WHERE id=?", (pf_id,)).fetchone()
+            extra_pf = int(pf_row["extra_cost_total"] or 0) if pf_row else 0
+            conn.execute("UPDATE proforma_invoices SET total_amount=? WHERE id=?", (rem_sum + extra_pf, pf_id))
         conn.execute(f"DELETE FROM batches WHERE id IN ({marks})", batch_ids)
         for pcode in pinv_codes | inv_codes | batch_codes:
             self._sync_invoice_header_after_delete_tx(conn, "batch", pcode)
 
     def delete_product(self, prod_id, expected_row_version=None):
         """Hard-delete product history and dependent batches transactionally."""
+        self._require_perm_if_acting("products.delete", "حذف کالا")
         def _tx(conn):
             self._check_row_version(conn, "products", prod_id, expected_row_version, "کالا")
             batch_rows = conn.execute(
                 "SELECT id FROM batches WHERE product_id=?", (prod_id,)
             ).fetchall()
             batch_ids = [int(row["id"]) for row in batch_rows]
+            affected_pfs = [
+                int(r["proforma_id"])
+                for r in conn.execute(
+                    "SELECT DISTINCT proforma_id FROM proforma_items WHERE product_id=?",
+                    (prod_id,),
+                ).fetchall()
+            ]
             self._hard_delete_batches(conn, batch_ids)
             # Also remove any orphaned sale records created by older versions.
             self._delete_linked_sales(conn, product_id=prod_id)
+            conn.execute("DELETE FROM proforma_items WHERE product_id=?", (prod_id,))
+            for pf_id in affected_pfs:
+                rem_sum = int(conn.execute("SELECT COALESCE(SUM(line_total), 0) FROM proforma_items WHERE proforma_id=?", (pf_id,)).fetchone()[0] or 0)
+                pf_row = conn.execute("SELECT extra_cost_total FROM proforma_invoices WHERE id=?", (pf_id,)).fetchone()
+                extra_pf = int(pf_row["extra_cost_total"] or 0) if pf_row else 0
+                conn.execute("UPDATE proforma_invoices SET total_amount=? WHERE id=?", (rem_sum + extra_pf, pf_id))
             conn.execute("DELETE FROM products WHERE id=?", (prod_id,))
             self.log_audit(conn, "حذف کامل کالا", f"شناسه کالا: {prod_id}")
 
         self.run_write_transaction(_tx)
 
     def add_supplier(self, name, phone, address, notes=""):
+        self._require_perm_if_acting("suppliers.create", "ثبت تأمین‌کننده")
         def _tx(conn):
             conn.execute(
                 "INSERT INTO suppliers (name, phone, address, notes) VALUES (?, ?, ?, ?)",
@@ -3419,6 +5243,7 @@ class DatabaseManager:
         self.run_write_transaction(_tx)
 
     def update_supplier(self, sup_id, name, phone, address, notes="", expected_row_version=None):
+        self._require_perm_if_acting("suppliers.edit", "ویرایش تأمین‌کننده")
         def _tx(conn):
             self._check_row_version(conn, "suppliers", sup_id, expected_row_version, "تأمین‌کننده")
             conn.execute(
@@ -3430,6 +5255,7 @@ class DatabaseManager:
 
     def delete_supplier(self, sup_id, delete_related_data=False):
         """Remove a supplier while optionally retaining its purchase records and historical name."""
+        self._require_perm_if_acting("suppliers.delete", "حذف تأمین‌کننده")
         def _tx(conn):
             supplier = conn.execute(
                 "SELECT name FROM suppliers WHERE id=?", (sup_id,)
@@ -3470,6 +5296,7 @@ class DatabaseManager:
 
     def add_employee(self, name: str, role: str, phone: str = "", password: str = "", permissions: str = "", is_active: int = 1) -> int:
         """Insert a new employee record and return its row ID."""
+        self._require_perm_if_acting("employees.create", "ثبت کاربر")
         def _tx(conn):
             cur = conn.execute(
                 """
@@ -3484,24 +5311,69 @@ class DatabaseManager:
 
         return self.run_write_transaction(_tx)
 
+    def update_employee(
+        self,
+        emp_id: int,
+        name: str,
+        role: str,
+        phone: str = "",
+        permissions: str = "",
+        is_active: int = 1,
+        new_password_hash: Optional[str] = None,
+    ) -> None:
+        """Update employee profile atomically with RBAC and last-active-admin recovery checks."""
+        eid = self._batch_integer(emp_id, "شناسه کاربر", minimum=1)
+        self._require_perm_if_acting("employees.edit", "ویرایش کاربر")
+        def _tx(conn):
+            old = conn.execute("SELECT permissions FROM employees WHERE id=?", (eid,)).fetchone()
+            if not old:
+                raise ValueError("کاربر انتخاب‌شده یافت نشد.")
+            new_perm = str(permissions or "").strip()
+            if new_perm != str(old["permissions"] or "").strip():
+                self._require_perm_if_acting("employees.manage_access", "تغییر سطح دسترسی کاربر", conn=conn)
+            self._ensure_last_admin_safety(
+                conn,
+                updated_emp_id=eid,
+                new_permissions=new_perm,
+                new_is_active=int(is_active),
+            )
+            if new_password_hash is not None:
+                conn.execute(
+                    "UPDATE employees SET name=?, role=?, phone=?, password=?, permissions=?, is_active=? WHERE id=?",
+                    (name.strip(), role.strip(), phone.strip(), new_password_hash, new_perm, int(is_active), eid),
+                )
+            else:
+                conn.execute(
+                    "UPDATE employees SET name=?, role=?, phone=?, permissions=?, is_active=? WHERE id=?",
+                    (name.strip(), role.strip(), phone.strip(), new_perm, int(is_active), eid),
+                )
+            self.log_audit(conn, "ویرایش کاربر", f"شناسه: {eid} | نام: {name.strip()}")
+
+        self.run_write_transaction(_tx)
+
     def record_employee_login(self, employee_id: int, timestamp: str = None) -> None:
         """Record employee/user login timestamp without touching created_at or updated_at."""
         if not employee_id:
             return
-        now_ts = timestamp or time.strftime("%Y-%m-%d %H:%M:%S")
-        with self.get_connection() as conn:
+        now_ts = str(timestamp or "").strip() or datetime_format.now_utc_iso()
+        eid = int(employee_id)
+
+        def _tx(conn):
             conn.execute(
                 "UPDATE employees SET last_login_at = ? WHERE id = ?",
-                (now_ts, int(employee_id)),
+                (now_ts, eid),
             )
-            conn.commit()
+
+        self.run_write_transaction(_tx)
 
     record_user_login = record_employee_login
     add_user = add_employee
 
     def delete_employee_custom(self, emp_id: int, delete_related_data: bool = False):
         """Delete an employee; optionally remove all linked operations and reverse inventory effects."""
+        self._require_perm_if_acting("employees.delete", "حذف کاربر")
         def _tx(conn):
+            self._ensure_last_admin_safety(conn, excluding_emp_ids=(int(emp_id),))
             if delete_related_data:
                 owned_batches = conn.execute(
                     "SELECT id FROM batches WHERE buyer_employee_id=?", (emp_id,)
@@ -3512,10 +5384,22 @@ class DatabaseManager:
                 self._delete_linked_sales(conn, seller_id=emp_id)
                 # Also remove upgrades performed on batches that remain in inventory.
                 self._delete_linked_upgrades(conn, technician_id=emp_id)
-                conn.execute(
-                    "DELETE FROM service_records WHERE seller_employee_id=? OR technician_employee_id=?",
+                srv_rows = conn.execute(
+                    "SELECT id, invoice_number FROM service_records WHERE seller_employee_id=? OR technician_employee_id=?",
                     (emp_id, emp_id),
-                )
+                ).fetchall()
+                srv_ids = [int(r["id"]) for r in srv_rows]
+                srv_invs = {str(r["invoice_number"] or "").strip() for r in srv_rows if str(r["invoice_number"] or "").strip()}
+                if srv_ids:
+                    v_marks = ",".join("?" for _ in srv_ids)
+                    self._reanchor_before_delete_tx(conn, "service", srv_ids, list(srv_invs))
+                    conn.execute(f"DELETE FROM installment_payments WHERE plan_id IN (SELECT id FROM installment_plans WHERE service_record_id IN ({v_marks}))", srv_ids)
+                    conn.execute(f"DELETE FROM installment_plans WHERE service_record_id IN ({v_marks})", srv_ids)
+                    conn.execute(f"DELETE FROM payments WHERE ref_type='service' AND ref_id IN ({v_marks})", srv_ids)
+                    conn.execute(f"DELETE FROM checks WHERE ref_type='service' AND ref_id IN ({v_marks})", srv_ids)
+                    conn.execute(f"DELETE FROM service_records WHERE id IN ({v_marks})", srv_ids)
+                    for inv_no in srv_invs:
+                        self._sync_invoice_header_after_delete_tx(conn, "service", inv_no)
             else:
                 conn.execute(
                     "UPDATE batches SET buyer_employee_id=NULL WHERE buyer_employee_id=?",
@@ -3527,9 +5411,10 @@ class DatabaseManager:
                 )
                 conn.execute(
                     """UPDATE service_records
-                       SET seller_employee_id=NULL, technician_employee_id=NULL
+                       SET seller_employee_id = CASE WHEN seller_employee_id=? THEN NULL ELSE seller_employee_id END,
+                           technician_employee_id = CASE WHEN technician_employee_id=? THEN NULL ELSE technician_employee_id END
                        WHERE seller_employee_id=? OR technician_employee_id=?""",
-                    (emp_id, emp_id),
+                    (emp_id, emp_id, emp_id, emp_id),
                 )
                 conn.execute(
                     "UPDATE upgrades SET technician_id=NULL WHERE technician_id=?",
@@ -3566,11 +5451,8 @@ class DatabaseManager:
 
         if conn is not None:
             return resolve(conn)
-        with self.get_connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            supplier_id = resolve(connection)
-            connection.commit()
-            return supplier_id
+        self._require_perm_if_acting("suppliers.create", "ثبت خودکار تأمین‌کننده")
+        return self.run_write_transaction(resolve)
 
     # --- مدیریت محموله‌های خرید (Batches) ---
     @staticmethod
@@ -3632,10 +5514,10 @@ class DatabaseManager:
         if paid > total_bill:
             raise ValueError("مبلغ پرداخت‌شده نمی‌تواند از مبلغ کل محموله بیشتر باشد.")
         if paid >= total_bill:
-            return paid, "تسویه‌شده"
+            return paid, settlement_domain.PROGRESS_SETTLED
         if paid == 0:
-            return paid, "تسویه‌نشده"
-        return paid, "تسویه جزئی"
+            return paid, settlement_domain.PROGRESS_UNSETTLED
+        return paid, settlement_domain.PROGRESS_PARTIAL
 
     def add_batch(
         self,
@@ -3734,18 +5616,20 @@ class DatabaseManager:
             cal_type=cal_type,
         )
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.now_utc_iso()
         first_paid_flag = bool(first_installment_paid)
         first_paid_amt = int(schedule[0]["due_amount"]) if (first_paid_flag and schedule) else 0
-        paid_date_first = str(purchase_date or start_due_date or "").split(" ")[0].strip()
+        start_due_date = self._canon_greg(start_due_date, conn=conn, default_today=True)
+        paid_date_first = self._canon_greg(purchase_date or start_due_date, conn=conn, default_today=True)
         plan_status = "completed" if (first_paid_flag and len(schedule) == 1) else "active"
+        due_tz = self._active_timezone_name(conn=conn)
         cur = conn.execute(
             """
             INSERT INTO supplier_installment_plans (
                 purchase_invoice_code, batch_id, supplier_id, total_bill, down_payment,
                 financed_amount, installment_count, interval_days, start_due_date, status,
-                notes, last_modified_by, last_modified_at, first_installment_paid
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                notes, last_modified_by, last_modified_at, first_installment_paid, due_timezone
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 purchase_invoice_code,
@@ -3762,6 +5646,7 @@ class DatabaseManager:
                 mod_by,
                 mod_at,
                 1 if first_paid_flag else 0,
+                due_tz,
             ),
         )
         plan_id = int(cur.lastrowid)
@@ -3779,13 +5664,14 @@ class DatabaseManager:
                 "پرداخت قسط اول هنگام ثبت خرید" if is_first_paid else "",
                 mod_by,
                 mod_at,
+                due_tz,
             ))
         conn.executemany(
             """
             INSERT INTO supplier_installment_payments (
                 plan_id, installment_no, due_date, due_amount, paid_amount, paid_date,
-                status, notes, last_modified_by, last_modified_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                status, notes, last_modified_by, last_modified_at, due_timezone
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             rows_to_insert,
         )
@@ -3813,16 +5699,25 @@ class DatabaseManager:
         check_due_date="",
         check_status="pending",
         installment_plan=None,
+        settlement_components=None,
         extra_cost_total=None,
         extra_cost_mode="proportional",
         notes="",
         operator_name="",
+        operator_id=None,
+        allow_excess_credit=False,
+        eval_time=None,
         conflict_resolution=None,
         expected_existing_version=None,
         enforce_unique_invoice=True,
         return_invoice_number=True,
+        settlement_adjustment=0,
     ):
         """Atomically record a 1-item or multi-item purchase invoice grouped by PINV- code."""
+        if str(conflict_resolution or "").strip().lower() == "replace":
+            self._require_perm_if_acting("batches.edit", "ویرایش فاکتور خرید")
+        else:
+            self._require_perm_if_acting("batches.create", "ثبت خرید")
         if not items or not isinstance(items, (list, tuple)):
             raise ValueError("حداقل یک قلم کالا برای ثبت خرید لازم است.")
         supplier_id = self._batch_optional_id(supplier_id, "تأمین‌کننده")
@@ -3831,31 +5726,33 @@ class DatabaseManager:
         if not purchase_date:
             raise ValueError("تاریخ خرید وارد نشده است.")
         purchase_time_arg = str(purchase_time or "").strip()
-        if purchase_time_arg and " " not in purchase_date:
+        if purchase_time_arg and " " not in purchase_date and "T" not in purchase_date:
             purchase_date = f"{purchase_date} {purchase_time_arg}"
-        purchase_payment_date = purchase_date.split(" ", 1)[0].strip()
+        purchase_date = self._canon_utc(purchase_date)
+        purchase_payment_date = self._canon_greg(purchase_date, default_today=True)
         invoice_number = str(invoice_number or "").strip()
         p_inv_input = str(purchase_invoice_code or "").strip()
         clean_subtype = str(settlement_subtype or "").strip()
         resolved_payment_type = str(payment_type or "cash").strip().lower()
-        if installment_plan:
+        if settlement_components is not None:
+            comp_methods = {str(c.get("method") or "cash").strip().lower() for c in settlement_components if isinstance(c, dict) and int(c.get("amount") or 0) > 0}
+            if len(comp_methods) == 1:
+                resolved_payment_type = next(iter(comp_methods))
+            elif len(comp_methods) > 1:
+                resolved_payment_type = "mixed"
+        elif installment_plan:
             resolved_payment_type = "installment"
         elif clean_subtype == "تسویه چکی":
             resolved_payment_type = "check"
         elif resolved_payment_type not in ("cash", "check", "installment", "partial"):
             resolved_payment_type = "cash"
-        if str(settlement_status or "").strip() == "تسویه‌شده" and resolved_payment_type == "cash" and clean_subtype not in ("تسویه نقدی", "تسویه چکی", ""):
-            clean_subtype = "تسویه نقدی"
-        if resolved_payment_type != "check" and clean_subtype == "تسویه چکی":
-            clean_subtype = ""
-        clean_chk_due = str(check_due_date or "").strip() if resolved_payment_type == "check" else ""
+        clean_chk_due = self._canon_greg(check_due_date) if resolved_payment_type == "check" else ""
         clean_chk_status = (
-            ("cleared" if str(check_status or "").strip().lower() in ("cleared", "وصول شده", "وصول‌شده")
-             else ("bounced" if str(check_status or "").strip().lower() in ("bounced", "برگشتی", "برگشت خورده") else "pending"))
+            settlement_domain.normalize_check_status_code(check_status)
             if resolved_payment_type == "check" else ""
         )
         first_inst_paid = False
-        if installment_plan:
+        if settlement_components is None and installment_plan:
             down_p = self._batch_integer(
                 installment_plan.get("down_payment", paid_amount),
                 "پیش‌پرداخت",
@@ -3870,9 +5767,10 @@ class DatabaseManager:
                 "فاصله اقساط (روز)",
                 minimum=1,
             )
-            inst_start_due = str(
-                installment_plan.get("start_due_date") or purchase_payment_date
-            ).strip()
+            inst_start_due = self._canon_greg(
+                installment_plan.get("start_due_date") or purchase_payment_date,
+                default_today=True,
+            )
             if not inst_start_due:
                 raise ValueError("تاریخ سررسید قسط اول مشخص نشده است.")
             first_inst_paid = bool(installment_plan.get("first_installment_paid", False))
@@ -3890,14 +5788,31 @@ class DatabaseManager:
             pid = self._batch_integer(raw_item.get("product_id"), "کالا", minimum=1)
             iqty = self._batch_integer(raw_item.get("initial_qty"), "تعداد خرید", minimum=1)
             u_buy = self._batch_integer(raw_item.get("unit_purchase_price"), "قیمت خرید واحد")
+            ref_buy = self._batch_integer(raw_item.get("reference_unit_purchase_price", u_buy), "قیمت خرید مرجع واحد")
+            var_choice_b = str(raw_item.get("variance_choice") or "").strip()
+            lp_b = pricing_domain.compute_line_pricing(
+                ref_buy, u_buy, iqty, variance_choice=var_choice_b, context=pricing_domain.CONTEXT_PURCHASE
+            )
+            eff_buy_u = u_buy if lp_b["line_total"] == (u_buy * iqty) else ref_buy
             s_sell = self._batch_integer(raw_item.get("suggested_sell_price"), "قیمت فروش پیشنهادی")
-            raw_validated.append((raw_item, pid, iqty, u_buy, s_sell))
-            weights.append(iqty * u_buy)
+            raw_validated.append((raw_item, pid, iqty, eff_buy_u, s_sell))
+            weights.append(iqty * eff_buy_u)
 
         alloc_shares = (
-            allocate_extra_cost(hdr_extra_cost, weights, resolved_extra_mode)
-            if extra_cost_total is not None
-            else [self._batch_integer(r[0].get("extra_cost_total", 0), "هزینه جانبی کل") for r in raw_validated]
+            allocate_extra_cost(
+                hdr_extra_cost,
+                weights,
+                resolved_extra_mode,
+                quantities=[r[2] for r in raw_validated],
+            )
+            if (extra_cost_total is not None and hdr_extra_cost > 0)
+            else [
+                self._batch_integer(
+                    r[0].get("item_extra_cost", r[0].get("extra_cost_total", 0)),
+                    "هزینه جانبی ردیف",
+                )
+                for r in raw_validated
+            ]
         )
 
         prepared_items = []
@@ -3925,31 +5840,43 @@ class DatabaseManager:
             })
         if extra_cost_total is not None and hdr_extra_cost > 0 and resolved_extra_mode == "separate":
             total_invoice_bill = self._sqlite_integer(total_invoice_bill + hdr_extra_cost, "جمع کل فاکتور خرید با هزینه جانبی")
+        elif extra_cost_total is None or hdr_extra_cost == 0:
+            hdr_extra_cost = sum(int(pi["extra_cost_total"]) for pi in prepared_items)
 
-        if resolved_payment_type == "check" and not clean_chk_due:
+        if settlement_components is None and resolved_payment_type == "check" and not clean_chk_due:
             raise ValueError("برای تسویه چکی، تاریخ سررسید چک باید مشخص شود.")
 
         req_status = normalize_settlement_status_label(settlement_status) if settlement_status is not None else None
-        if installment_plan:
+        if settlement_components is not None:
+            total_paid_val = 0
+            inv_status = settlement_domain.PROGRESS_UNSETTLED
+        elif installment_plan:
             total_paid_val = self._batch_integer(paid_amount, "پیش‌پرداخت")
             if total_paid_val > total_invoice_bill:
                 raise ValueError("پیش‌پرداخت نمی‌تواند از مبلغ کل فاکتور خرید بیشتر باشد.")
-            if total_invoice_bill - total_paid_val <= 0 and req_status != "تسویه‌شده":
+            if total_invoice_bill - total_paid_val <= 0 and req_status != settlement_domain.PROGRESS_SETTLED:
                 raise ValueError("برای خرید اقساطی باید مبلغی پس از پیش‌پرداخت باقی بماند.")
-            inv_status = "تسویه‌شده" if (req_status == "تسویه‌شده" or total_paid_val >= total_invoice_bill) else "تسویه جزئی"
-        elif req_status == "تسویه‌شده":
-            inv_status = "تسویه‌شده"
+            inv_status = (
+                settlement_domain.PROGRESS_SETTLED if total_paid_val >= total_invoice_bill
+                else (settlement_domain.PROGRESS_PARTIAL if total_paid_val > 0 else settlement_domain.PROGRESS_UNSETTLED)
+            )
+        elif resolved_payment_type == "check":
+            if clean_chk_status == "cleared":
+                total_paid_val = total_invoice_bill
+                inv_status = settlement_domain.PROGRESS_SETTLED
+            else:
+                total_paid_val = 0
+                inv_status = settlement_domain.PROGRESS_UNSETTLED
+        elif req_status == settlement_domain.PROGRESS_SETTLED:
+            inv_status = settlement_domain.PROGRESS_SETTLED
             p_raw = self._batch_integer(paid_amount, "مبلغ پرداخت‌شده")
             total_paid_val = p_raw if p_raw > 0 else total_invoice_bill
-        elif req_status == "تسویه جزئی":
-            inv_status = "تسویه جزئی"
+        elif req_status == settlement_domain.PROGRESS_PARTIAL:
+            inv_status = settlement_domain.PROGRESS_PARTIAL
             total_paid_val = min(total_invoice_bill, self._batch_integer(paid_amount, "مبلغ پرداخت‌شده"))
-        elif req_status == "تسویه‌نشده":
-            inv_status = "تسویه‌نشده"
+        elif req_status == settlement_domain.PROGRESS_UNSETTLED:
+            inv_status = settlement_domain.PROGRESS_UNSETTLED
             total_paid_val = 0
-        elif resolved_payment_type == "check":
-            total_paid_val = total_invoice_bill
-            inv_status = "تسویه‌شده"
         else:
             total_paid_val, inv_status = self._purchase_settlement(total_invoice_bill, paid_amount)
         if resolved_payment_type == "partial":
@@ -3991,7 +5918,11 @@ class DatabaseManager:
 
             if supplier_id is None and str(supplier_name or "").strip():
                 supplier_id = self.get_or_create_supplier(supplier_name, conn=conn)
-            if installment_plan and supplier_id is None:
+            has_inst_comp = bool(
+                settlement_components
+                and any(isinstance(c, dict) and str(c.get("method") or "").strip().lower() == "installment" and int(c.get("amount") or 0) > 0 for c in settlement_components)
+            )
+            if (installment_plan or has_inst_comp) and supplier_id is None:
                 raise ValueError("برای خرید اقساطی، انتخاب یا ثبت تأمین‌کننده الزامی است.")
             supplier_row = conn.execute(
                 "SELECT name, phone FROM suppliers WHERE id=?", (supplier_id,)
@@ -4026,7 +5957,7 @@ class DatabaseManager:
                 while bcode in allocated_batch_codes or conn.execute("SELECT 1 FROM batches WHERE batch_code=? LIMIT 1", (bcode,)).fetchone():
                     bcode = self._next_available_invoice_code(conn, "batch", "batch_code", "PINV-", 1001)
 
-                cursor = conn.execute(
+                conn.execute(
                     """
                     INSERT INTO batches (
                         batch_code, product_id, supplier_id, buyer_employee_id, invoice_number,
@@ -4045,16 +5976,17 @@ class DatabaseManager:
                         inv_status, 0, item["serial_numbers"], item["initial_specs"], item["initial_specs"],
                         item["notes"], supplier_snapshot, item["color_json"],
                         clean_subtype, clean_chk_due, clean_chk_status,
-                        p_inv_input, resolved_payment_type,
+                        p_inv_input, "cash" if resolved_payment_type == "mixed" else resolved_payment_type,
                     ),
                 )
-                bid = int(cursor.lastrowid)
+                bid = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
                 allocated_batch_codes.append(bcode)
                 inserted_batches.append({"id": bid, "line_bill": item["line_bill"]})
 
             first_batch_id = inserted_batches[0]["id"]
+            hdr_inv_no = p_inv_input
             first_inst_paid_amt = 0
-            if installment_plan and (total_invoice_bill - total_paid_val > 0):
+            if settlement_components is None and installment_plan and (total_invoice_bill - total_paid_val > 0):
                 plan_res = self._create_supplier_installment_plan_tx(
                     conn=conn,
                     purchase_invoice_code=p_inv_input,
@@ -4073,53 +6005,58 @@ class DatabaseManager:
                 )
                 first_inst_paid_amt = int(plan_res.get("first_paid_amount") or 0)
 
-            if inv_status == "تسویه‌شده":
-                final_paid_total = total_paid_val + first_inst_paid_amt
-            else:
-                final_paid_total = min(total_invoice_bill, total_paid_val + first_inst_paid_amt)
-            if req_status == "تسویه‌شده":
-                final_status = "تسویه‌شده"
-            elif req_status == "تسویه جزئی":
-                final_status = "تسویه جزئی"
-            elif req_status == "تسویه‌نشده":
-                final_status = "تسویه‌نشده"
-            elif resolved_payment_type == "check":
-                final_status = "تسویه‌شده"
-            elif installment_plan:
-                final_status = (
-                    "تسویه‌شده" if final_paid_total >= total_invoice_bill else "تسویه جزئی"
-                )
-            else:
-                final_status = inv_status
+            legacy_settled = min(total_invoice_bill, total_paid_val + first_inst_paid_amt) if not allow_excess_credit else (total_paid_val + first_inst_paid_amt)
+            ev_res, _norm_comps, eff_ptype_db, eff_subtype_db, eff_chk_due_db, eff_chk_st_db, eff_first_inst_db = self._apply_components_and_bundle_tx(
+                conn,
+                ref_type="batch",
+                primary_ref_id=first_batch_id,
+                invoice_number=hdr_inv_no,
+                party_id=supplier_id,
+                party_name=supplier_snapshot,
+                party_phone=supplier_phone,
+                total_amount=total_invoice_bill,
+                doc_date=purchase_payment_date,
+                direction=settlement_domain.DIRECTION_PAYABLE,
+                settlement_components=settlement_components,
+                legacy_payment_type=resolved_payment_type,
+                legacy_settled_paid=legacy_settled,
+                legacy_progress_state=inv_status,
+                legacy_check_due_date=clean_chk_due,
+                legacy_check_status=clean_chk_status,
+                legacy_installment_plan=installment_plan,
+                legacy_first_inst_paid_amt=first_inst_paid_amt,
+                operator_name=operator_name,
+                operator_id=operator_id or buyer_employee_id,
+                allow_excess_credit=allow_excess_credit,
+                eval_time=eval_time,
+                notes=str(notes or "").strip(),
+                settlement_adjustment=settlement_adjustment,
+            )
+            final_paid_total = min(ev_res.total_amount, ev_res.settled_paid)
+            final_status = ev_res.progress_state
 
             rem_paid = final_paid_total
-            for idx, brow in enumerate(inserted_batches):
-                if final_status == "تسویه‌شده":
-                    if idx == len(inserted_batches) - 1:
-                        line_paid = rem_paid
-                        rem_paid = 0
-                    else:
-                        line_paid = min(brow["line_bill"], rem_paid)
-                        rem_paid = max(0, rem_paid - line_paid)
-                    line_status = "تسویه‌شده"
-                elif final_paid_total >= total_invoice_bill and final_status != "تسویه جزئی":
-                    line_paid = brow["line_bill"]
-                    line_status = "تسویه‌شده"
-                elif final_paid_total == 0:
-                    line_paid = 0
-                    line_status = "تسویه جزئی" if (installment_plan or final_status == "تسویه جزئی") else "تسویه‌نشده"
-                else:
-                    line_paid = min(brow["line_bill"], rem_paid)
-                    rem_paid = max(0, rem_paid - line_paid)
-                    line_status = (
-                        "تسویه‌شده" if line_paid >= brow["line_bill"]
-                        else ("تسویه جزئی" if (installment_plan or line_paid > 0) else "تسویه‌نشده")
-                    )
-                conn.execute(
-                    "UPDATE batches SET paid_amount=?, settlement_status=? WHERE id=?",
-                    (line_paid, line_status, brow["id"]),
+            for brow in inserted_batches:
+                line_paid = min(brow["line_bill"], rem_paid)
+                rem_paid = max(0, rem_paid - line_paid)
+                line_status = (
+                    final_status if len(inserted_batches) == 1
+                    else settlement_domain.normalize_settlement_status_label("", paid_amount=line_paid, total_amount=brow["line_bill"])
                 )
-                if line_paid > 0 and resolved_payment_type != "check":
+                conn.execute(
+                    """
+                    UPDATE batches
+                    SET paid_amount=?, settlement_status=?, settlement_subtype=?,
+                        check_due_date=?, check_status=?, payment_type=?
+                    WHERE id=?
+                    """,
+                    (
+                        line_paid, line_status, eff_subtype_db, eff_chk_due_db,
+                        eff_chk_st_db, eff_ptype_db if eff_ptype_db in ("cash", "check", "installment", "partial") else "cash",
+                        brow["id"],
+                    ),
+                )
+                if settlement_components is None and line_paid > 0 and resolved_payment_type != "check":
                     note_txt = (
                         "پیش‌پرداخت / قسط اول خرید اقساطی" if installment_plan
                         else "پرداخت اولیه هنگام ثبت خرید"
@@ -4132,25 +6069,6 @@ class DatabaseManager:
                         (brow["id"], line_paid, purchase_payment_date, note_txt),
                     )
 
-            hdr_inv_no = p_inv_input if (explicit_pinv or not invoice_number) else invoice_number
-            if resolved_payment_type == "check" and first_batch_id is not None:
-                self._record_check_tx(
-                    conn,
-                    direction="payable",
-                    ref_type="batch",
-                    ref_id=first_batch_id,
-                    invoice_number=hdr_inv_no,
-                    supplier_id=supplier_id,
-                    party_name=supplier_snapshot,
-                    party_phone=supplier_phone,
-                    amount=total_invoice_bill,
-                    due_date=clean_chk_due,
-                    status=clean_chk_status or "pending",
-                    cleared_date=purchase_payment_date if clean_chk_status == "cleared" else "",
-                    notes=str(notes or "").strip(),
-                    operator_name=operator_name,
-                )
-
             self._upsert_invoice_header_tx(
                 conn,
                 invoice_kind="batch",
@@ -4162,10 +6080,10 @@ class DatabaseManager:
                 total_amount=total_invoice_bill,
                 paid_amount=final_paid_total,
                 settlement_status=final_status,
-                settlement_subtype=clean_subtype,
-                check_due_date=clean_chk_due,
-                check_status=clean_chk_status,
-                first_installment_paid=first_inst_paid,
+                settlement_subtype=eff_subtype_db,
+                check_due_date=eff_chk_due_db,
+                check_status=eff_chk_st_db,
+                first_installment_paid=eff_first_inst_db,
                 item_count=len(prepared_items),
                 invoice_datetime=purchase_date,
                 notes=str(notes or "").strip(),
@@ -4276,6 +6194,14 @@ class DatabaseManager:
                 if hdr and "extra_cost_mode" in hdr.keys()
                 else ("separate" if hdr_extra > 0 and sum_item_extra == 0 else "proportional")
             )
+            bundle = self._get_settlement_bundle_tx(conn, "batch", hdr_key)
+            checks_list = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM checks WHERE ref_type='batch' AND invoice_number IN (?, ?, ?) ORDER BY id ASC",
+                    (hdr_key, inv_no, str(first["batch_code"])),
+                ).fetchall()
+            ]
             return {
                 "purchase_invoice_code": pinv or str(first["batch_code"]),
                 "invoice_number": inv_no,
@@ -4293,6 +6219,8 @@ class DatabaseManager:
                 "check_due_date": str(hdr["check_due_date"] if hdr else first.get("check_due_date") or ""),
                 "check_status": str(hdr["check_status"] if hdr else first.get("check_status") or ""),
                 "installment_plan": dict(plan) if plan else None,
+                "settlement_bundle": bundle,
+                "checks": checks_list,
                 "notes": str(hdr["notes"] if hdr else first.get("notes") or ""),
                 "row_version": int(hdr["row_version"]) if hdr else int(first.get("row_version") or 1),
                 "items": item_dicts,
@@ -4316,11 +6244,16 @@ class DatabaseManager:
         check_due_date="",
         check_status="pending",
         installment_plan=None,
+        settlement_components=None,
         extra_cost_total=0,
         extra_cost_mode="proportional",
         notes="",
         operator_name="",
+        operator_id=None,
+        allow_excess_credit=False,
+        eval_time=None,
         expected_existing_version=None,
+        settlement_adjustment=0,
     ) -> str:
         """Atomically update an entire multi-item purchase invoice with OCC."""
         pinv = str(purchase_invoice_code or "").strip()
@@ -4342,14 +6275,19 @@ class DatabaseManager:
             check_due_date=check_due_date,
             check_status=check_status,
             installment_plan=installment_plan,
+            settlement_components=settlement_components,
             extra_cost_total=extra_cost_total,
             extra_cost_mode=extra_cost_mode,
             notes=notes,
             operator_name=operator_name,
+            operator_id=operator_id,
+            allow_excess_credit=allow_excess_credit,
+            eval_time=eval_time,
             conflict_resolution="replace",
             expected_existing_version=expected_existing_version,
             enforce_unique_invoice=True,
             return_invoice_number=True,
+            settlement_adjustment=settlement_adjustment,
         )
 
     def recalculate_purchase_extra_cost(
@@ -4362,6 +6300,7 @@ class DatabaseManager:
         expected_existing_version=None,
     ) -> dict:
         """Recalculate incidental cost allocation, unit costs, suggested sell prices, and linked sales profits on an existing purchase invoice."""
+        self._require_perm_if_acting("batches.edit", "محاسبه مجدد هزینه جانبی خرید")
         pinv = str(purchase_invoice_code or "").strip()
         if not pinv:
             raise ValueError("شناسه فاکتور خرید برای محاسبه مجدد مشخص نشده است.")
@@ -4374,7 +6313,7 @@ class DatabaseManager:
                     conn, "batch", pinv, expected_existing_version, "فاکتور خرید"
                 )
             rows = conn.execute(
-                """SELECT id, initial_qty, unit_purchase_price, upgrade_cost_unit, profit_pct,
+                """SELECT id, supplier_id, initial_qty, unit_purchase_price, upgrade_cost_unit, profit_pct,
                           suggested_sell_price, paid_amount
                    FROM batches
                    WHERE purchase_invoice_code=? OR invoice_number=? OR batch_code=?
@@ -4384,7 +6323,8 @@ class DatabaseManager:
             if not rows:
                 return {"updated_batches": 0, "updated_sales": 0}
             weights = [int(r["unit_purchase_price"]) * int(r["initial_qty"]) for r in rows]
-            shares = allocate_extra_cost(hdr_extra, weights, mode)
+            qtys = [max(1, int(r["initial_qty"] or 1)) for r in rows]
+            shares = allocate_extra_cost(hdr_extra, weights, mode, quantities=qtys)
             base_sum = sum(weights)
             tot_bill = base_sum + hdr_extra
             paid_sum = sum(int(r["paid_amount"] or 0) for r in rows)
@@ -4399,7 +6339,7 @@ class DatabaseManager:
                 old_pct = float(r["profit_pct"] or 0.0)
                 if preserve_margin:
                     s_sell = self._batch_integer(
-                        round_percentage_amount(u_cost, 100.0 + old_pct),
+                        pricing_domain.round_percentage_amount(u_cost, 100.0 + old_pct),
                         "قیمت فروش پیشنهادی",
                     )
                     new_pct = round(((s_sell - u_cost) / u_cost) * 100, 2) if u_cost > 0 else old_pct
@@ -4430,6 +6370,48 @@ class DatabaseManager:
                    WHERE invoice_kind='batch' AND invoice_number=?""",
                 (hdr_extra, mode, tot_bill, paid_sum, pinv),
             )
+            b_exist = conn.execute(
+                "SELECT components_json, settled_paid FROM settlement_bundles WHERE ref_type='batch' AND invoice_number=?",
+                (pinv,),
+            ).fetchone()
+            if b_exist:
+                try:
+                    comps_b = json.loads(b_exist["components_json"] or "[]")
+                except Exception:
+                    comps_b = []
+                ev_b = self._sync_settlement_bundle_tx(
+                    conn,
+                    ref_type="batch",
+                    invoice_number=pinv,
+                    direction=settlement_domain.DIRECTION_PAYABLE,
+                    total_amount=tot_bill,
+                    components=comps_b,
+                    settled_paid_override=int(b_exist["settled_paid"] or paid_sum),
+                    party_id=rows[0]["supplier_id"],
+                    primary_ref_id=int(rows[0]["id"]),
+                )
+                self._sync_invoice_settlement_cache_tx(
+                    conn,
+                    "batch",
+                    pinv,
+                    settled_paid=ev_b.settled_paid,
+                    total_amount=tot_bill,
+                    progress_state=ev_b.progress_state,
+                )
+            else:
+                st_no_b = settlement_domain.normalize_settlement_status_label("", paid_amount=paid_sum, total_amount=tot_bill)
+                conn.execute(
+                    "UPDATE invoice_headers SET settlement_status=? WHERE invoice_kind='batch' AND invoice_number=?",
+                    (st_no_b, pinv),
+                )
+                rem_p_no_b = paid_sum
+                for r in rows:
+                    iq = max(1, int(r["initial_qty"] or 1))
+                    row_b = int(r["unit_purchase_price"] or 0) * iq + (0 if mode == "separate" else int(shares[rows.index(r)] or 0))
+                    lp = min(row_b, rem_p_no_b)
+                    rem_p_no_b = max(0, rem_p_no_b - lp)
+                    lst = st_no_b if len(rows) == 1 else settlement_domain.normalize_settlement_status_label("", paid_amount=lp, total_amount=row_b)
+                    conn.execute("UPDATE batches SET paid_amount=?, settlement_status=? WHERE id=?", (lp, lst, int(r["id"])))
             self.log_audit(
                 conn,
                 "محاسبه مجدد هزینه جانبی خرید",
@@ -4463,6 +6445,7 @@ class DatabaseManager:
         expected_row_version=None,
     ):
         """Update a shipment under a write lock while preserving sold/returned stock."""
+        self._require_perm_if_acting("batches.edit", "ویرایش محموله")
         batch_id = self._batch_integer(batch_id, "شناسه محموله", minimum=1)
         supplier_id = self._batch_optional_id(supplier_id, "تأمین‌کننده")
         buyer_employee_id = self._batch_optional_id(
@@ -4484,9 +6467,10 @@ class DatabaseManager:
         if not purchase_date:
             raise ValueError("تاریخ خرید وارد نشده است.")
         purchase_time_arg = str(purchase_time or "").strip()
-        if purchase_time_arg and " " not in purchase_date:
+        if purchase_time_arg and " " not in purchase_date and "T" not in purchase_date:
             purchase_date = f"{purchase_date} {purchase_time_arg}"
-        purchase_payment_date = purchase_date.split(" ", 1)[0].strip()
+        purchase_date = self._canon_utc(purchase_date)
+        purchase_payment_date = self._canon_greg(purchase_date, default_today=True)
         invoice_number = str(invoice_number or "").strip()
         serial_numbers = str(serial_numbers or "").strip()
         notes = str(notes or "").strip()
@@ -4503,7 +6487,7 @@ class DatabaseManager:
             if old is None:
                 old = conn.execute(
                     """
-                    SELECT id, batch_code, product_id, supplier_id, buyer_employee_id,
+                    SELECT id, batch_code, purchase_invoice_code, product_id, supplier_id, buyer_employee_id,
                            invoice_number, purchase_date, initial_qty, sold_qty,
                            returned_qty, remaining_qty, unit_purchase_price,
                            extra_cost_total, upgrade_cost_unit, unit_cost_price,
@@ -4564,10 +6548,6 @@ class DatabaseManager:
                 if colors is not None else old["colors_json"] or "[]"
             )
             new_purchase_date = purchase_date
-            if " " not in new_purchase_date and purchase_time is None:
-                old_pd = str(old["purchase_date"] or "").strip()
-                if " " in old_pd:
-                    new_purchase_date = f"{new_purchase_date} {old_pd.split(' ', 1)[1].strip()}"
             conn.execute(
                 """
                 UPDATE batches SET
@@ -4603,6 +6583,78 @@ class DatabaseManager:
                     """,
                     (batch_id, paid_amount_val, purchase_payment_date),
                 )
+            pinv_k = str(
+                (old["purchase_invoice_code"] if "purchase_invoice_code" in old.keys() else "")
+                or invoice_number
+                or old["batch_code"]
+                or ""
+            ).strip()
+            if pinv_k:
+                sib_rows = conn.execute(
+                    """SELECT initial_qty, unit_purchase_price, extra_cost_total, paid_amount
+                       FROM batches
+                       WHERE purchase_invoice_code=? OR invoice_number=? OR batch_code=?""",
+                    (pinv_k, pinv_k, pinv_k),
+                ).fetchall()
+                if sib_rows:
+                    hdr_prev = conn.execute(
+                        "SELECT extra_cost_total, extra_cost_mode FROM invoice_headers WHERE invoice_kind='batch' AND invoice_number=?",
+                        (pinv_k,),
+                    ).fetchone()
+                    hdr_extra_sum = sum(int(sr["extra_cost_total"] or 0) for sr in sib_rows)
+                    if hdr_prev and str(hdr_prev["extra_cost_mode"] or "").strip() == "separate" and hdr_extra_sum == 0:
+                        eff_hdr_extra = int(hdr_prev["extra_cost_total"] or 0)
+                    else:
+                        eff_hdr_extra = hdr_extra_sum
+                    hdr_tot = sum(int(sr["unit_purchase_price"] or 0) * int(sr["initial_qty"] or 0) for sr in sib_rows) + eff_hdr_extra
+                    hdr_paid = sum(int(sr["paid_amount"] or 0) for sr in sib_rows)
+                    hdr_st = settlement_domain.normalize_settlement_status_label("", paid_amount=hdr_paid, total_amount=hdr_tot)
+                    conn.execute(
+                        """UPDATE invoice_headers
+                           SET party_id=?, party_name=?, total_amount=?, extra_cost_total=?,
+                               paid_amount=?, settlement_status=?, item_count=?
+                           WHERE invoice_kind='batch' AND invoice_number=?""",
+                        (supplier_id, supplier_snapshot, hdr_tot, eff_hdr_extra, hdr_paid, hdr_st, len(sib_rows), pinv_k),
+                    )
+                    b_exist = conn.execute(
+                        "SELECT components_json, settled_paid FROM settlement_bundles WHERE ref_type='batch' AND invoice_number=?",
+                        (pinv_k,),
+                    ).fetchone()
+                    if b_exist:
+                        try:
+                            comps_b = json.loads(b_exist["components_json"] or "[]")
+                        except Exception:
+                            comps_b = []
+                        eff_settled_b = hdr_paid
+                        if len(sib_rows) == 1 and comps_b and all(str(c.get("method") or "") == "cash" for c in comps_b):
+                            prev_due = str(comps_b[0].get("due_date") or purchase_payment_date)
+                            comps_b = [settlement_domain.PaymentComponent(
+                                method=settlement_domain.METHOD_CASH,
+                                amount=hdr_tot,
+                                paid_amount=hdr_paid,
+                                due_date="" if hdr_paid > 0 else prev_due,
+                                status="settled" if hdr_paid > 0 else "scheduled",
+                                is_immediate=(hdr_paid > 0),
+                                direction=settlement_domain.DIRECTION_PAYABLE,
+                            ).to_dict()]
+                        elif len(sib_rows) > 1 and hdr_prev and str(hdr_prev["extra_cost_mode"] or "").strip() == "separate":
+                            eff_settled_b = min(hdr_tot, max(hdr_paid, int(b_exist["settled_paid"] or 0)))
+                            hdr_st = settlement_domain.normalize_settlement_status_label("", paid_amount=eff_settled_b, total_amount=hdr_tot)
+                            conn.execute(
+                                "UPDATE invoice_headers SET paid_amount=?, settlement_status=? WHERE invoice_kind='batch' AND invoice_number=?",
+                                (eff_settled_b, hdr_st, pinv_k),
+                            )
+                        self._sync_settlement_bundle_tx(
+                            conn,
+                            ref_type="batch",
+                            invoice_number=pinv_k,
+                            direction=settlement_domain.DIRECTION_PAYABLE,
+                            total_amount=hdr_tot,
+                            components=comps_b,
+                            settled_paid_override=eff_settled_b,
+                            party_id=supplier_id if supplier_id is not None else old["supplier_id"],
+                            primary_ref_id=batch_id,
+                        )
 
             self.log_audit(
                 conn, "ویرایش محموله", f"کد محموله: {old['batch_code']}"
@@ -4612,6 +6664,7 @@ class DatabaseManager:
 
     def delete_batch(self, batch_id, expected_row_version=None):
         """Hard-delete a purchase batch and its dependent records atomically."""
+        self._require_perm_if_acting("batches.delete", "حذف محموله")
         batch_id = self._batch_integer(batch_id, "شناسه محموله", minimum=1)
         def _tx(conn):
             if expected_row_version is not None:
@@ -4652,8 +6705,8 @@ class DatabaseManager:
         ).fetchone()
         if target:
             added_cost = int(upgrade["added_cost_unit"] or 0)
-            deducted_suggested = round_percentage_amount(
-                added_cost, target["profit_pct"] or 0
+            deducted_suggested = pricing_domain.round_percentage_amount(
+                added_cost, 100.0 + float(target["profit_pct"] or 0)
             )
             conn.execute(
                 """UPDATE batches SET
@@ -4689,6 +6742,7 @@ class DatabaseManager:
         consume_stock=True,
         expected_row_version=None,
     ):
+        self._require_perm_if_acting("upgrades.edit" if upgrade_id is not None else "upgrades.create", "ارتقای کالا")
         target_qty = self._batch_integer(target_qty, "تعداد کالای هدف", minimum=1)
         part_qty_per_unit = self._batch_integer(part_qty_per_unit, "تعداد قطعه برای هر واحد", minimum=1)
         part_qty_total = self._batch_integer(
@@ -4777,16 +6831,13 @@ class DatabaseManager:
             new_upgrade_cost = self._batch_integer(
                 int(target_b["upgrade_cost_unit"]) + added_cost_per_unit, "هزینه کل ارتقا"
             )
-            new_unit_cost = self._batch_integer(
-                int(target_b["unit_cost_price"]) + added_cost_per_unit, "بهای تمام‌شده جدید"
+            new_unit_cost, new_suggested = pricing_domain.compute_upgrade_pricing(
+                int(target_b["unit_cost_price"]),
+                added_cost_per_unit,
+                float(target_b["profit_pct"] or 0),
             )
-            suggested_increase = round_percentage_amount(
-                added_cost_per_unit, target_b["profit_pct"] or 0
-            )
-            new_suggested = self._batch_integer(
-                int(target_b["suggested_sell_price"]) + suggested_increase,
-                "قیمت پیشنهادی جدید",
-            )
+            new_unit_cost = self._batch_integer(new_unit_cost, "بهای تمام‌شده جدید")
+            new_suggested = self._batch_integer(new_suggested, "قیمت پیشنهادی جدید")
 
             conn.execute(
                 """UPDATE batches SET upgrade_cost_unit=?, unit_cost_price=?,
@@ -4794,6 +6845,7 @@ class DatabaseManager:
                 (new_upgrade_cost, new_unit_cost, new_suggested, new_specs, target_batch_id),
             )
 
+            upgrade_date_canon = self._canon_greg(upgrade_date, conn=conn, default_today=True)
             values = (
                 target_batch_id,
                 target_qty,
@@ -4804,7 +6856,7 @@ class DatabaseManager:
                 added_cost_per_unit,
                 target_b["final_specs"] or target_b["initial_specs"] or "",
                 new_specs,
-                upgrade_date,
+                upgrade_date_canon,
                 technician_id,
                 serial_number,
                 notes,
@@ -4850,6 +6902,7 @@ class DatabaseManager:
 
     def revert_upgrade(self, upgrade_id: int, expected_row_version=None):
         """Delete an upgrade and reverse its stock and cost effects atomically."""
+        self._require_perm_if_acting("upgrades.delete", "حذف ارتقای کالا")
         def _tx(conn):
             if expected_row_version is not None:
                 self._check_row_version(conn, "upgrades", upgrade_id, expected_row_version, "ارتقا")
@@ -4968,44 +7021,53 @@ class DatabaseManager:
         check_due_date="",
         check_status="pending",
         installment_plan=None,
+        settlement_components=None,
         extra_cost_total=0,
         extra_cost_mode="proportional",
         notes="",
         operator_name="",
+        operator_id=None,
+        allow_excess_credit=False,
+        eval_time=None,
         conflict_resolution=None,
         expected_existing_version=None,
         enforce_unique_invoice=True,
+        settlement_adjustment=0,
     ):
         """Atomically record a 1-item or multi-item sale invoice, checks, and installment plan."""
+        if str(conflict_resolution or "").strip().lower() == "replace":
+            self._require_perm_if_acting("sales.edit", "ویرایش فاکتور فروش")
+        else:
+            self._require_perm_if_acting("sales.create", "ثبت فروش")
         if not items or not isinstance(items, (list, tuple)):
             raise ValueError("حداقل یک قلم کالا برای ثبت فاکتور فروش لازم است.")
         invoice_number = str(invoice_number or "").strip()
         customer_name = str(customer_name or "").strip()
         customer_phone = str(customer_phone or "").strip()
         notes = str(notes or "").strip()
-        sale_datetime = str(sale_datetime or "").strip()
-        if not sale_datetime:
-            sale_datetime = datetime_format.get_now_datetime(
-                self.cfg.get("calendar_type", "jalali"),
-                self.cfg.get("time_format", "24h"),
-            )
+        sale_datetime = self._canon_utc(sale_datetime)
         clean_subtype = str(settlement_subtype or "").strip()
         resolved_payment_type = str(payment_type or "cash").strip().lower()
-        if clean_subtype == "تسویه چکی" and not installment_plan:
+        if settlement_components is not None:
+            comp_methods = {str(c.get("method") or "cash").strip().lower() for c in settlement_components if isinstance(c, dict) and int(c.get("amount") or 0) > 0}
+            if len(comp_methods) == 1:
+                resolved_payment_type = next(iter(comp_methods))
+            elif len(comp_methods) > 1:
+                resolved_payment_type = "mixed"
+        elif clean_subtype == "تسویه چکی" and not installment_plan:
             resolved_payment_type = "check"
         elif resolved_payment_type not in ("cash", "check", "installment", "partial"):
             resolved_payment_type = "cash"
-        clean_chk_due = str(check_due_date or "").strip() if resolved_payment_type == "check" else ""
+        clean_chk_due = self._canon_greg(check_due_date) if resolved_payment_type == "check" else ""
         clean_chk_status = (
-            ("cleared" if str(check_status or "").strip().lower() in ("cleared", "وصول شده", "وصول‌شده")
-             else ("bounced" if str(check_status or "").strip().lower() in ("bounced", "برگشتی", "برگشت خورده") else "pending"))
+            settlement_domain.normalize_check_status_code(check_status)
             if resolved_payment_type == "check" else ""
         )
-        if resolved_payment_type == "check" and not clean_chk_due:
+        if settlement_components is None and resolved_payment_type == "check" and not clean_chk_due:
             raise ValueError("برای تسویه چکی، تاریخ سررسید چک باید مشخص شود.")
 
         first_inst_paid = False
-        if installment_plan:
+        if settlement_components is None and installment_plan:
             resolved_payment_type = "installment"
             down_p = self._batch_integer(
                 installment_plan.get("down_payment", paid_amount),
@@ -5021,9 +7083,10 @@ class DatabaseManager:
                 "فاصله اقساط (روز)",
                 minimum=1,
             )
-            inst_start_due = str(
-                installment_plan.get("start_due_date") or sale_datetime.split(" ")[0]
-            ).strip()
+            inst_start_due = self._canon_greg(
+                str(installment_plan.get("start_due_date") or self._canon_greg(sale_datetime, default_today=True)),
+                default_today=True,
+            )
             if not inst_start_due:
                 raise ValueError("تاریخ سررسید قسط اول مشخص نشده است.")
             first_inst_paid = bool(installment_plan.get("first_installment_paid", False))
@@ -5041,8 +7104,20 @@ class DatabaseManager:
             bid = self._batch_integer(raw.get("batch_id"), "محموله", minimum=1)
             sug_u = self._batch_integer(raw.get("suggested_unit_price"), "قیمت پیشنهادی واحد")
             act_u = self._batch_integer(raw.get("actual_unit_price"), "قیمت فروش واحد")
-            line_total = self._batch_integer(act_u * q, "مبلغ کل ردیف")
-            total_invoice_amount = self._batch_integer(total_invoice_amount + line_total, "مبلغ کل فاکتور")
+            var_choice = str(raw.get("variance_choice") or "").strip()
+            line_lp = pricing_domain.compute_line_pricing(
+                sug_u, act_u, q, variance_choice=var_choice, context=pricing_domain.CONTEXT_CUSTOMER
+            )
+            line_total = self._batch_integer(line_lp["line_total"], "مبلغ کل ردیف")
+            item_extra = (
+                0
+                if hdr_extra_cost > 0
+                else self._batch_integer(
+                    raw.get("item_extra_cost", raw.get("extra_cost_share", 0)),
+                    "هزینه جانبی ردیف",
+                )
+            )
+            total_invoice_amount = self._batch_integer(total_invoice_amount + line_total + item_extra, "مبلغ کل فاکتور")
             prepared_lines.append({
                 "product_id": pid,
                 "batch_id": bid,
@@ -5050,25 +7125,34 @@ class DatabaseManager:
                 "suggested_unit_price": sug_u,
                 "actual_unit_price": act_u,
                 "line_total": line_total,
+                "variance_choice": var_choice,
+                "item_extra_cost": item_extra,
                 "serial_number": str(raw.get("serial_number") or "").strip(),
                 "specifications": str(raw.get("specifications") or ""),
                 "colors": raw.get("colors"),
                 "warranty_company": str(raw.get("warranty_company") or "").strip(),
-                "warranty_start": str(raw.get("warranty_start") or "").strip(),
-                "warranty_months": int(raw.get("warranty_months") or 0),
+                "warranty_start": self._canon_greg(raw.get("warranty_start")),
+                "warranty_months": self._batch_integer(raw.get("warranty_months") or 0, "ماه گارانتی"),
                 "warranty_days": raw.get("warranty_days"),
-                "warranty_end": str(raw.get("warranty_end") or "").strip(),
+                "warranty_end": self._canon_greg(raw.get("warranty_end")),
                 "expected_batch_row_version": raw.get("expected_batch_row_version"),
                 "notes": str(raw.get("notes") or notes or "").strip(),
             })
-        extra_shares = allocate_extra_cost(hdr_extra_cost, [ln["line_total"] for ln in prepared_lines], resolved_extra_mode)
+        extra_shares = allocate_extra_cost(
+            hdr_extra_cost,
+            [ln["line_total"] for ln in prepared_lines],
+            resolved_extra_mode,
+            quantities=[ln["qty"] for ln in prepared_lines],
+        )
         for ln, eshare in zip(prepared_lines, extra_shares):
-            ln["extra_cost_share"] = eshare
+            ln["extra_cost_share"] = int(ln.get("item_extra_cost") or 0) + eshare
+        total_item_extras = sum(int(ln.get("item_extra_cost") or 0) for ln in prepared_lines)
         if hdr_extra_cost > 0:
             total_invoice_amount = self._batch_integer(
                 total_invoice_amount + hdr_extra_cost,
                 "جمع کل فاکتور فروش با هزینه جانبی",
             )
+        hdr_extra_for_db = hdr_extra_cost if hdr_extra_cost > 0 else total_item_extras
 
         def _tx(conn):
             return self._insert_sale_invoice_tx(
@@ -5088,17 +7172,22 @@ class DatabaseManager:
                 clean_chk_due=clean_chk_due,
                 clean_chk_status=clean_chk_status,
                 installment_plan=installment_plan,
-                inst_count=inst_count if installment_plan else 0,
-                inst_interval=inst_interval if installment_plan else 30,
-                inst_start_due=inst_start_due if installment_plan else "",
+                inst_count=inst_count if (settlement_components is None and installment_plan) else 0,
+                inst_interval=inst_interval if (settlement_components is None and installment_plan) else 30,
+                inst_start_due=inst_start_due if (settlement_components is None and installment_plan) else "",
                 first_inst_paid=first_inst_paid,
-                extra_cost_total=hdr_extra_cost,
+                settlement_components=settlement_components,
+                extra_cost_total=hdr_extra_for_db,
                 extra_cost_mode=resolved_extra_mode,
                 notes=notes,
                 operator_name=operator_name,
+                operator_id=operator_id,
+                allow_excess_credit=allow_excess_credit,
+                eval_time=eval_time,
                 conflict_resolution=conflict_resolution,
                 expected_existing_version=expected_existing_version,
                 enforce_unique_invoice=enforce_unique_invoice,
+                settlement_adjustment=settlement_adjustment,
             )
 
         return self.run_write_transaction(_tx)
@@ -5126,13 +7215,18 @@ class DatabaseManager:
         inst_interval: int = 30,
         inst_start_due: str = "",
         first_inst_paid: bool = False,
+        settlement_components=None,
         extra_cost_total: int = 0,
         extra_cost_mode: str = "proportional",
         notes: str = "",
         operator_name: str = "",
+        operator_id=None,
+        allow_excess_credit: bool = False,
+        eval_time=None,
         conflict_resolution=None,
         expected_existing_version=None,
         enforce_unique_invoice: bool = True,
+        settlement_adjustment: int = 0,
     ) -> str:
         """Execute transactional sale invoice creation inside the caller's write lock."""
         bumped_ver = None
@@ -5151,12 +7245,21 @@ class DatabaseManager:
             )
 
         req_status = normalize_settlement_status_label(settlement_status) if settlement_status is not None else None
-        if installment_plan:
-            if paid_amount > total_invoice_amount:
-                raise ValueError("پیش‌پرداخت نمی‌تواند بیشتر از مبلغ کل فاکتور باشد.")
-            financed_amount = total_invoice_amount - paid_amount
-            if financed_amount <= 0 and req_status != "تسویه‌شده":
-                raise ValueError("برای فروش اقساطی باید مبلغی پس از پیش‌پرداخت باقی بماند.")
+        has_inst_comp = bool(
+            settlement_components
+            and any(isinstance(c, dict) and str(c.get("method") or "").strip().lower() == "installment" and int(c.get("amount") or 0) > 0 for c in settlement_components)
+        )
+        has_chk_comp = bool(
+            settlement_components
+            and any(isinstance(c, dict) and str(c.get("method") or "").strip().lower() == "check" and int(c.get("amount") or 0) > 0 for c in settlement_components)
+        )
+        if installment_plan or has_inst_comp:
+            if settlement_components is None:
+                if paid_amount > total_invoice_amount:
+                    raise ValueError("پیش‌پرداخت نمی‌تواند بیشتر از مبلغ کل فاکتور باشد.")
+                financed_amount = total_invoice_amount - paid_amount
+                if financed_amount <= 0 and req_status != settlement_domain.PROGRESS_SETTLED:
+                    raise ValueError("برای فروش اقساطی باید مبلغی پس از پیش‌پرداخت باقی بماند.")
             if customer_id is None and customer_name:
                 customer_id = self.get_or_create_customer(
                     customer_name,
@@ -5173,7 +7276,7 @@ class DatabaseManager:
             ).fetchone()
             if row_cust:
                 customer_id = int(row_cust["id"])
-            elif resolved_payment_type == "check":
+            elif resolved_payment_type == "check" or has_chk_comp:
                 customer_id = self.get_or_create_customer(
                     customer_name,
                     phone=customer_phone,
@@ -5181,34 +7284,44 @@ class DatabaseManager:
                     operator_name=operator_name,
                 )
 
-        if installment_plan:
+        if settlement_components is not None:
+            inv_paid_initial = 0
+            inv_status = settlement_domain.PROGRESS_UNSETTLED
+        elif installment_plan:
             inv_paid_initial = paid_amount
-            inv_status = "تسویه‌شده" if (req_status == "تسویه‌شده" or paid_amount >= total_invoice_amount) else "تسویه جزئی"
-        elif req_status == "تسویه‌شده":
-            inv_status = "تسویه‌شده"
+            inv_status = (
+                settlement_domain.PROGRESS_SETTLED if paid_amount >= total_invoice_amount
+                else (settlement_domain.PROGRESS_PARTIAL if paid_amount > 0 else settlement_domain.PROGRESS_UNSETTLED)
+            )
+        elif resolved_payment_type == "check":
+            if clean_chk_status == "cleared":
+                inv_paid_initial = total_invoice_amount
+                inv_status = settlement_domain.PROGRESS_SETTLED
+            else:
+                inv_paid_initial = 0
+                inv_status = settlement_domain.PROGRESS_UNSETTLED
+        elif req_status == settlement_domain.PROGRESS_SETTLED:
+            inv_status = settlement_domain.PROGRESS_SETTLED
             inv_paid_initial = (
                 paid_amount
                 if (paid_amount is not None and int(paid_amount) > 0)
                 else total_invoice_amount
             )
-        elif req_status == "تسویه‌نشده":
-            inv_status = "تسویه‌نشده"
+        elif req_status == settlement_domain.PROGRESS_UNSETTLED:
+            inv_status = settlement_domain.PROGRESS_UNSETTLED
             inv_paid_initial = 0
-        elif req_status == "تسویه جزئی":
-            inv_status = "تسویه جزئی"
+        elif req_status == settlement_domain.PROGRESS_PARTIAL:
+            inv_status = settlement_domain.PROGRESS_PARTIAL
             inv_paid_initial = min(total_invoice_amount, paid_amount)
-        elif resolved_payment_type == "check":
-            inv_paid_initial = total_invoice_amount
-            inv_status = "تسویه‌شده"
         else:
             if paid_amount >= total_invoice_amount:
-                inv_status = "تسویه‌شده"
+                inv_status = settlement_domain.PROGRESS_SETTLED
                 inv_paid_initial = total_invoice_amount
             elif paid_amount == 0:
-                inv_status = "تسویه‌نشده"
+                inv_status = settlement_domain.PROGRESS_UNSETTLED
                 inv_paid_initial = 0
             else:
-                inv_status = "تسویه جزئی"
+                inv_status = settlement_domain.PROGRESS_PARTIAL
                 inv_paid_initial = paid_amount
         if resolved_payment_type == "partial":
             resolved_payment_type = "cash"
@@ -5221,6 +7334,7 @@ class DatabaseManager:
             int(extra_cost_total or 0),
             [ln["line_total"] for ln in prepared_lines],
             resolved_extra_mode,
+            quantities=[ln["qty"] for ln in prepared_lines],
         )
         cur = conn.cursor()
         inserted_sales = []
@@ -5272,15 +7386,19 @@ class DatabaseManager:
             unit_cost_price = self._batch_integer(batch["unit_cost_price"], "بهای تمام‌شده واحد")
             sug_u = line["suggested_unit_price"]
             act_u = line["actual_unit_price"]
-            if act_u < sug_u:
-                unit_discount = sug_u - act_u
-                price_markup_unit = 0
-            else:
-                unit_discount = 0
-                price_markup_unit = act_u - sug_u
-            total_discount = self._batch_integer(unit_discount * q, "تخفیف کل فروش")
-            unit_profit = self._sqlite_integer(act_u - unit_cost_price, "سود هر واحد")
-            total_profit = self._sqlite_integer(unit_profit * q, "سود کل فروش")
+            lp = pricing_domain.compute_line_pricing(
+                sug_u,
+                act_u,
+                q,
+                unit_cost_price,
+                variance_choice=str(line.get("variance_choice") or ""),
+                context=pricing_domain.CONTEXT_CUSTOMER,
+            )
+            unit_discount = int(lp["unit_discount"])
+            price_markup_unit = int(lp["unit_markup"])
+            total_discount = self._batch_integer(int(lp["total_discount"]), "تخفیف کل فروش")
+            unit_profit = self._sqlite_integer(int(lp["unit_profit"]), "سود هر واحد")
+            total_profit = self._sqlite_integer(int(lp["total_profit"]), "سود کل فروش")
 
             cur.execute(
                 """
@@ -5306,7 +7424,8 @@ class DatabaseManager:
                     json.dumps(normalized_colors or [], ensure_ascii=False),
                     line["notes"],
                     int(customer_id) if customer_id is not None else None,
-                    resolved_payment_type, clean_subtype, clean_chk_due, clean_chk_status,
+                    "cash" if resolved_payment_type == "mixed" else resolved_payment_type,
+                    clean_subtype, clean_chk_due, clean_chk_status,
                     int(line.get("extra_cost_share") if line.get("extra_cost_share") is not None else line_extra_shares[ln_idx]),
                 ),
             )
@@ -5321,8 +7440,8 @@ class DatabaseManager:
 
         first_sale_id = inserted_sales[0]["id"]
         first_inst_paid_amt = 0
-        sale_d_only = sale_datetime.split(" ")[0]
-        if installment_plan and (total_invoice_amount - inv_paid_initial > 0):
+        sale_d_only = self._canon_greg(sale_datetime, conn=conn, default_today=True)
+        if settlement_components is None and installment_plan and (total_invoice_amount - inv_paid_initial > 0):
             plan_res = self._create_installment_plan_tx(
                 conn=conn,
                 sale_id=first_sale_id,
@@ -5340,50 +7459,37 @@ class DatabaseManager:
             )
             first_inst_paid_amt = int(plan_res.get("first_paid_amount") or 0)
 
-        if inv_status == "تسویه‌شده":
-            final_paid_total = inv_paid_initial + first_inst_paid_amt
-        else:
-            final_paid_total = min(total_invoice_amount, inv_paid_initial + first_inst_paid_amt)
-        if req_status in ("تسویه‌شده", "تسویه جزئی", "تسویه‌نشده"):
-            final_status = req_status
-        elif resolved_payment_type == "check":
-            final_status = "تسویه‌شده"
-        elif installment_plan:
-            final_status = (
-                "تسویه‌شده" if final_paid_total >= total_invoice_amount else "تسویه جزئی"
-            )
-        else:
-            final_status = inv_status
-
+        legacy_settled = min(total_invoice_amount, inv_paid_initial + first_inst_paid_amt) if not allow_excess_credit else (inv_paid_initial + first_inst_paid_amt)
         has_per_item_settlement = (
-            not installment_plan
+            settlement_components is None
+            and not installment_plan
             and any(bool(ln.get("_per_item_settlement")) for ln in prepared_lines)
         )
         if has_per_item_settlement:
             final_paid_total = 0
             for srow, line in zip(inserted_sales, prepared_lines):
                 l_tot = int(srow["line_total"])
-                l_st = str(line.get("settlement_status") or inv_status or "تسویه‌شده").strip()
                 l_pt = str(line.get("payment_type") or resolved_payment_type or "cash").strip().lower()
-                if l_st == "تسویه‌شده":
+                l_chk_st = settlement_domain.normalize_check_status_code(line.get("check_status")) if l_pt == "check" else ""
+                l_st = normalize_settlement_status_label(str(line.get("settlement_status") or inv_status or settlement_domain.PROGRESS_SETTLED))
+                if l_pt == "check" and l_chk_st != "cleared":
+                    l_st = settlement_domain.PROGRESS_UNSETTLED
+                    l_paid = 0
+                elif l_st == settlement_domain.PROGRESS_SETTLED:
                     l_paid = l_tot if line.get("paid_amount") is None else max(0, int(line.get("paid_amount") or 0))
-                elif l_st == "تسویه‌نشده":
+                elif l_st == settlement_domain.PROGRESS_UNSETTLED:
                     l_paid = 0
                     if l_pt == "cash":
                         l_pt = "partial"
                 else:
                     l_paid = min(l_tot, max(0, int(line.get("paid_amount") or 0)))
-                    if l_paid >= l_tot and l_tot > 0 and l_st != "فروش اقساطی":
-                        l_st = "تسویه‌شده"
-                    elif l_paid == 0 and l_st == "تسویه جزئی":
-                        l_st = "تسویه‌نشده"
-                    if l_st != "تسویه‌شده" and l_pt == "cash":
+                    l_st = normalize_settlement_status_label(l_st, l_pt, l_paid, l_tot)
+                    if l_st != settlement_domain.PROGRESS_SETTLED and l_pt == "cash":
                         l_pt = "partial"
                 l_sub = resolve_detailed_settlement_subtype(
                     l_pt, l_st, str(line.get("settlement_subtype") or clean_subtype), is_purchase=False
                 )
                 l_chk_due = str(line.get("check_due_date") or "").strip() if l_pt == "check" else ""
-                l_chk_st = str(line.get("check_status") or "").strip() if l_pt == "check" else ""
                 final_paid_total += l_paid
                 conn.execute(
                     """UPDATE sales
@@ -5392,81 +7498,112 @@ class DatabaseManager:
                        WHERE id=?""",
                     (l_paid, l_st, l_sub, l_pt, l_chk_due, l_chk_st, srow["id"]),
                 )
-            final_status = (
-                "تسویه‌شده" if final_paid_total >= total_invoice_amount
-                else ("تسویه‌نشده" if final_paid_total == 0 else "تسویه جزئی")
-            )
+            final_status = normalize_settlement_status_label("", paid_amount=final_paid_total, total_amount=total_invoice_amount)
             clean_subtype = resolve_detailed_settlement_subtype(
                 resolved_payment_type, final_status, clean_subtype, is_purchase=False
             )
-        else:
-            rem_to_alloc = final_paid_total
-            for idx_s, srow in enumerate(inserted_sales):
-                if final_status == "تسویه‌شده":
-                    if idx_s == len(inserted_sales) - 1:
-                        l_paid = rem_to_alloc
-                        rem_to_alloc = 0
-                    else:
-                        l_paid = min(srow["line_total"], rem_to_alloc)
-                        rem_to_alloc = max(0, rem_to_alloc - l_paid)
-                    l_status = "تسویه‌شده"
-                elif final_paid_total >= total_invoice_amount:
-                    l_paid = srow["line_total"]
-                    l_status = "تسویه‌شده"
-                elif final_paid_total == 0:
-                    l_paid = 0
-                    l_status = "فروش اقساطی" if installment_plan else "تسویه‌نشده"
-                else:
-                    l_paid = min(srow["line_total"], rem_to_alloc)
-                    rem_to_alloc = max(0, rem_to_alloc - l_paid)
-                    l_status = (
-                        "تسویه‌شده" if l_paid >= srow["line_total"]
-                        else ("فروش اقساطی" if installment_plan else ("تسویه‌نشده" if l_paid == 0 else "تسویه جزئی"))
-                    )
-                conn.execute(
-                    "UPDATE sales SET paid_amount=?, settlement_status=? WHERE id=?",
-                    (l_paid, l_status, srow["id"]),
-                )
-
-        if inv_paid_initial > 0 and resolved_payment_type != "check":
-            conn.execute(
-                """
-                INSERT INTO payments (ref_type, ref_id, amount, payment_date, notes)
-                VALUES ('sale', ?, ?, ?, ?)
-                """,
-                (
-                    first_sale_id,
-                    inv_paid_initial,
-                    sale_d_only,
-                    "پیش‌پرداخت فروش اقساطی" if installment_plan else "دریافت وجه هنگام فروش",
-                ),
-            )
-        if first_inst_paid_amt > 0:
-            conn.execute(
-                """
-                INSERT INTO payments (ref_type, ref_id, amount, payment_date, notes)
-                VALUES ('sale', ?, ?, ?, 'پرداخت قسط اول هنگام خرید')
-                """,
-                (first_sale_id, first_inst_paid_amt, sale_d_only),
-            )
-
-        if resolved_payment_type == "check":
-            self._record_check_tx(
+            ev_res, _comps, _pt, _sub, _cdue, _cst, _fp = self._apply_components_and_bundle_tx(
                 conn,
-                direction="receivable",
                 ref_type="sale",
-                ref_id=first_sale_id,
+                primary_ref_id=first_sale_id,
                 invoice_number=invoice_number,
-                customer_id=int(customer_id) if customer_id is not None else None,
+                party_id=int(customer_id) if customer_id is not None else None,
                 party_name=customer_name,
                 party_phone=customer_phone,
-                amount=total_invoice_amount,
-                due_date=clean_chk_due,
-                status=clean_chk_status or "pending",
-                cleared_date=sale_d_only if clean_chk_status == "cleared" else "",
-                notes=notes,
+                total_amount=total_invoice_amount,
+                doc_date=sale_d_only,
+                direction=settlement_domain.DIRECTION_RECEIVABLE,
+                settlement_components=None,
+                legacy_payment_type=resolved_payment_type,
+                legacy_settled_paid=final_paid_total,
+                legacy_progress_state=final_status,
+                legacy_check_due_date=clean_chk_due,
+                legacy_check_status=clean_chk_status,
+                legacy_installment_plan=None,
+                legacy_first_inst_paid_amt=0,
                 operator_name=operator_name,
+                operator_id=operator_id or seller_employee_id,
+                allow_excess_credit=allow_excess_credit,
+                eval_time=eval_time,
+                notes=notes,
             )
+            final_status = ev_res.progress_state
+        else:
+            ev_res, _norm_comps, eff_ptype_db, eff_subtype_db, eff_chk_due_db, eff_chk_st_db, eff_first_inst_db = self._apply_components_and_bundle_tx(
+                conn,
+                ref_type="sale",
+                primary_ref_id=first_sale_id,
+                invoice_number=invoice_number,
+                party_id=int(customer_id) if customer_id is not None else None,
+                party_name=customer_name,
+                party_phone=customer_phone,
+                total_amount=total_invoice_amount,
+                doc_date=sale_d_only,
+                direction=settlement_domain.DIRECTION_RECEIVABLE,
+                settlement_components=settlement_components,
+                legacy_payment_type=resolved_payment_type,
+                legacy_settled_paid=legacy_settled,
+                legacy_progress_state=inv_status,
+                legacy_check_due_date=clean_chk_due,
+                legacy_check_status=clean_chk_status,
+                legacy_installment_plan=installment_plan,
+                legacy_first_inst_paid_amt=first_inst_paid_amt,
+                operator_name=operator_name,
+                operator_id=operator_id or seller_employee_id,
+                allow_excess_credit=allow_excess_credit,
+                eval_time=eval_time,
+                notes=notes,
+                settlement_adjustment=settlement_adjustment,
+            )
+            final_paid_total = min(ev_res.total_amount, ev_res.settled_paid)
+            final_status = ev_res.progress_state
+            clean_subtype = eff_subtype_db
+            clean_chk_due = eff_chk_due_db
+            clean_chk_status = eff_chk_st_db
+            first_inst_paid = eff_first_inst_db
+            rem_to_alloc = final_paid_total
+            for srow in inserted_sales:
+                l_paid = min(srow["line_total"], rem_to_alloc)
+                rem_to_alloc = max(0, rem_to_alloc - l_paid)
+                l_status = (
+                    final_status if len(inserted_sales) == 1
+                    else settlement_domain.normalize_settlement_status_label("", paid_amount=l_paid, total_amount=srow["line_total"])
+                )
+                conn.execute(
+                    """
+                    UPDATE sales
+                    SET paid_amount=?, settlement_status=?, settlement_subtype=?,
+                        check_due_date=?, check_status=?, payment_type=?
+                    WHERE id=?
+                    """,
+                    (
+                        l_paid, l_status, clean_subtype, clean_chk_due,
+                        clean_chk_status, eff_ptype_db if eff_ptype_db in ("cash", "check", "installment", "partial") else "cash",
+                        srow["id"],
+                    ),
+                )
+            if settlement_components is None:
+                if inv_paid_initial > 0 and resolved_payment_type != "check":
+                    conn.execute(
+                        """
+                        INSERT INTO payments (ref_type, ref_id, amount, payment_date, notes)
+                        VALUES ('sale', ?, ?, ?, ?)
+                        """,
+                        (
+                            first_sale_id,
+                            inv_paid_initial,
+                            sale_d_only,
+                            "پیش‌پرداخت فروش اقساطی" if installment_plan else "دریافت وجه هنگام فروش",
+                        ),
+                    )
+                if first_inst_paid_amt > 0:
+                    conn.execute(
+                        """
+                        INSERT INTO payments (ref_type, ref_id, amount, payment_date, notes)
+                        VALUES ('sale', ?, ?, ?, 'پرداخت قسط اول در فاکتور فروش')
+                        """,
+                        (first_sale_id, first_inst_paid_amt, sale_d_only),
+                    )
 
         self._upsert_invoice_header_tx(
             conn,
@@ -5556,6 +7693,14 @@ class DatabaseManager:
             hdr_extra = int(hdr["extra_cost_total"] or 0) if hdr else 0
             tot_amt = int(hdr["total_amount"]) if hdr else (sum(int(it["total_amount"]) for it in item_dicts) + hdr_extra)
             paid_amt = int(hdr["paid_amount"]) if hdr else sum(int(it["paid_amount"] or 0) for it in item_dicts)
+            bundle = self._get_settlement_bundle_tx(conn, "sale", inv_no)
+            checks_list = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM checks WHERE ref_type='sale' AND invoice_number=? ORDER BY id ASC",
+                    (inv_no,),
+                ).fetchall()
+            ]
             return {
                 "invoice_number": inv_no,
                 "customer_id": first["customer_id"],
@@ -5573,6 +7718,8 @@ class DatabaseManager:
                 "check_due_date": str(hdr["check_due_date"] if hdr else first.get("check_due_date") or ""),
                 "check_status": str(hdr["check_status"] if hdr else first.get("check_status") or ""),
                 "installment_plan": dict(plan) if plan else None,
+                "settlement_bundle": bundle,
+                "checks": checks_list,
                 "notes": str(hdr["notes"] if hdr else first.get("notes") or ""),
                 "row_version": int(hdr["row_version"]) if hdr else int(first.get("row_version") or 1),
                 "items": item_dicts,
@@ -5595,11 +7742,16 @@ class DatabaseManager:
         check_due_date="",
         check_status="pending",
         installment_plan=None,
+        settlement_components=None,
         extra_cost_total=0,
         extra_cost_mode="proportional",
         notes="",
         operator_name="",
+        operator_id=None,
+        allow_excess_credit=False,
+        eval_time=None,
         expected_existing_version=None,
+        settlement_adjustment=0,
     ) -> str:
         """Atomically update an entire multi-item sale invoice inside one write lock with OCC."""
         clean_inv = str(invoice_number or "").strip()
@@ -5620,13 +7772,18 @@ class DatabaseManager:
             check_due_date=check_due_date,
             check_status=check_status,
             installment_plan=installment_plan,
+            settlement_components=settlement_components,
             extra_cost_total=extra_cost_total,
             extra_cost_mode=extra_cost_mode,
             notes=notes,
             operator_name=operator_name,
+            operator_id=operator_id,
+            allow_excess_credit=allow_excess_credit,
+            eval_time=eval_time,
             conflict_resolution="replace",
             expected_existing_version=expected_existing_version,
             enforce_unique_invoice=True,
+            settlement_adjustment=settlement_adjustment,
         )
 
     def update_sale(
@@ -5653,6 +7810,7 @@ class DatabaseManager:
         expected_row_version=None,
     ):
         new_qty = self._batch_integer(new_qty, "تعداد فروش", minimum=1)
+        self._require_perm_if_acting("sales.edit", "ویرایش فروش")
         sale_id = self._batch_integer(sale_id, "شناسه فروش", minimum=1)
         customer_name = str(customer_name or "").strip()
         customer_phone = str(customer_phone or "").strip()
@@ -5739,13 +7897,26 @@ class DatabaseManager:
                 actual_unit_price * new_qty, "مبلغ کل فاکتور"
             )
 
-            if settlement_status in ("تسویه‌شده", "تسویه‌نشده", "تسویه جزئی"):
-                status = settlement_status
+            if settlement_status in (
+                settlement_domain.PROGRESS_SETTLED,
+                settlement_domain.PROGRESS_UNSETTLED,
+                settlement_domain.PROGRESS_PARTIAL,
+                "تسویه‌شده",
+                "تسویه‌نشده",
+                "تسویه جزئی",
+            ):
+                status = settlement_domain.normalize_settlement_status_label(
+                    settlement_status, "", paid_amount, total_amount
+                )
             else:
                 status = (
-                    "تسویه‌شده"
+                    settlement_domain.PROGRESS_SETTLED
                     if paid_amount >= total_amount
-                    else ("تسویه‌نشده" if paid_amount == 0 else "تسویه جزئی")
+                    else (
+                        settlement_domain.PROGRESS_UNSETTLED
+                        if paid_amount == 0
+                        else settlement_domain.PROGRESS_PARTIAL
+                    )
                 )
 
             new_sale_dt = old_sale["sale_datetime"]
@@ -5833,6 +8004,7 @@ class DatabaseManager:
         self.run_write_transaction(_tx)
 
     def delete_sale(self, sale_id, expected_row_version=None):
+        self._require_perm_if_acting("sales.delete", "حذف فروش")
         sale_id = self._batch_integer(sale_id, "شناسه فروش", minimum=1)
         def _tx(conn):
             if expected_row_version is not None:
@@ -5882,16 +8054,37 @@ class DatabaseManager:
         بند ۴: اگر خدمت جدیدی ثبت شود، فقط در صورتی که خدمتی با همان عنوان و نوع وجود داشته باشد
         جایگزین می‌شود؛ در غیر این صورت به عنوان یک خدمت جدید به لیست اضافه می‌گردد.
         """
+        self._require_perm_if_acting("services.edit" if service_id else ("services.create", "services.edit"), "تعریف/ویرایش تعرفه خدمت")
         default_fee = self._batch_integer(default_fee, "تعرفه خدمت")
         default_side_cost = self._batch_integer(default_side_cost, "هزینه جانبی پیش‌فرض")
-        name_clean = name.strip()
-        type_clean = service_type.strip()
-        cal, _tf = self._active_datetime_prefs()
-        now_date = datetime_format.get_today_date(cal)
+        name_clean = str(name or "").strip()
+        type_clean = str(service_type or "").strip()
+        now_date = self._canon_greg("", default_today=True)
 
         def _tx(conn):
             target_id = service_id
-            srv_code = code
+            srv_code = str(code or "").strip()
+
+            if not target_id:
+                if srv_code:
+                    existing_by_code = conn.execute(
+                        "SELECT id, code FROM service_catalog WHERE trim(code)=? ORDER BY id ASC LIMIT 1",
+                        (srv_code,),
+                    ).fetchone()
+                    if existing_by_code:
+                        target_id = int(existing_by_code["id"])
+                else:
+                    existing_same = conn.execute(
+                        """
+                        SELECT id, code FROM service_catalog
+                        WHERE is_active=1 AND trim(name)=? AND trim(service_type)=?
+                        ORDER BY id ASC LIMIT 1
+                        """,
+                        (name_clean, type_clean),
+                    ).fetchone()
+                    if existing_same:
+                        target_id = int(existing_same["id"])
+                        srv_code = str(existing_same["code"] or "")
 
             if not target_id:
                 if not srv_code:
@@ -5945,6 +8138,7 @@ class DatabaseManager:
 
     def delete_service_catalog(self, service_id):
         """Hard-delete a service tariff from the catalog without deleting past transactional service records (REQ-1)."""
+        self._require_perm_if_acting("services.delete", "حذف تعرفه خدمت")
         def _tx(conn):
             service = conn.execute(
                 "SELECT name FROM service_catalog WHERE id=?", (service_id,)
@@ -5952,6 +8146,7 @@ class DatabaseManager:
             if not service:
                 return
             conn.execute("UPDATE service_records SET service_id=NULL WHERE service_id=?", (service_id,))
+            conn.execute("UPDATE proforma_items SET service_id=NULL WHERE service_id=?", (service_id,))
             conn.execute("DELETE FROM service_price_history WHERE service_id=?", (service_id,))
             conn.execute("DELETE FROM service_catalog WHERE id=?", (service_id,))
             self.log_audit(conn, "حذف کامل خدمت", f"شناسه خدمت: {service_id} - {service['name']}")
@@ -5979,13 +8174,22 @@ class DatabaseManager:
         conflict_resolution=None,
         expected_existing_version=None,
         enforce_unique_invoice=False,
+        qty: int = 1,
+        unit_service_fee=None,
     ):
+        q = self._batch_integer(qty or 1, "تعداد خدمت", minimum=1)
         return self.add_service_invoice(
             invoice_number,
             [
                 {
                     "service_id": service_id,
-                    "service_fee": service_fee,
+                    "qty": q,
+                    "unit_service_fee": unit_service_fee if unit_service_fee is not None else service_fee,
+                    "service_fee": (
+                        int(unit_service_fee) * q
+                        if unit_service_fee is not None
+                        else service_fee
+                    ),
                     "side_cost": side_cost,
                     "description": description,
                 }
@@ -6024,41 +8228,50 @@ class DatabaseManager:
         check_due_date="",
         check_status="pending",
         installment_plan=None,
+        settlement_components=None,
         extra_cost_total=0,
         extra_cost_mode="proportional",
         operator_name="",
+        operator_id=None,
+        allow_excess_credit=False,
+        eval_time=None,
         conflict_resolution=None,
         expected_existing_version=None,
         enforce_unique_invoice=True,
+        settlement_adjustment=0,
     ):
         """Atomically record a 1-item or multi-item service invoice under one SINV- number."""
+        if str(conflict_resolution or "").strip().lower() == "replace":
+            self._require_perm_if_acting("services.edit", "ویرایش فاکتور خدمات")
+        else:
+            self._require_perm_if_acting("services.create", "ثبت فاکتور خدمات")
         if not items or not isinstance(items, (list, tuple)):
             raise ValueError("حداقل یک خدمت برای ثبت فاکتور لازم است.")
         invoice_number = str(invoice_number or "").strip()
         customer_id = self._batch_optional_id(customer_id, "مشتری")
         customer_name = str(customer_name or "").strip()
         customer_phone = str(customer_phone or "").strip()
-        service_datetime = str(service_datetime or "").strip()
-        if not service_datetime:
-            service_datetime = datetime_format.get_now_datetime(
-                self.cfg.get("calendar_type", "jalali"),
-                self.cfg.get("time_format", "24h"),
-            )
+        service_datetime = self._canon_utc(service_datetime)
         clean_subtype = str(settlement_subtype or "").strip()
         resolved_payment_type = str(payment_type or "cash").strip().lower()
-        if installment_plan:
+        if settlement_components is not None:
+            comp_methods = {str(c.get("method") or "cash").strip().lower() for c in settlement_components if isinstance(c, dict) and int(c.get("amount") or 0) > 0}
+            if len(comp_methods) == 1:
+                resolved_payment_type = next(iter(comp_methods))
+            elif len(comp_methods) > 1:
+                resolved_payment_type = "mixed"
+        elif installment_plan:
             resolved_payment_type = "installment"
         elif clean_subtype == "تسویه چکی":
             resolved_payment_type = "check"
         elif resolved_payment_type not in ("cash", "check", "installment", "partial"):
             resolved_payment_type = "cash"
-        clean_chk_due = str(check_due_date or "").strip() if resolved_payment_type == "check" else ""
+        clean_chk_due = self._canon_greg(check_due_date) if resolved_payment_type == "check" else ""
         clean_chk_status = (
-            ("cleared" if str(check_status or "").strip().lower() in ("cleared", "وصول شده", "وصول‌شده")
-             else ("bounced" if str(check_status or "").strip().lower() in ("bounced", "برگشتی", "برگشت خورده") else "pending"))
+            settlement_domain.normalize_check_status_code(check_status)
             if resolved_payment_type == "check" else ""
         )
-        if resolved_payment_type == "check" and not clean_chk_due:
+        if settlement_components is None and resolved_payment_type == "check" and not clean_chk_due:
             raise ValueError("برای تسویه چکی، تاریخ سررسید چک باید مشخص شود.")
         resolved_extra_mode = normalize_extra_cost_mode(extra_cost_mode)
         hdr_extra_cost = self._batch_integer(extra_cost_total, "هزینه جانبی کل")
@@ -6066,11 +8279,13 @@ class DatabaseManager:
         inst_count = 0
         inst_interval = 30
         inst_start_due = ""
-        if installment_plan:
+        if settlement_components is None and installment_plan:
             down_p = self._batch_integer(installment_plan.get("down_payment", paid_amount), "پیش‌پرداخت")
             inst_count = self._batch_integer(installment_plan.get("count", 4), "تعداد اقساط", minimum=1)
             inst_interval = self._batch_integer(installment_plan.get("interval_days", 30), "فاصله اقساط (روز)", minimum=1)
-            inst_start_due = str(installment_plan.get("start_due_date") or service_datetime.split(" ")[0]).strip()
+            inst_start_due = str(
+                installment_plan.get("start_due_date") or self._canon_greg(service_datetime, default_today=True)
+            ).strip()
             if not inst_start_due:
                 raise ValueError("تاریخ سررسید قسط اول مشخص نشده است.")
             first_inst_paid = bool(installment_plan.get("first_installment_paid", False))
@@ -6101,12 +8316,17 @@ class DatabaseManager:
                 inst_interval=inst_interval,
                 inst_start_due=inst_start_due,
                 first_inst_paid=first_inst_paid,
+                settlement_components=settlement_components,
                 extra_cost_total=hdr_extra_cost,
                 extra_cost_mode=resolved_extra_mode,
                 operator_name=operator_name,
+                operator_id=operator_id,
+                allow_excess_credit=allow_excess_credit,
+                eval_time=eval_time,
                 conflict_resolution=conflict_resolution,
                 expected_existing_version=expected_existing_version,
                 enforce_unique_invoice=enforce_unique_invoice,
+                settlement_adjustment=settlement_adjustment,
             )
 
         return self.run_write_transaction(_tx)
@@ -6134,12 +8354,17 @@ class DatabaseManager:
         inst_interval: int = 30,
         inst_start_due: str = "",
         first_inst_paid: bool = False,
+        settlement_components=None,
         extra_cost_total: int = 0,
         extra_cost_mode: str = "proportional",
         operator_name: str = "",
+        operator_id=None,
+        allow_excess_credit: bool = False,
+        eval_time=None,
         conflict_resolution=None,
         expected_existing_version=None,
         enforce_unique_invoice: bool = True,
+        settlement_adjustment: int = 0,
     ) -> str:
         """Transactional core for creating a single/multi-item service invoice + optional installment/check."""
         bumped_ver = None
@@ -6172,27 +8397,63 @@ class DatabaseManager:
                 if not srv:
                     raise ValueError("تعرفه خدمت یافت نشد.")
             desc = str(raw.get("description") or "").strip()
-            sfee = self._batch_integer(raw.get("service_fee"), "هزینه خدمت")
-            scost = self._batch_integer(raw.get("side_cost", 0), "هزینه جانبی")
-            total_fee = self._batch_integer(total_fee + sfee, "جمع کل فاکتور خدمات")
+            q = self._batch_integer(raw.get("qty", 1) or 1, "تعداد خدمت", minimum=1)
+            raw_unit_fee = raw.get("unit_service_fee", raw.get("actual_unit_price"))
+            if raw_unit_fee is not None:
+                unit_fee = self._batch_integer(raw_unit_fee, "هزینه واحد خدمت")
+            else:
+                sfee_raw = self._batch_integer(raw.get("service_fee"), "هزینه خدمت")
+                unit_fee = sfee_raw if q == 1 else (sfee_raw // q)
+            hist_t = self._batch_integer(
+                srv["default_fee"] if srv else raw.get("historical_tariff", unit_fee),
+                "تعرفه تاریخی",
+            )
+            var_choice_s = str(raw.get("variance_choice") or "").strip()
+            lp_s = pricing_domain.compute_line_pricing(
+                hist_t, unit_fee, q, variance_choice=var_choice_s, context=pricing_domain.CONTEXT_CUSTOMER
+            )
+            sfee = self._sqlite_integer(int(lp_s["line_total"]), "هزینه کل خدمت")
+            if int(lp_s["line_total"]) == (hist_t * q) and unit_fee != hist_t:
+                unit_fee = hist_t
+            item_extra = (
+                0
+                if int(extra_cost_total or 0) > 0
+                else self._batch_integer(
+                    raw.get("item_extra_cost", raw.get("extra_cost_share", raw.get("side_cost", 0))),
+                    "هزینه جانبی خدمت",
+                )
+            )
+            total_fee = self._batch_integer(total_fee + sfee + item_extra, "جمع کل فاکتور خدمات")
             resolved_lines.append({
                 "service_id": sid,
                 "service_type": srv["service_type"] if srv else str(raw.get("service_type") or "خدمات عمومی"),
                 "service_name": srv["name"] if srv else (str(raw.get("service_name") or "").strip() or desc or "خدمت متفرقه"),
-                "historical_tariff": self._batch_integer(srv["default_fee"] if srv else sfee, "تعرفه تاریخی"),
+                "historical_tariff": hist_t,
+                "qty": q,
+                "unit_service_fee": unit_fee,
                 "service_fee": sfee,
-                "side_cost": scost,
+                "item_extra_cost": item_extra,
+                "side_cost": 0,
                 "description": desc,
             })
 
         total_invoice_bill = self._batch_integer(total_fee + int(extra_cost_total or 0), "جمع کل فاکتور خدمات")
 
         req_status = normalize_settlement_status_label(settlement_status) if settlement_status is not None else None
-        if installment_plan:
-            if paid_amount > total_invoice_bill:
-                raise ValueError("پیش‌پرداخت نمی‌تواند بیشتر از مبلغ کل فاکتور خدمات باشد.")
-            if total_invoice_bill - paid_amount <= 0 and req_status != "تسویه‌شده":
-                raise ValueError("برای فروش اقساطی خدمات باید مبلغی پس از پیش‌پرداخت باقی بماند.")
+        has_inst_comp = bool(
+            settlement_components
+            and any(isinstance(c, dict) and str(c.get("method") or "").strip().lower() == "installment" and int(c.get("amount") or 0) > 0 for c in settlement_components)
+        )
+        has_chk_comp = bool(
+            settlement_components
+            and any(isinstance(c, dict) and str(c.get("method") or "").strip().lower() == "check" and int(c.get("amount") or 0) > 0 for c in settlement_components)
+        )
+        if installment_plan or has_inst_comp:
+            if settlement_components is None:
+                if paid_amount > total_invoice_bill:
+                    raise ValueError("پیش‌پرداخت نمی‌تواند بیشتر از مبلغ کل فاکتور خدمات باشد.")
+                if total_invoice_bill - paid_amount <= 0 and req_status != settlement_domain.PROGRESS_SETTLED:
+                    raise ValueError("برای فروش اقساطی خدمات باید مبلغی پس از پیش‌پرداخت باقی بماند.")
             if customer_id is None and customer_name and customer_name != "مشتری حضوری":
                 customer_id = self.get_or_create_customer(
                     customer_name,
@@ -6209,7 +8470,7 @@ class DatabaseManager:
             ).fetchone()
             if cust_row:
                 customer_id = int(cust_row["id"])
-            elif resolved_payment_type == "check":
+            elif resolved_payment_type == "check" or has_chk_comp:
                 customer_id = self.get_or_create_customer(
                     customer_name,
                     phone=customer_phone,
@@ -6217,30 +8478,40 @@ class DatabaseManager:
                     operator_name=operator_name,
                 )
 
-        if installment_plan:
+        if settlement_components is not None:
+            inv_paid_initial = 0
+            inv_status = settlement_domain.PROGRESS_UNSETTLED
+        elif installment_plan:
             inv_paid_initial = paid_amount
-            inv_status = "تسویه‌شده" if (req_status == "تسویه‌شده" or paid_amount >= total_invoice_bill) else "تسویه جزئی"
-        elif req_status == "تسویه‌شده":
-            inv_status = "تسویه‌شده"
+            inv_status = (
+                settlement_domain.PROGRESS_SETTLED if paid_amount >= total_invoice_bill
+                else (settlement_domain.PROGRESS_PARTIAL if paid_amount > 0 else settlement_domain.PROGRESS_UNSETTLED)
+            )
+        elif resolved_payment_type == "check":
+            if clean_chk_status == "cleared":
+                inv_paid_initial = total_invoice_bill
+                inv_status = settlement_domain.PROGRESS_SETTLED
+            else:
+                inv_paid_initial = 0
+                inv_status = settlement_domain.PROGRESS_UNSETTLED
+        elif req_status == settlement_domain.PROGRESS_SETTLED:
+            inv_status = settlement_domain.PROGRESS_SETTLED
             inv_paid_initial = (
                 int(paid_amount)
                 if (paid_amount is not None and int(paid_amount) > 0)
                 else total_invoice_bill
             )
-        elif req_status == "تسویه‌نشده":
-            inv_status = "تسویه‌نشده"
+        elif req_status == settlement_domain.PROGRESS_UNSETTLED:
+            inv_status = settlement_domain.PROGRESS_UNSETTLED
             inv_paid_initial = 0
-        elif req_status == "تسویه جزئی":
-            inv_status = "تسویه جزئی"
+        elif req_status == settlement_domain.PROGRESS_PARTIAL:
+            inv_status = settlement_domain.PROGRESS_PARTIAL
             inv_paid_initial = min(total_invoice_bill, paid_amount)
-        elif resolved_payment_type == "check":
-            inv_paid_initial = total_invoice_bill
-            inv_status = "تسویه‌شده"
         else:
             inv_paid_initial = min(total_invoice_bill, paid_amount)
             inv_status = (
-                "تسویه‌شده" if inv_paid_initial >= total_invoice_bill
-                else ("تسویه‌نشده" if inv_paid_initial == 0 else "تسویه جزئی")
+                settlement_domain.PROGRESS_SETTLED if inv_paid_initial >= total_invoice_bill
+                else (settlement_domain.PROGRESS_UNSETTLED if inv_paid_initial == 0 else settlement_domain.PROGRESS_PARTIAL)
             )
         if resolved_payment_type == "partial":
             resolved_payment_type = "cash"
@@ -6253,9 +8524,12 @@ class DatabaseManager:
             int(extra_cost_total or 0),
             [ln["service_fee"] for ln in resolved_lines],
             resolved_extra_mode,
+            quantities=[int(ln["qty"] or 1) for ln in resolved_lines],
         )
         inserted_rows = []
         for s_idx, line in enumerate(resolved_lines):
+            canon_extra = int(line.get("item_extra_cost") or 0) + int(srv_extra_shares[s_idx] or 0)
+            line["extra_cost_share"] = canon_extra
             cur = conn.execute(
                 """
                 INSERT INTO service_records (
@@ -6264,25 +8538,26 @@ class DatabaseManager:
                     historical_tariff, service_fee, side_cost, net_profit,
                     paid_amount, settlement_status, service_datetime, description,
                     settlement_subtype, check_due_date, check_status, customer_phone,
-                    customer_id, payment_type, extra_cost_share
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    customer_id, payment_type, extra_cost_share, qty, unit_service_fee
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     invoice_number, line["service_id"], line["service_type"], line["service_name"],
                     seller_employee_id, technician_employee_id, customer_name,
-                    line["historical_tariff"], line["service_fee"], line["side_cost"], 0,
-                    0, inv_status, service_datetime, line["description"],
+                    line["historical_tariff"], line["service_fee"],
+                    0, 0, inv_status, service_datetime, line["description"],
                     clean_subtype, clean_chk_due, clean_chk_status, customer_phone,
                     int(customer_id) if customer_id is not None else None,
-                    resolved_payment_type, srv_extra_shares[s_idx],
+                    "cash" if resolved_payment_type == "mixed" else resolved_payment_type,
+                    canon_extra, int(line["qty"]), int(line["unit_service_fee"]),
                 ),
             )
             inserted_rows.append({"id": int(cur.lastrowid), "line": line})
 
         first_rec_id = inserted_rows[0]["id"]
-        srv_date_only = service_datetime.split(" ")[0]
+        srv_date_only = self._canon_greg(service_datetime, conn=conn, default_today=True)
         first_inst_paid_amt = 0
-        if installment_plan and (total_invoice_bill - inv_paid_initial > 0):
+        if settlement_components is None and installment_plan and (total_invoice_bill - inv_paid_initial > 0):
             plan_res = self._create_installment_plan_tx(
                 conn=conn,
                 sale_id=None,
@@ -6302,23 +8577,10 @@ class DatabaseManager:
             )
             first_inst_paid_amt = int(plan_res.get("first_paid_amount") or 0)
 
-        if inv_status == "تسویه‌شده":
-            final_paid_total = inv_paid_initial + first_inst_paid_amt
-        else:
-            final_paid_total = min(total_invoice_bill, inv_paid_initial + first_inst_paid_amt)
-        if req_status in ("تسویه‌شده", "تسویه جزئی", "تسویه‌نشده"):
-            final_status = req_status
-        elif resolved_payment_type == "check":
-            final_status = "تسویه‌شده"
-        elif installment_plan:
-            final_status = (
-                "تسویه‌شده" if final_paid_total >= total_invoice_bill else "تسویه جزئی"
-            )
-        else:
-            final_status = inv_status
-
+        legacy_settled = min(total_invoice_bill, inv_paid_initial + first_inst_paid_amt) if not allow_excess_credit else (inv_paid_initial + first_inst_paid_amt)
         has_per_item_srv_settlement = (
-            not installment_plan
+            settlement_components is None
+            and not installment_plan
             and any(bool(row_info["line"].get("_per_item_settlement")) for row_info in inserted_rows)
         )
         total_net_profit = 0
@@ -6327,29 +8589,29 @@ class DatabaseManager:
             for row_info in inserted_rows:
                 line = row_info["line"]
                 l_tot = int(line["service_fee"])
-                l_st = str(line.get("settlement_status") or inv_status or "تسویه‌شده").strip()
                 l_pt = str(line.get("payment_type") or resolved_payment_type or "cash").strip().lower()
-                if l_st == "تسویه‌شده":
+                l_chk_st = settlement_domain.normalize_check_status_code(line.get("check_status")) if l_pt == "check" else ""
+                l_st = normalize_settlement_status_label(str(line.get("settlement_status") or inv_status or settlement_domain.PROGRESS_SETTLED))
+                if l_pt == "check" and l_chk_st != "cleared":
+                    l_st = settlement_domain.PROGRESS_UNSETTLED
+                    l_paid = 0
+                elif l_st == settlement_domain.PROGRESS_SETTLED:
                     l_paid = l_tot if line.get("paid_amount") is None else max(0, int(line.get("paid_amount") or 0))
-                elif l_st == "تسویه‌نشده":
+                elif l_st == settlement_domain.PROGRESS_UNSETTLED:
                     l_paid = 0
                     if l_pt == "cash":
                         l_pt = "partial"
                 else:
                     l_paid = min(l_tot, max(0, int(line.get("paid_amount") or 0)))
-                    if l_paid >= l_tot and l_tot > 0 and l_st != "فروش اقساطی":
-                        l_st = "تسویه‌شده"
-                    elif l_paid == 0 and l_st == "تسویه جزئی":
-                        l_st = "تسویه‌نشده"
-                    if l_st != "تسویه‌شده" and l_pt == "cash":
+                    l_st = normalize_settlement_status_label(l_st, l_pt, l_paid, l_tot)
+                    if l_st != settlement_domain.PROGRESS_SETTLED and l_pt == "cash":
                         l_pt = "partial"
                 l_sub = resolve_detailed_settlement_subtype(
                     l_pt, l_st, str(line.get("settlement_subtype") or clean_subtype), is_purchase=False
                 )
                 l_chk_due = str(line.get("check_due_date") or "").strip() if l_pt == "check" else ""
-                l_chk_st = str(line.get("check_status") or "").strip() if l_pt == "check" else ""
                 final_paid_total += l_paid
-                net_profit = self._sqlite_integer(l_paid - line["side_cost"], "سود خالص خدمت")
+                net_profit = self._sqlite_integer(l_tot - int(line.get("extra_cost_share") or 0), "سود خالص خدمت")
                 total_net_profit = self._sqlite_integer(total_net_profit + net_profit, "جمع سود خدمات")
                 conn.execute(
                     """UPDATE service_records
@@ -6358,74 +8620,111 @@ class DatabaseManager:
                        WHERE id=?""",
                     (l_paid, net_profit, l_st, l_sub, l_pt, l_chk_due, l_chk_st, row_info["id"]),
                 )
-            final_status = (
-                "تسویه‌شده" if final_paid_total >= total_invoice_bill
-                else ("تسویه‌نشده" if final_paid_total == 0 else "تسویه جزئی")
-            )
+            final_status = normalize_settlement_status_label("", paid_amount=final_paid_total, total_amount=total_invoice_bill)
             clean_subtype = resolve_detailed_settlement_subtype(
                 resolved_payment_type, final_status, clean_subtype, is_purchase=False
             )
-        else:
-            rem_paid = final_paid_total
-            for idx_line, row_info in enumerate(inserted_rows):
-                line = row_info["line"]
-                if final_status == "تسویه‌شده":
-                    l_paid = rem_paid if idx_line == len(inserted_rows) - 1 else min(line["service_fee"], rem_paid)
-                    rem_paid = max(0, rem_paid - l_paid)
-                    l_status = "تسویه‌شده"
-                elif final_paid_total >= total_invoice_bill:
-                    l_paid = line["service_fee"]
-                    l_status = "تسویه‌شده"
-                elif final_paid_total == 0:
-                    l_paid = 0
-                    l_status = "فروش اقساطی" if installment_plan else "تسویه‌نشده"
-                else:
-                    l_paid = min(line["service_fee"], rem_paid)
-                    rem_paid = max(0, rem_paid - l_paid)
-                    l_status = (
-                        "تسویه‌شده" if l_paid >= line["service_fee"]
-                        else ("فروش اقساطی" if installment_plan else ("تسویه‌نشده" if l_paid == 0 else "تسویه جزئی"))
-                    )
-                net_profit = self._sqlite_integer(l_paid - line["side_cost"], "سود خالص خدمت")
-                total_net_profit = self._sqlite_integer(total_net_profit + net_profit, "جمع سود خدمات")
-                conn.execute(
-                    "UPDATE service_records SET paid_amount=?, net_profit=?, settlement_status=? WHERE id=?",
-                    (l_paid, net_profit, l_status, row_info["id"]),
-                )
-
-        if inv_paid_initial > 0 and resolved_payment_type != "check":
-            conn.execute(
-                "INSERT INTO payments (ref_type, ref_id, amount, payment_date, notes) VALUES ('service', ?, ?, ?, ?)",
-                (
-                    first_rec_id,
-                    inv_paid_initial,
-                    srv_date_only,
-                    "پیش‌پرداخت فروش اقساطی خدمت" if installment_plan else "دریافت وجه هنگام ثبت خدمت",
-                ),
-            )
-        if first_inst_paid_amt > 0:
-            conn.execute(
-                "INSERT INTO payments (ref_type, ref_id, amount, payment_date, notes) VALUES ('service', ?, ?, ?, 'پرداخت قسط اول خدمت')",
-                (first_rec_id, first_inst_paid_amt, srv_date_only),
-            )
-
-        if resolved_payment_type == "check" and first_rec_id is not None:
-            self._record_check_tx(
+            ev_res, _c, _pt, _sb, _cd, _cs, _fp = self._apply_components_and_bundle_tx(
                 conn,
-                direction="receivable",
                 ref_type="service",
-                ref_id=first_rec_id,
+                primary_ref_id=first_rec_id,
                 invoice_number=invoice_number,
-                customer_id=customer_id,
+                party_id=customer_id,
                 party_name=customer_name,
                 party_phone=customer_phone,
-                amount=total_invoice_bill,
-                due_date=clean_chk_due,
-                status=clean_chk_status or "pending",
-                cleared_date=srv_date_only if clean_chk_status == "cleared" else "",
-                notes=resolved_lines[0]["description"],
+                total_amount=total_invoice_bill,
+                doc_date=srv_date_only,
+                direction=settlement_domain.DIRECTION_RECEIVABLE,
+                settlement_components=None,
+                legacy_payment_type=resolved_payment_type,
+                legacy_settled_paid=final_paid_total,
+                legacy_progress_state=final_status,
+                legacy_check_due_date=clean_chk_due,
+                legacy_check_status=clean_chk_status,
+                legacy_installment_plan=None,
+                legacy_first_inst_paid_amt=0,
                 operator_name=operator_name,
+                operator_id=operator_id or seller_employee_id,
+                allow_excess_credit=allow_excess_credit,
+                eval_time=eval_time,
+                notes=resolved_lines[0]["description"],
             )
+            final_status = ev_res.progress_state
+        else:
+            ev_res, _norm_comps, eff_ptype_db, eff_subtype_db, eff_chk_due_db, eff_chk_st_db, eff_first_inst_db = self._apply_components_and_bundle_tx(
+                conn,
+                ref_type="service",
+                primary_ref_id=first_rec_id,
+                invoice_number=invoice_number,
+                party_id=customer_id,
+                party_name=customer_name,
+                party_phone=customer_phone,
+                total_amount=total_invoice_bill,
+                doc_date=srv_date_only,
+                direction=settlement_domain.DIRECTION_RECEIVABLE,
+                settlement_components=settlement_components,
+                legacy_payment_type=resolved_payment_type,
+                legacy_settled_paid=legacy_settled,
+                legacy_progress_state=inv_status,
+                legacy_check_due_date=clean_chk_due,
+                legacy_check_status=clean_chk_status,
+                legacy_installment_plan=installment_plan,
+                legacy_first_inst_paid_amt=first_inst_paid_amt,
+                operator_name=operator_name,
+                operator_id=operator_id or seller_employee_id,
+                allow_excess_credit=allow_excess_credit,
+                eval_time=eval_time,
+                notes=resolved_lines[0]["description"],
+                settlement_adjustment=settlement_adjustment,
+            )
+            final_paid_total = min(ev_res.total_amount, ev_res.settled_paid)
+            final_status = ev_res.progress_state
+            clean_subtype = eff_subtype_db
+            clean_chk_due = eff_chk_due_db
+            clean_chk_status = eff_chk_st_db
+            first_inst_paid = eff_first_inst_db
+            rem_paid = final_paid_total
+            for row_info in inserted_rows:
+                line = row_info["line"]
+                line_extra = int(line.get("extra_cost_share") or 0)
+                l_cap = int(line["service_fee"]) + line_extra
+                l_paid = min(l_cap, rem_paid)
+                rem_paid = max(0, rem_paid - l_paid)
+                l_status = (
+                    final_status if len(inserted_rows) == 1
+                    else settlement_domain.normalize_settlement_status_label("", paid_amount=l_paid, total_amount=l_cap)
+                )
+                net_profit = self._sqlite_integer(int(line["service_fee"]) - line_extra, "سود خالص خدمت")
+                total_net_profit = self._sqlite_integer(total_net_profit + net_profit, "جمع سود خدمات")
+                conn.execute(
+                    """
+                    UPDATE service_records
+                    SET paid_amount=?, net_profit=?, settlement_status=?, settlement_subtype=?,
+                        check_due_date=?, check_status=?, payment_type=?
+                    WHERE id=?
+                    """,
+                    (
+                        l_paid, net_profit, l_status, clean_subtype, clean_chk_due,
+                        clean_chk_status, eff_ptype_db if eff_ptype_db in ("cash", "check", "installment", "partial") else "cash",
+                        row_info["id"],
+                    ),
+                )
+            if settlement_components is None:
+                if inv_paid_initial > 0 and resolved_payment_type != "check":
+                    conn.execute(
+                        "INSERT INTO payments (ref_type, ref_id, amount, payment_date, notes) VALUES ('service', ?, ?, ?, ?)",
+                        (
+                            first_rec_id,
+                            inv_paid_initial,
+                            srv_date_only,
+                            "پیش‌پرداخت فروش اقساطی خدمت" if installment_plan else "دریافت وجه هنگام ثبت خدمت",
+                        ),
+                    )
+                if first_inst_paid_amt > 0:
+                    conn.execute(
+                        "INSERT INTO payments (ref_type, ref_id, amount, payment_date, notes) VALUES ('service', ?, ?, ?, 'پرداخت قسط اول خدمت')",
+                        (first_rec_id, first_inst_paid_amt, srv_date_only),
+                    )
 
         self._upsert_invoice_header_tx(
             conn,
@@ -6447,7 +8746,7 @@ class DatabaseManager:
             notes=resolved_lines[0]["description"],
             operator_name=operator_name,
             forced_version=bumped_ver,
-            extra_cost_total=int(extra_cost_total or 0),
+            extra_cost_total=max(int(extra_cost_total or 0), sum(int(r["line"].get("extra_cost_share") or 0) for r in inserted_rows)),
             extra_cost_mode=resolved_extra_mode,
         )
 
@@ -6508,6 +8807,14 @@ class DatabaseManager:
             hdr_extra = int(hdr["extra_cost_total"] or 0) if hdr else 0
             tot_amt = int(hdr["total_amount"]) if hdr else (sum(int(it["service_fee"]) for it in item_dicts) + hdr_extra)
             paid_amt = int(hdr["paid_amount"]) if hdr else sum(int(it["paid_amount"] or 0) for it in item_dicts)
+            bundle = self._get_settlement_bundle_tx(conn, "service", inv_no)
+            checks_list = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM checks WHERE ref_type='service' AND invoice_number=? ORDER BY id ASC",
+                    (inv_no,),
+                ).fetchall()
+            ]
             return {
                 "invoice_number": inv_no,
                 "customer_id": first.get("customer_id"),
@@ -6526,6 +8833,8 @@ class DatabaseManager:
                 "check_due_date": str(hdr["check_due_date"] if hdr else first.get("check_due_date") or ""),
                 "check_status": str(hdr["check_status"] if hdr else first.get("check_status") or ""),
                 "installment_plan": dict(plan) if plan else None,
+                "settlement_bundle": bundle,
+                "checks": checks_list,
                 "description": str(hdr["notes"] if hdr else first.get("description") or ""),
                 "row_version": int(hdr["row_version"]) if hdr else int(first.get("row_version") or 1),
                 "items": item_dicts,
@@ -6549,10 +8858,15 @@ class DatabaseManager:
         check_due_date="",
         check_status="pending",
         installment_plan=None,
+        settlement_components=None,
         extra_cost_total=0,
         extra_cost_mode="proportional",
         operator_name="",
+        operator_id=None,
+        allow_excess_credit=False,
+        eval_time=None,
         expected_existing_version=None,
+        settlement_adjustment=0,
     ) -> str:
         """Atomically update a single/multi-item service invoice inside one write lock with OCC."""
         clean_inv = str(invoice_number or "").strip()
@@ -6574,12 +8888,17 @@ class DatabaseManager:
             check_due_date=check_due_date,
             check_status=check_status,
             installment_plan=installment_plan,
+            settlement_components=settlement_components,
             extra_cost_total=extra_cost_total,
             extra_cost_mode=extra_cost_mode,
             operator_name=operator_name,
+            operator_id=operator_id,
+            allow_excess_credit=allow_excess_credit,
+            eval_time=eval_time,
             conflict_resolution="replace",
             expected_existing_version=expected_existing_version,
             enforce_unique_invoice=True,
+            settlement_adjustment=settlement_adjustment,
         )
 
     def update_service_record(
@@ -6593,38 +8912,63 @@ class DatabaseManager:
         description,
         settlement_status=None,
         expected_row_version=None,
+        qty: int = 1,
+        unit_service_fee: Optional[int] = None,
     ):
-        service_fee = self._batch_integer(service_fee, "هزینه خدمت")
-        side_cost = self._batch_integer(side_cost, "هزینه جانبی")
+        self._require_perm_if_acting("services.edit", "ویرایش خدمت")
+        q = self._batch_integer(qty or 1, "تعداد خدمت", minimum=1)
+        if unit_service_fee is not None:
+            unit_fee = self._batch_integer(unit_service_fee, "هزینه واحد خدمت")
+            service_fee = self._sqlite_integer(unit_fee * q, "هزینه کل خدمت")
+        else:
+            service_fee = self._batch_integer(service_fee, "هزینه خدمت")
+            unit_fee = service_fee if q == 1 else (service_fee // q)
+        canon_extra = self._batch_integer(side_cost, "هزینه جانبی")
         paid_amount = self._batch_integer(paid_amount, "مبلغ دریافتی")
-        net_profit = self._sqlite_integer(paid_amount - side_cost, "سود خالص خدمت")
+        net_profit = self._sqlite_integer(service_fee - canon_extra, "سود خالص خدمت")
         customer_name = str(customer_name or "").strip()
         description = str(description or "").strip()
-        if settlement_status in ("تسویه‌شده", "تسویه‌نشده", "تسویه جزئی"):
-            status = settlement_status
+        if settlement_status in (
+            settlement_domain.PROGRESS_SETTLED,
+            settlement_domain.PROGRESS_UNSETTLED,
+            settlement_domain.PROGRESS_PARTIAL,
+            "تسویه‌شده",
+            "تسویه‌نشده",
+            "تسویه جزئی",
+        ):
+            status = settlement_domain.normalize_settlement_status_label(
+                settlement_status, "", paid_amount, service_fee + canon_extra
+            )
         else:
             status = (
-                "تسویه‌شده"
-                if paid_amount >= service_fee
-                else ("تسویه‌نشده" if paid_amount == 0 else "تسویه جزئی")
+                settlement_domain.PROGRESS_SETTLED
+                if paid_amount >= service_fee + canon_extra
+                else (
+                    settlement_domain.PROGRESS_UNSETTLED
+                    if paid_amount == 0
+                    else settlement_domain.PROGRESS_PARTIAL
+                )
             )
         def _tx(conn):
             self._check_row_version(conn, "service_records", record_id, expected_row_version, "خدمت")
             conn.execute(
                 """
                 UPDATE service_records SET seller_employee_id=?, customer_name=?,
-                service_fee=?, side_cost=?, net_profit=?, paid_amount=?, settlement_status=?, description=?
+                service_fee=?, side_cost=0, extra_cost_share=?, net_profit=?, paid_amount=?,
+                settlement_status=?, description=?, qty=?, unit_service_fee=?
                 WHERE id=?
             """,
                 (
                     seller_id,
                     customer_name,
                     service_fee,
-                    side_cost,
+                    canon_extra,
                     net_profit,
                     paid_amount,
                     status,
                     description,
+                    q,
+                    unit_fee,
                     record_id,
                 ),
             )
@@ -6638,6 +8982,7 @@ class DatabaseManager:
         self.run_write_transaction(_tx)
 
     def delete_service_record(self, record_id, expected_row_version=None):
+        self._require_perm_if_acting("services.delete", "حذف رکورد خدمت")
         def _tx(conn):
             if expected_row_version is not None:
                 self._check_row_version(conn, "service_records", record_id, expected_row_version, "خدمت")
@@ -6814,7 +9159,7 @@ class DatabaseManager:
         elif automatic:
             backup_dir = self.get_automatic_backup_directory()
             os.makedirs(backup_dir, exist_ok=True)
-            stamp = jdatetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            stamp = datetime_format.now_utc().astimezone(datetime_format.resolve_timezone(self._display_timezone_name())).strftime("%Y%m%d_%H%M%S")
             backup_file = os.path.join(backup_dir, f"{database_name}_backup_{stamp}.db")
             suffix = 1
             while os.path.exists(backup_file):
@@ -6825,7 +9170,7 @@ class DatabaseManager:
         else:
             target_dir = custom_dir or self.cfg.get("backup_dir") or os.path.dirname(database_path)
             os.makedirs(target_dir, exist_ok=True)
-            stamp = jdatetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            stamp = datetime_format.now_utc().astimezone(datetime_format.resolve_timezone(self._display_timezone_name())).strftime("%Y%m%d_%H%M%S")
             backup_file = os.path.join(target_dir, f"DaqiqBackup_{stamp}.db")
             suffix = 1
             base_file = backup_file
@@ -6845,7 +9190,7 @@ class DatabaseManager:
             not automatic and target_file and os.path.exists(backup_file)
         )
         if replace_manual_target:
-            stamp = jdatetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            stamp = datetime_format.now_utc().astimezone(datetime_format.resolve_timezone(self._display_timezone_name())).strftime("%Y%m%d_%H%M%S")
             suffix = 1
             write_file = os.path.join(
                 backup_dir, f".{database_name}_manual_{stamp}_{suffix:02d}.db"
@@ -6960,8 +9305,7 @@ class DatabaseManager:
                     pass
             raise
 
-        cal, tf = self._active_datetime_prefs()
-        self.cfg["last_backup_time"] = datetime_format.get_now_datetime(cal, tf)
+        self.cfg["last_backup_time"] = datetime_format.now_utc_iso()
         self.cfg["backup_dir"] = os.path.dirname(database_path) or "."
         if automatic:
             database_key = os.path.normcase(database_path)
@@ -6986,9 +9330,42 @@ class DatabaseManager:
 
     def restore_backup(self, backup_file_path):
         self._ensure_writable()
+        self._require_perm_if_acting("settings.edit", "بازیابی نسخه پشتیبان")
+        bpath = os.path.abspath(str(backup_file_path or ""))
+        if not os.path.isfile(bpath):
+            raise FileNotFoundError("فایل پشتیبان انتخاب‌شده وجود ندارد.")
+        if os.path.normcase(bpath) == os.path.normcase(os.path.abspath(self.db_path)):
+            raise ValueError("فایل پشتیبان انتخاب‌شده نمی‌تواند همان پایگاه داده فعال باشد.")
+        b_is_enc = self.is_database_file_encrypted(bpath)
+        if b_is_enc and not self._encryption_key:
+            raise ValueError("فایل پشتیبان رمزنگاری‌شده است؛ ابتدا رمز پایگاه داده فعلی را باز کنید.")
+        chk_conn = sqlite3.connect(bpath, timeout=5.0)
+        try:
+            if b_is_enc:
+                chk_conn.execute(f"PRAGMA key = {self._quote_key(self._encryption_key)}")
+            chk_conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            qc = chk_conn.execute("PRAGMA quick_check").fetchone()
+            if not qc or str(qc[0]).lower() != "ok":
+                raise RuntimeError("آزمون سلامت فایل پشتیبان ناموفق بود.")
+            b_ver_row = chk_conn.execute("PRAGMA user_version").fetchone()
+            b_ver = int(b_ver_row[0] or 0) if b_ver_row else 0
+            if b_ver != SCHEMA_VERSION:
+                raise IncompatibleDatabaseError(
+                    f"نسخه ساختار فایل پشتیبان ({b_ver}) با نسخه مورد نیاز برنامه {APP_VERSION} ({SCHEMA_VERSION}) سازگار نیست. "
+                    "برای جلوگیری از آسیب به اطلاعات، بازیابی لغو شد و فایل‌های شما بدون تغییر باقی ماندند."
+                )
+        except IncompatibleDatabaseError:
+            raise
+        except Exception as exc:
+            raise ValueError("فایل پشتیبان معتبر نیست یا رمز عبور آن با پایگاه داده فعلی سازگار نیست.") from exc
+        finally:
+            try:
+                chk_conn.close()
+            except Exception:
+                pass
         self.create_backup()
+        self._close_cached_conn()
         self.sync_database()
-        shutil.copyfile(backup_file_path, self.db_path)
         for ext in ("-wal", "-shm"):
             wal_file = self.db_path + ext
             if os.path.exists(wal_file):
@@ -6996,6 +9373,18 @@ class DatabaseManager:
                     os.remove(wal_file)
                 except OSError:
                     pass
+        shutil.copyfile(bpath, self.db_path)
+        for ext in ("-wal", "-shm"):
+            wal_file = self.db_path + ext
+            if os.path.exists(wal_file):
+                try:
+                    os.remove(wal_file)
+                except OSError:
+                    pass
+        if not self.is_password_protected():
+            self._encryption_key = None
+        self.init_db()
+        self._normalize_application_config()
 
     # =========================================================================
     # مدیریت رمز و امنیت پایگاه داده با استاندارد SQLCipher (AES-256)
@@ -7017,10 +9406,11 @@ class DatabaseManager:
                 return True
         try:
             conn = sqlite3.connect(self.db_path, timeout=5.0)
-            esc_key = str(key).replace("'", "''")
-            conn.execute(f"PRAGMA key = '{esc_key}'")
-            row = conn.execute("SELECT value FROM settings WHERE key='db_require_startup_password'").fetchone()
-            conn.close()
+            try:
+                conn.execute(f"PRAGMA key = {self._quote_key(key)}")
+                row = conn.execute("SELECT value FROM settings WHERE key='db_require_startup_password'").fetchone()
+            finally:
+                conn.close()
             if row:
                 return str(row[0]).strip() != "0"
         except Exception:
@@ -7035,10 +9425,11 @@ class DatabaseManager:
             return
         try:
             conn = sqlite3.connect(self.db_path, timeout=5.0)
-            esc_key = str(valid_password).replace("'", "''")
-            conn.execute(f"PRAGMA key = '{esc_key}'")
-            row = conn.execute("SELECT value FROM settings WHERE key='db_require_startup_password'").fetchone()
-            conn.close()
+            try:
+                conn.execute(f"PRAGMA key = {self._quote_key(valid_password)}")
+                row = conn.execute("SELECT value FROM settings WHERE key='db_require_startup_password'").fetchone()
+            finally:
+                conn.close()
             prompt_required = str(row[0]).strip() != "0" if row else True
             if not prompt_required:
                 SecureCredentialStore.store_database_credential(self.db_path, valid_password)
@@ -7051,16 +9442,21 @@ class DatabaseManager:
         """Verify provided password against SQLCipher encryption key."""
         clean_pwd = str(raw_password or "")
         if not self.is_password_protected():
-            return clean_pwd == ""
+            return clean_pwd.strip() == ""
+        eff_pwd = ""
         if self._verify_key_on_file(clean_pwd):
+            eff_pwd = clean_pwd
+        elif clean_pwd.strip() != clean_pwd and self._verify_key_on_file(clean_pwd.strip()):
+            eff_pwd = clean_pwd.strip()
+        if eff_pwd:
             self._close_cached_conn()
-            self._encryption_key = clean_pwd
+            self._encryption_key = eff_pwd
             try:
                 self.init_db()
                 self._normalize_application_config()
             except Exception:
                 pass
-            self.self_heal_vault_credential(clean_pwd)
+            self.self_heal_vault_credential(eff_pwd)
             return True
         return False
 
@@ -7072,10 +9468,11 @@ class DatabaseManager:
         if stored and self._verify_key_on_file(stored):
             try:
                 conn = sqlite3.connect(self.db_path, timeout=5.0)
-                esc_stored = str(stored).replace("'", "''")
-                conn.execute(f"PRAGMA key = '{esc_stored}'")
-                row = conn.execute("SELECT value FROM settings WHERE key='db_require_startup_password'").fetchone()
-                conn.close()
+                try:
+                    conn.execute(f"PRAGMA key = {self._quote_key(stored)}")
+                    row = conn.execute("SELECT value FROM settings WHERE key='db_require_startup_password'").fetchone()
+                finally:
+                    conn.close()
                 if row and str(row[0]).strip() == "0":
                     return True
             except Exception:
@@ -7101,6 +9498,7 @@ class DatabaseManager:
     def set_database_password(self, new_password: str, require_startup_prompt: bool = True):
         """Encrypt an unencrypted database with true SQLCipher AES-256."""
         self._ensure_writable()
+        self._require_perm_if_acting("settings.edit", "تنظیم رمز پایگاه داده")
         clean_pwd = str(new_password or "").strip()
         if not clean_pwd:
             raise ValueError("رمز عبور پایگاه داده نمی‌تواند خالی باشد.")
@@ -7120,18 +9518,24 @@ class DatabaseManager:
 
         try:
             conn = sqlite3.connect(self.db_path, timeout=30)
-            conn.execute(f"ATTACH DATABASE '{temp_enc}' AS encrypted KEY {self._quote_key(clean_pwd)}")
-            conn.execute("SELECT sqlcipher_export('encrypted')")
-            conn.execute("DETACH DATABASE encrypted")
-            conn.close()
+            try:
+                uv_row = conn.execute("PRAGMA user_version").fetchone()
+                src_uv = int(uv_row[0] or SCHEMA_VERSION) if uv_row else SCHEMA_VERSION
+                conn.execute(f"ATTACH DATABASE {self._quote_key(temp_enc)} AS encrypted KEY {self._quote_key(clean_pwd)}")
+                conn.execute("SELECT sqlcipher_export('encrypted')")
+                conn.execute("DETACH DATABASE encrypted")
+            finally:
+                conn.close()
 
             test_conn = sqlite3.connect(temp_enc, timeout=30)
-            test_conn.execute(f"PRAGMA key = {self._quote_key(clean_pwd)}")
-            test_conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            test_conn.commit()
-            integrity = test_conn.execute("PRAGMA cipher_integrity_check").fetchall()
-            quick = test_conn.execute("PRAGMA quick_check").fetchone()
-            test_conn.close()
+            try:
+                test_conn.execute(f"PRAGMA key = {self._quote_key(clean_pwd)}")
+                test_conn.execute(f"PRAGMA user_version = {src_uv}")
+                test_conn.commit()
+                integrity = test_conn.execute("PRAGMA cipher_integrity_check").fetchall()
+                quick = test_conn.execute("PRAGMA quick_check").fetchone()
+            finally:
+                test_conn.close()
 
             if (integrity and integrity[0][0] != "ok") or (not quick or quick[0] != "ok"):
                 raise RuntimeError("خطا در آزمون یکپارچگی پایگاه داده رمزنگاری‌شده.")
@@ -7165,6 +9569,7 @@ class DatabaseManager:
     def change_database_password(self, old_password: str, new_password: str, require_startup_prompt: bool = None):
         """Change the password on an encrypted database using SQLCipher PRAGMA rekey."""
         self._ensure_writable()
+        self._require_perm_if_acting("settings.edit", "تغییر رمز پایگاه داده")
         if not self.is_password_protected():
             raise ValueError("این پایگاه داده رمز ندارد؛ از گزینه تعیین رمز استفاده کنید.")
         clean_old = str(old_password or "").strip()
@@ -7206,6 +9611,7 @@ class DatabaseManager:
     def remove_database_password(self, current_password: str):
         """Decrypt an encrypted database back to plain SQLite."""
         self._ensure_writable()
+        self._require_perm_if_acting("settings.edit", "حذف رمز پایگاه داده")
         if not self.is_password_protected():
             return
         clean_cur = str(current_password or "").strip()
@@ -7225,17 +9631,23 @@ class DatabaseManager:
 
         try:
             conn = sqlite3.connect(self.db_path, timeout=30)
-            conn.execute(f"PRAGMA key = {self._quote_key(clean_cur)}")
-            conn.execute(f"ATTACH DATABASE '{temp_dec}' AS plaintext KEY ''")
-            conn.execute("SELECT sqlcipher_export('plaintext')")
-            conn.execute("DETACH DATABASE plaintext")
-            conn.close()
+            try:
+                conn.execute(f"PRAGMA key = {self._quote_key(clean_cur)}")
+                uv_row = conn.execute("PRAGMA user_version").fetchone()
+                src_uv = int(uv_row[0] or SCHEMA_VERSION) if uv_row else SCHEMA_VERSION
+                conn.execute(f"ATTACH DATABASE {self._quote_key(temp_dec)} AS plaintext KEY ''")
+                conn.execute("SELECT sqlcipher_export('plaintext')")
+                conn.execute("DETACH DATABASE plaintext")
+            finally:
+                conn.close()
 
             test_conn = sqlite3.connect(temp_dec, timeout=30)
-            test_conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            test_conn.commit()
-            quick = test_conn.execute("PRAGMA quick_check").fetchone()
-            test_conn.close()
+            try:
+                test_conn.execute(f"PRAGMA user_version = {src_uv}")
+                test_conn.commit()
+                quick = test_conn.execute("PRAGMA quick_check").fetchone()
+            finally:
+                test_conn.close()
 
             if not quick or quick[0] != "ok":
                 raise RuntimeError("خطا در آزمون یکپارچگی نسخه غیررمزنگاری‌شده.")
@@ -7266,6 +9678,7 @@ class DatabaseManager:
     def set_startup_password_prompt_required(self, required: bool):
         """Toggle whether password is required on application startup."""
         self._ensure_writable()
+        self._require_perm_if_acting("settings.edit", "تغییر وضعیت درخواست رمز در شروع")
         req_str = "1" if required else "0"
         self.set_setting("db_require_startup_password", req_str)
         if required:
@@ -7276,7 +9689,7 @@ class DatabaseManager:
         save_app_config(self.cfg)
 
     # =========================================================================
-    # مشتریان، فروش اقساطی و آمار نموداری (v4.10.0 - REQ-05, REQ-06, REQ-00)
+    # مشتریان، فروش اقساطی و آمار نموداری
     # =========================================================================
     @staticmethod
     def build_installment_schedule(
@@ -7310,8 +9723,7 @@ class DatabaseManager:
             amt = base_amt + (remainder if idx == n - 1 else 0)
             if base_greg is not None:
                 target_g = base_greg + timedelta(days=idx * step_days)
-                ny, nm, nd = datetime_format.from_gregorian_date(target_g, active_cal)
-                due = f"{ny:04d}/{nm:02d}/{nd:02d}"
+                due = target_g.isoformat()
             else:
                 due = start_date
             rows.append({
@@ -7340,7 +9752,7 @@ class DatabaseManager:
         clean_addr = str(address or "").strip()
         clean_notes = str(notes or "").strip()
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.now_utc_iso()
 
         def _resolve(connection):
             if clean_phone:
@@ -7377,11 +9789,12 @@ class DatabaseManager:
         notes: str = "",
         operator_name: str = "",
     ) -> int:
+        self._require_perm_if_acting("customers.create", "ثبت مشتری")
         clean_name = str(name or "").strip()
         if not clean_name:
             raise ValueError("نام مشتری را وارد کنید.")
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.now_utc_iso()
 
         def _tx(conn):
             cur = conn.execute(
@@ -7417,11 +9830,12 @@ class DatabaseManager:
         expected_row_version: Optional[int] = None,
     ) -> None:
         cid = self._batch_integer(customer_id, "شناسه مشتری", minimum=1)
+        self._require_perm_if_acting("customers.edit", "ویرایش مشتری")
         clean_name = str(name or "").strip()
         if not clean_name:
             raise ValueError("نام مشتری نمی‌تواند خالی باشد.")
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.now_utc_iso()
 
         def _tx(conn):
             if expected_row_version is not None:
@@ -7491,6 +9905,8 @@ class DatabaseManager:
             for inv_no in sale_invs:
                 if int(conn.execute("SELECT COUNT(*) FROM sales WHERE invoice_number=?", (inv_no,)).fetchone()[0] or 0) == 0:
                     conn.execute("DELETE FROM checks WHERE ref_type='sale' AND invoice_number=?", (inv_no,))
+                    conn.execute("DELETE FROM settlement_bundles WHERE ref_type='sale' AND invoice_number=?", (inv_no,))
+                    conn.execute("DELETE FROM payment_events WHERE ref_type='sale' AND invoice_number=?", (inv_no,))
                     conn.execute("DELETE FROM invoice_headers WHERE invoice_kind='sale' AND invoice_number=?", (inv_no,))
 
             srv_rows = conn.execute(
@@ -7512,6 +9928,8 @@ class DatabaseManager:
             for inv_no in srv_invs:
                 if int(conn.execute("SELECT COUNT(*) FROM service_records WHERE invoice_number=?", (inv_no,)).fetchone()[0] or 0) == 0:
                     conn.execute("DELETE FROM checks WHERE ref_type='service' AND invoice_number=?", (inv_no,))
+                    conn.execute("DELETE FROM settlement_bundles WHERE ref_type='service' AND invoice_number=?", (inv_no,))
+                    conn.execute("DELETE FROM payment_events WHERE ref_type='service' AND invoice_number=?", (inv_no,))
                     conn.execute("DELETE FROM invoice_headers WHERE invoice_kind='service' AND invoice_number=?", (inv_no,))
 
             conn.execute(
@@ -7520,6 +9938,19 @@ class DatabaseManager:
             )
             conn.execute(f"DELETE FROM installment_plans WHERE customer_id IN ({marks})", cids)
             conn.execute(f"DELETE FROM checks WHERE customer_id IN ({marks})", cids)
+            pf_nums = [
+                str(r["proforma_number"] or "").strip()
+                for r in conn.execute(
+                    f"SELECT proforma_number FROM proforma_invoices WHERE customer_id IN ({marks})",
+                    cids,
+                ).fetchall()
+                if str(r["proforma_number"] or "").strip()
+            ]
+            if pf_nums:
+                p_marks = ",".join("?" for _ in pf_nums)
+                conn.execute(f"DELETE FROM settlement_bundles WHERE ref_type='proforma' AND invoice_number IN ({p_marks})", pf_nums)
+                conn.execute(f"DELETE FROM payment_events WHERE ref_type='proforma' AND invoice_number IN ({p_marks})", pf_nums)
+            conn.execute(f"DELETE FROM payment_events WHERE ref_type='party' AND party_id IN ({marks})", cids)
             conn.execute(
                 f"DELETE FROM proforma_items WHERE proforma_id IN (SELECT id FROM proforma_invoices WHERE customer_id IN ({marks}))",
                 cids,
@@ -7536,6 +9967,7 @@ class DatabaseManager:
         expected_row_version: Optional[int] = None,
     ) -> None:
         cid = self._batch_integer(customer_id, "شناسه مشتری", minimum=1)
+        self._require_perm_if_acting("customers.delete", "حذف مشتری")
 
         def _tx(conn):
             if expected_row_version is not None:
@@ -7576,19 +10008,21 @@ class DatabaseManager:
             cal_type=cal_type,
         )
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.now_utc_iso()
         first_paid_flag = bool(first_installment_paid)
         first_paid_amt = int(schedule[0]["due_amount"]) if (first_paid_flag and schedule) else 0
-        paid_date_first = str(sale_date or start_due_date or "").split(" ")[0].strip()
+        start_due_date = self._canon_greg(start_due_date, conn=conn, default_today=True)
+        paid_date_first = self._canon_greg(sale_date or start_due_date, conn=conn, default_today=True)
         plan_status = "completed" if (first_paid_flag and len(schedule) == 1) else "active"
+        due_tz = self._active_timezone_name(conn=conn)
         cur = conn.execute(
             """
             INSERT INTO installment_plans (
                 sale_id, customer_id, total_bill, down_payment, financed_amount,
                 installment_count, interval_days, start_due_date, status, notes,
                 last_modified_by, last_modified_at, first_installment_paid,
-                ref_type, service_record_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ref_type, service_record_id, due_timezone
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 sale_id,
@@ -7606,6 +10040,7 @@ class DatabaseManager:
                 1 if first_paid_flag else 0,
                 clean_ref_type,
                 service_record_id,
+                due_tz,
             ),
         )
         plan_id = int(cur.lastrowid)
@@ -7623,13 +10058,14 @@ class DatabaseManager:
                 ("پرداخت قسط اول هنگام ثبت خدمت" if clean_ref_type == "service" else "پرداخت قسط اول هنگام خرید") if is_first_paid else "",
                 mod_by,
                 mod_at,
+                due_tz,
             ))
         conn.executemany(
             """
             INSERT INTO installment_payments (
                 plan_id, installment_no, due_date, due_amount, paid_amount, paid_date,
-                status, notes, last_modified_by, last_modified_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                status, notes, last_modified_by, last_modified_at, due_timezone
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             rows_to_insert,
         )
@@ -7647,15 +10083,20 @@ class DatabaseManager:
         notes: str = "",
         operator_name: str = "",
         expected_row_version: Optional[int] = None,
+        operator_id: Optional[int] = None,
+        eval_time: Any = None,
+        variance_choice: str = "",
     ) -> dict:
         iid = self._batch_integer(installment_id, "شناسه قسط", minimum=1)
+        self._require_perm_if_acting(("customers.edit", "sales.edit"), "پرداخت قسط مشتری")
         amt = self._batch_integer(pay_amount, "مبلغ پرداختی قسط", minimum=1)
-        p_date = str(payment_date or "").strip()
+        p_date = self._canon_greg(payment_date)
         if not p_date:
             raise ValueError("تاریخ پرداخت قسط مشخص نشده است.")
         clean_notes = str(notes or "").strip()
+        vchoice_raw = str(variance_choice or "").strip()
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.now_utc_iso()
 
         def _tx(conn):
             if expected_row_version is not None:
@@ -7674,36 +10115,96 @@ class DatabaseManager:
             rem_due = int(row["due_amount"]) - int(row["paid_amount"])
             if rem_due <= 0:
                 raise ValueError("این قسط قبلاً به‌طور کامل تسویه شده است.")
+            adj_events = []
+            obl_delta = 0
+            new_due_amt = int(row["due_amount"])
+            inst_apply_amt = amt
+            allow_excess = False
             if amt > rem_due:
-                raise ValueError(
-                    f"مبلغ پرداختی ({amt:,} تومان) نمی‌تواند از مانده همین قسط ({rem_due:,} تومان) بیشتر باشد."
+                if not vchoice_raw:
+                    raise ValueError(
+                        f"مبلغ پرداختی ({amt:,} تومان) نمی‌تواند از مانده همین قسط ({rem_due:,} تومان) بیشتر باشد."
+                    )
+                resolved_vc = pricing_domain.normalize_variance_choice(vchoice_raw, amt - rem_due)
+                excess = amt - rem_due
+                if resolved_vc == pricing_domain.CHOICE_SETTLED_CREDIT:
+                    inst_apply_amt = rem_due
+                    allow_excess = True
+                    adj_events.append(
+                        settlement_domain.PaymentEvent(
+                            event_type=settlement_domain.EVENT_OVERPAYMENT_CREDIT,
+                            method=settlement_domain.METHOD_INSTALLMENT,
+                            amount=excess,
+                            affects_settled=1,
+                            direction=settlement_domain.DIRECTION_RECEIVABLE,
+                            operator_id=operator_id,
+                            operator_name=mod_by,
+                            note=f"طلب مازاد پرداخت قسط #{row['installment_no']}: {excess:,} ت",
+                            installment_slot_id=f"cust_{iid}",
+                        ).to_dict()
+                    )
+                else:
+                    new_due_amt += excess
+                    obl_delta = excess
+                    adj_events.append(
+                        settlement_domain.PaymentEvent(
+                            event_type=settlement_domain.EVENT_ADJUSTMENT,
+                            method=settlement_domain.METHOD_INSTALLMENT,
+                            amount=excess,
+                            affects_settled=0,
+                            direction=settlement_domain.DIRECTION_RECEIVABLE,
+                            operator_id=operator_id,
+                            operator_name=mod_by,
+                            note=f"تشدید قسط #{row['installment_no']}: {excess:,} ت",
+                            installment_slot_id=f"cust_{iid}",
+                        ).to_dict()
+                    )
+            elif amt < rem_due and vchoice_raw and pricing_domain.normalize_variance_choice(vchoice_raw, amt - rem_due) == pricing_domain.CHOICE_DISCOUNT:
+                disc_amt = rem_due - amt
+                new_due_amt = int(row["paid_amount"]) + amt
+                obl_delta = -disc_amt
+                adj_events.append(
+                    settlement_domain.PaymentEvent(
+                        event_type=settlement_domain.EVENT_ADJUSTMENT,
+                        method=settlement_domain.METHOD_INSTALLMENT,
+                        amount=disc_amt,
+                        affects_settled=0,
+                        direction=settlement_domain.DIRECTION_RECEIVABLE,
+                        operator_id=operator_id,
+                        operator_name=mod_by,
+                        note=f"تخفیف تسویه قسط #{row['installment_no']}: {disc_amt:,} ت",
+                        installment_slot_id=f"cust_{iid}",
+                    ).to_dict()
                 )
-            new_paid = int(row["paid_amount"]) + amt
-            new_status = "paid" if new_paid >= int(row["due_amount"]) else "partial"
+            new_paid = int(row["paid_amount"]) + inst_apply_amt
+            new_status = "paid" if new_paid >= new_due_amt else "partial"
             merged_note = clean_notes or str(row["notes"] or "")
             conn.execute(
                 """
                 UPDATE installment_payments
-                SET paid_amount=?, paid_date=?, status=?, notes=?,
+                SET due_amount=?, paid_amount=?, paid_date=?, status=?, notes=?,
                     last_modified_by=?, last_modified_at=?
                 WHERE id=?
                 """,
-                (new_paid, p_date, new_status, merged_note, mod_by, mod_at, iid),
+                (new_due_amt, new_paid, p_date, new_status, merged_note, mod_by, mod_at, iid),
             )
             plan_ref_type = str(row["ref_type"] or "sale")
             inv_no = ""
+            primary_ref_id = 0
             if plan_ref_type == "service" and row["service_record_id"] is not None:
                 srv_id = int(row["service_record_id"])
+                primary_ref_id = srv_id
                 srv_row = conn.execute(
-                    "SELECT invoice_number, service_fee, paid_amount, side_cost FROM service_records WHERE id=?",
+                    "SELECT invoice_number, service_fee, paid_amount, COALESCE(extra_cost_share, 0) AS extra_cost_share FROM service_records WHERE id=?",
                     (srv_id,),
                 ).fetchone()
                 if srv_row:
                     inv_no = str(srv_row["invoice_number"] or "").strip()
-                    new_srv_paid = min(int(srv_row["service_fee"]), int(srv_row["paid_amount"]) + amt)
-                    srv_status = "تسویه‌شده" if new_srv_paid >= int(srv_row["service_fee"]) else "تسویه جزئی"
+                    srv_extra = int(srv_row["extra_cost_share"] or 0)
+                    new_srv_paid = min(int(srv_row["service_fee"]) + srv_extra, int(srv_row["paid_amount"]) + inst_apply_amt)
+                    srv_status = normalize_settlement_status_label("", paid_amount=new_srv_paid, total_amount=int(srv_row["service_fee"]) + srv_extra)
                     srv_sub = resolve_detailed_settlement_subtype("installment", srv_status, is_purchase=False)
-                    new_net_prof = self._sqlite_integer(new_srv_paid - int(srv_row["side_cost"] or 0), "سود خالص خدمت")
+                    new_net_prof = self._sqlite_integer(int(srv_row["service_fee"]) - srv_extra, "سود خالص خدمت")
                     conn.execute(
                         "UPDATE service_records SET paid_amount=?, net_profit=?, settlement_status=?, settlement_subtype=? WHERE id=?",
                         (new_srv_paid, new_net_prof, srv_status, srv_sub, srv_id),
@@ -7718,8 +10219,8 @@ class DatabaseManager:
                         (inv_no,),
                     ).fetchone()
                     if hdr:
-                        h_paid = min(int(hdr["total_amount"]), int(hdr["paid_amount"]) + amt)
-                        h_st = "تسویه‌شده" if h_paid >= int(hdr["total_amount"]) else "تسویه جزئی"
+                        h_paid = min(int(hdr["total_amount"]), int(hdr["paid_amount"]) + inst_apply_amt)
+                        h_st = normalize_settlement_status_label("", paid_amount=h_paid, total_amount=int(hdr["total_amount"]))
                         h_sub = resolve_detailed_settlement_subtype("installment", h_st, is_purchase=False)
                         conn.execute(
                             "UPDATE invoice_headers SET paid_amount=?, settlement_status=?, settlement_subtype=?, last_modified_by=?, last_modified_at=? WHERE id=?",
@@ -7727,13 +10228,14 @@ class DatabaseManager:
                         )
             elif row["sale_id"] is not None:
                 sale_id = int(row["sale_id"])
+                primary_ref_id = sale_id
                 sale_row = conn.execute(
                     "SELECT invoice_number, total_amount, paid_amount FROM sales WHERE id=?", (sale_id,)
                 ).fetchone()
                 if sale_row:
                     inv_no = str(sale_row["invoice_number"] or "").strip()
-                    new_sale_paid = min(int(sale_row["total_amount"]), int(sale_row["paid_amount"]) + amt)
-                    sale_status = "تسویه‌شده" if new_sale_paid >= int(sale_row["total_amount"]) else "تسویه جزئی"
+                    new_sale_paid = min(int(sale_row["total_amount"]), int(sale_row["paid_amount"]) + inst_apply_amt)
+                    sale_status = normalize_settlement_status_label("", paid_amount=new_sale_paid, total_amount=int(sale_row["total_amount"]))
                     sale_sub = resolve_detailed_settlement_subtype("installment", sale_status, is_purchase=False)
                     conn.execute(
                         "UPDATE sales SET paid_amount=?, settlement_status=?, settlement_subtype=? WHERE id=?",
@@ -7749,8 +10251,8 @@ class DatabaseManager:
                         (inv_no,),
                     ).fetchone()
                     if hdr:
-                        h_paid = min(int(hdr["total_amount"]), int(hdr["paid_amount"]) + amt)
-                        h_st = "تسویه‌شده" if h_paid >= int(hdr["total_amount"]) else "تسویه جزئی"
+                        h_paid = min(int(hdr["total_amount"]), int(hdr["paid_amount"]) + inst_apply_amt)
+                        h_st = normalize_settlement_status_label("", paid_amount=h_paid, total_amount=int(hdr["total_amount"]))
                         h_sub = resolve_detailed_settlement_subtype("installment", h_st, is_purchase=False)
                         conn.execute(
                             "UPDATE invoice_headers SET paid_amount=?, settlement_status=?, settlement_subtype=?, last_modified_by=?, last_modified_at=? WHERE id=?",
@@ -7766,6 +10268,67 @@ class DatabaseManager:
                 "UPDATE installment_plans SET status=?, last_modified_by=?, last_modified_at=? WHERE id=?",
                 (plan_status, mod_by, mod_at, int(row["plan_id"])),
             )
+            if inv_no:
+                new_tot_inv = self._apply_invoice_obligation_adjustment_tx(
+                    conn,
+                    ref_type=plan_ref_type,
+                    invoice_number=inv_no,
+                    delta_amount=obl_delta,
+                    operator_name=mod_by,
+                )
+                bundle = self._get_settlement_bundle_tx(conn, plan_ref_type, inv_no, eval_time=eval_time)
+                comps = list(bundle.get("components") or [])
+                slot_key = str(row["installment_no"])
+                for c in comps:
+                    if c.get("method") == settlement_domain.METHOD_INSTALLMENT:
+                        for s in (c.get("slots") or []):
+                            if str(s.get("installment_number") or "") == slot_key:
+                                s["due_amount"] = new_due_amt
+                                s["paid_amount"] = new_paid
+                                s["remaining_amount"] = max(0, new_due_amt - new_paid)
+                                s["paid_at_utc"] = settlement_domain.utc_now_iso()
+                        c["paid_amount"] = int(c.get("down_payment") or 0) + sum(int(s.get("paid_amount") or 0) for s in (c.get("slots") or []))
+                        if obl_delta != 0:
+                            c["amount"] = max(0, int(c.get("amount") or 0) + obl_delta)
+                cash_evt_amt = inst_apply_amt if allow_excess else amt
+                ev_res_cust = self._sync_settlement_bundle_tx(
+                    conn,
+                    ref_type=plan_ref_type,
+                    invoice_number=inv_no,
+                    direction=settlement_domain.DIRECTION_RECEIVABLE,
+                    total_amount=new_tot_inv,
+                    components=comps,
+                    extra_events=[
+                        settlement_domain.PaymentEvent(
+                            event_type=settlement_domain.EVENT_PAYMENT,
+                            method=settlement_domain.METHOD_INSTALLMENT,
+                            amount=cash_evt_amt,
+                            affects_settled=1,
+                            direction=settlement_domain.DIRECTION_RECEIVABLE,
+                            due_date=settlement_domain.format_gregorian_date_str(row["due_date"] or ""),
+                            operator_id=operator_id,
+                            operator_name=mod_by,
+                            note=clean_notes or f"پرداخت قسط #{row['installment_no']}",
+                            installment_slot_id=f"cust_{iid}",
+                        ).to_dict()
+                    ] + adj_events,
+                    operator_name=mod_by,
+                    eval_time=eval_time,
+                    party_id=int(row["customer_id"]) if row["customer_id"] is not None else None,
+                    primary_ref_id=primary_ref_id,
+                )
+                self._sync_invoice_settlement_cache_tx(
+                    conn,
+                    plan_ref_type,
+                    inv_no,
+                    settled_paid=ev_res_cust.settled_paid,
+                    total_amount=new_tot_inv,
+                    progress_state=ev_res_cust.progress_state,
+                    subtype=resolve_detailed_settlement_subtype(
+                        ev_res_cust.payment_method_label, ev_res_cust.progress_state, is_purchase=False
+                    ),
+                    operator_name=mod_by,
+                )
             self.log_audit(
                 conn,
                 "ثبت پرداخت قسط",
@@ -7787,10 +10350,12 @@ class DatabaseManager:
         search_text: str = "",
         limit: Optional[int] = None,
         offset: int = 0,
+        *,
+        eval_time: Any = None,
     ) -> list[dict]:
         """Single-query SQL aggregation of customers across sales, services, invoice extra costs, installments & checks."""
         q_filter = ""
-        params = [str(today_str or "").strip()]
+        params = []
         clean_search = str(search_text or "").strip()
         if clean_search:
             like = f"%{clean_search}%"
@@ -7805,12 +10370,10 @@ class DatabaseManager:
                     s.customer_id,
                     s.invoice_number,
                     COALESCE(SUM(s.total_amount), 0) + COALESCE(MAX(ih.extra_cost_total), 0) AS inv_total,
-                    MIN(
-                        COALESCE(SUM(s.total_amount), 0) + COALESCE(MAX(ih.extra_cost_total), 0),
-                        MAX(COALESCE(SUM(s.paid_amount), 0), COALESCE(MAX(ih.paid_amount), 0))
-                    ) AS inv_paid
+                    MAX(COALESCE(MAX(sb.settled_paid), 0), COALESCE(SUM(s.paid_amount), 0), COALESCE(MAX(ih.paid_amount), 0)) AS inv_paid
                 FROM sales s
                 LEFT JOIN invoice_headers ih ON ih.invoice_kind='sale' AND ih.invoice_number=s.invoice_number
+                LEFT JOIN settlement_bundles sb ON sb.ref_type='sale' AND sb.invoice_number=s.invoice_number
                 WHERE s.customer_id IS NOT NULL
                 GROUP BY s.customer_id, s.invoice_number
             ),
@@ -7819,12 +10382,10 @@ class DatabaseManager:
                     sr.customer_id,
                     sr.invoice_number,
                     COALESCE(SUM(sr.service_fee), 0) + COALESCE(MAX(ih.extra_cost_total), 0) AS inv_total,
-                    MIN(
-                        COALESCE(SUM(sr.service_fee), 0) + COALESCE(MAX(ih.extra_cost_total), 0),
-                        MAX(COALESCE(SUM(sr.paid_amount), 0), COALESCE(MAX(ih.paid_amount), 0))
-                    ) AS inv_paid
+                    MAX(COALESCE(MAX(sb.settled_paid), 0), COALESCE(SUM(sr.paid_amount), 0), COALESCE(MAX(ih.paid_amount), 0)) AS inv_paid
                 FROM service_records sr
                 LEFT JOIN invoice_headers ih ON ih.invoice_kind='service' AND ih.invoice_number=sr.invoice_number
+                LEFT JOIN settlement_bundles sb ON sb.ref_type='service' AND sb.invoice_number=sr.invoice_number
                 WHERE sr.customer_id IS NOT NULL
                 GROUP BY sr.customer_id, sr.invoice_number
             ),
@@ -7839,15 +10400,14 @@ class DatabaseManager:
                     COUNT(*) AS invoice_count,
                     COALESCE(SUM(inv_total), 0) AS total_purchases,
                     COALESCE(SUM(inv_paid), 0) AS total_paid,
-                    COALESCE(SUM(MAX(0, inv_total - inv_paid)), 0) AS remaining_debt
+                    COALESCE(SUM(inv_total - inv_paid), 0) AS remaining_debt
                 FROM all_cust_inv
                 GROUP BY customer_id
             ),
             inst_agg AS (
                 SELECT
                     p.customer_id,
-                    COALESCE(SUM(CASE WHEN ip.status <> 'paid' THEN 1 ELSE 0 END), 0) AS open_installments,
-                    COALESCE(SUM(CASE WHEN ip.status <> 'paid' AND ? <> '' AND substr(ip.due_date, 1, 10) < substr(?, 1, 10) THEN 1 ELSE 0 END), 0) AS overdue_count
+                    COALESCE(SUM(CASE WHEN ip.status <> 'paid' THEN 1 ELSE 0 END), 0) AS open_installments
                 FROM installment_plans p
                 JOIN installment_payments ip ON ip.plan_id = p.id
                 WHERE p.status = 'active' AND p.customer_id IS NOT NULL
@@ -7857,7 +10417,9 @@ class DatabaseManager:
                 SELECT
                     customer_id,
                     COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END), 0) AS pending_checks_count,
-                    COALESCE(SUM(CASE WHEN status='pending' THEN amount ELSE 0 END), 0) AS pending_checks_amount
+                    COALESCE(SUM(CASE WHEN status='pending' THEN amount ELSE 0 END), 0) AS pending_checks_amount,
+                    COALESCE(SUM(CASE WHEN status='bounced' THEN 1 ELSE 0 END), 0) AS bounced_checks_count,
+                    COALESCE(SUM(CASE WHEN status='bounced' THEN amount ELSE 0 END), 0) AS bounced_checks_amount
                 FROM checks
                 WHERE customer_id IS NOT NULL AND direction='receivable'
                 GROUP BY customer_id
@@ -7870,9 +10432,11 @@ class DatabaseManager:
                 COALESCE(sa.total_paid, 0) AS total_paid,
                 COALESCE(sa.remaining_debt, 0) AS remaining_debt,
                 COALESCE(ia.open_installments, 0) AS open_installments,
-                COALESCE(ia.overdue_count, 0) AS overdue_count,
+                0 AS overdue_count,
                 COALESCE(ca.pending_checks_count, 0) AS pending_checks_count,
-                COALESCE(ca.pending_checks_amount, 0) AS pending_checks_amount
+                COALESCE(ca.pending_checks_amount, 0) AS pending_checks_amount,
+                COALESCE(ca.bounced_checks_count, 0) AS bounced_checks_count,
+                COALESCE(ca.bounced_checks_amount, 0) AS bounced_checks_amount
             FROM customers c
             LEFT JOIN sale_agg sa ON sa.customer_id = c.id
             LEFT JOIN inst_agg ia ON ia.customer_id = c.id
@@ -7881,11 +10445,30 @@ class DatabaseManager:
             ORDER BY COALESCE(sa.remaining_debt, 0) DESC, c.updated_at DESC, c.id DESC
             {limit_sql}
         """
-        full_params = [params[0], params[0]] + params[1:]
+        eff_eval = eval_time if eval_time is not None else (str(today_str or "").strip() or None)
         with self.get_connection() as conn:
-            return [dict(r) for r in conn.execute(sql, full_params).fetchall()]
+            out = [dict(r) for r in conn.execute(sql, params).fetchall()]
+            if out:
+                ov_map: dict[int, int] = {}
+                open_ips = conn.execute(
+                    """
+                    SELECT p.customer_id, ip.due_date, COALESCE(ip.due_timezone, p.due_timezone, 'Asia/Tehran') AS due_tz
+                    FROM installment_payments ip
+                    JOIN installment_plans p ON p.id = ip.plan_id
+                    WHERE p.status = 'active' AND p.customer_id IS NOT NULL AND ip.status <> 'paid'
+                    """
+                ).fetchall()
+                for ipr in open_ips:
+                    if settlement_domain.evaluate_due_timing(
+                        ipr["due_date"], eval_time=eff_eval, tz_name=ipr["due_tz"]
+                    ) == settlement_domain.TIMING_OVERDUE:
+                        cid_k = int(ipr["customer_id"])
+                        ov_map[cid_k] = ov_map.get(cid_k, 0) + 1
+                for row_out in out:
+                    row_out["overdue_count"] = ov_map.get(int(row_out["id"]), 0)
+            return out
 
-    def get_customer_sales_and_installments(self, customer_id: Optional[int] = None) -> dict:
+    def get_customer_sales_and_installments(self, customer_id: Optional[int] = None, *, eval_time: Any = None) -> dict:
         cid = int(customer_id) if customer_id is not None else None
         with self.get_connection() as conn:
             cust = conn.execute("SELECT * FROM customers WHERE id=?", (cid,)).fetchone() if cid is not None else None
@@ -7910,7 +10493,9 @@ class DatabaseManager:
             srv_rows = conn.execute(
                 f"""
                 SELECT sr.id, 'service' AS record_kind, sr.invoice_number, sr.service_datetime AS tx_datetime,
-                       sr.service_datetime AS sale_datetime, 1 AS qty, sr.service_fee AS total_amount, sr.paid_amount,
+                       sr.service_datetime AS sale_datetime, COALESCE(sr.qty, 1) AS qty,
+                       (sr.service_fee + COALESCE(sr.extra_cost_share, 0)) AS total_amount,
+                       COALESCE(sr.extra_cost_share, 0) AS extra_cost_share, sr.paid_amount,
                        sr.settlement_status, sr.payment_type, sr.settlement_subtype, sr.check_due_date, sr.check_status,
                        ('خدمت: ' || COALESCE(sr.service_name, '-')) AS product_label,
                        COALESCE(c.name, sr.customer_name, '-') AS party_name
@@ -7919,9 +10504,126 @@ class DatabaseManager:
                 {c_clause_srv}
                 ORDER BY sr.service_datetime DESC, sr.id DESC
                 """,
-                c_params_srv := c_params_s,
+                c_params_s,
             ).fetchall()
             merged_tx = [dict(r) for r in sales_rows] + [dict(r) for r in srv_rows]
+            # Enrich invoices with derived progress/timing/direction labels from bundles without N-counting multi-item invoices
+            bundle_rows = conn.execute(
+                "SELECT ref_type, invoice_number, total_amount, settled_paid, progress_state, timing_state, overpaid_credit, unpaid_balance, components_json FROM settlement_bundles WHERE ref_type IN ('sale', 'service')"
+            ).fetchall()
+            bundle_map = {(str(b["ref_type"]), str(b["invoice_number"])): dict(b) for b in bundle_rows}
+            hdr_rows = conn.execute(
+                "SELECT invoice_kind, invoice_number, extra_cost_total, total_amount, paid_amount FROM invoice_headers WHERE invoice_kind IN ('sale', 'service')"
+            ).fetchall()
+            hdr_map = {(str(h["invoice_kind"]), str(h["invoice_number"])): dict(h) for h in hdr_rows}
+            grouped_tx: dict[tuple[str, str], list[dict]] = {}
+            for row_tx in merged_tx:
+                gk = (str(row_tx.get("record_kind") or "sale"), str(row_tx.get("invoice_number") or ""))
+                grouped_tx.setdefault(gk, []).append(row_tx)
+            for (g_kind, g_inv), g_rows in grouped_tx.items():
+                binfo = bundle_map.get((g_kind, g_inv))
+                hinfo = hdr_map.get((g_kind, g_inv)) or {}
+                srv_alloc_extra = sum(int(r.get("extra_cost_share") or 0) for r in g_rows) if g_kind == "service" else 0
+                rem_hdr_extra = max(0, int(hinfo.get("extra_cost_total") or 0) - srv_alloc_extra)
+                if binfo:
+                    try:
+                        comps_b = json.loads(binfo.get("components_json") or "[]")
+                    except Exception:
+                        comps_b = []
+                    line_totals = [max(0, int(r.get("total_amount") or 0)) for r in g_rows]
+                    sum_lines = sum(line_totals)
+                    if binfo.get("total_amount") is not None:
+                        inv_tot = max(0, int(binfo.get("total_amount") or 0))
+                    else:
+                        inv_tot = max(sum_lines + rem_hdr_extra, int(hinfo.get("total_amount") or 0))
+                    if inv_tot > sum_lines and g_rows:
+                        diff_tot = inv_tot - sum_lines
+                        g_rows[0]["total_amount"] = int(g_rows[0].get("total_amount") or 0) + diff_tot
+                        line_totals[0] += diff_tot
+                    elif 0 <= inv_tot < sum_lines and g_rows:
+                        line_totals = pricing_domain.allocate_extra_cost(inv_tot, line_totals, "proportional")
+                        for r_idx, row_tx in enumerate(g_rows):
+                            row_tx["total_amount"] = int(line_totals[r_idx])
+                    eff_paid_tx = max(
+                        sum(max(0, int(r.get("paid_amount") or 0)) for r in g_rows),
+                        int(binfo.get("settled_paid") or 0),
+                    )
+                    ev_tx = settlement_domain.evaluate_settlement(
+                        inv_tot,
+                        comps_b,
+                        settled_paid_override=eff_paid_tx,
+                        eval_time=eval_time,
+                        direction=settlement_domain.DIRECTION_RECEIVABLE,
+                    )
+                    overpaid_c = int(binfo.get("overpaid_credit") or ev_tx.overpaid_credit or 0)
+                    alloc_paid = pricing_domain.allocate_extra_cost(
+                        min(inv_tot, ev_tx.settled_paid),
+                        line_totals,
+                        "proportional",
+                    )
+                    excess_to_record = max(0, ev_tx.settled_paid - min(inv_tot, ev_tx.settled_paid))
+                    for r_idx, row_tx in enumerate(g_rows):
+                        row_paid = int(alloc_paid[r_idx]) if r_idx < len(alloc_paid) else 0
+                        if r_idx == 0 and excess_to_record > 0:
+                            row_paid += excess_to_record
+                        row_ov = overpaid_c if r_idx == 0 else 0
+                        row_tx["paid_amount"] = row_paid
+                        row_tx["overpaid_credit"] = row_ov
+                        row_tx["invoice_total_amount"] = inv_tot
+                        row_tx["invoice_paid_amount"] = ev_tx.settled_paid
+                        row_tx["invoice_overpaid_credit"] = overpaid_c
+                        row_tx["settlement_status"] = ev_tx.progress_state
+                        row_tx["timing_state"] = ev_tx.timing_state
+                        if overpaid_c > 0 and r_idx == 0:
+                            bal = -overpaid_c
+                        elif overpaid_c > 0:
+                            bal = 0
+                        else:
+                            bal = int(row_tx.get("total_amount") or 0) - row_paid
+                        _, row_tx["balance_direction_label"] = settlement_domain.party_balance_label("customer", bal, detailed=True)
+                else:
+                    line_totals = [max(0, int(r.get("total_amount") or 0)) for r in g_rows]
+                    sum_lines = sum(line_totals)
+                    inv_tot = max(sum_lines + rem_hdr_extra, int(hinfo.get("total_amount") or 0))
+                    if inv_tot > sum_lines and g_rows:
+                        diff_tot = inv_tot - sum_lines
+                        g_rows[0]["total_amount"] = int(g_rows[0].get("total_amount") or 0) + diff_tot
+                        line_totals[0] += diff_tot
+                    inv_paid = max(
+                        sum(max(0, int(r.get("paid_amount") or 0)) for r in g_rows),
+                        int(hinfo.get("paid_amount") or 0),
+                    )
+                    overpaid_c = max(0, inv_paid - inv_tot)
+                    alloc_paid = pricing_domain.allocate_extra_cost(min(inv_tot, inv_paid), line_totals, "proportional") if g_rows else []
+                    excess_to_record = max(0, inv_paid - min(inv_tot, inv_paid))
+                    inv_st = normalize_settlement_status_label("", "", inv_paid, inv_tot)
+                    for r_idx, row_tx in enumerate(g_rows):
+                        row_paid = int(alloc_paid[r_idx]) if len(g_rows) > 1 or inv_paid > int(row_tx.get("paid_amount") or 0) else int(row_tx.get("paid_amount") or 0)
+                        if r_idx == 0 and len(g_rows) > 1 and excess_to_record > 0:
+                            row_paid += excess_to_record
+                        elif len(g_rows) == 1:
+                            row_paid = inv_paid
+                        row_ov = overpaid_c if r_idx == 0 else 0
+                        row_tx["paid_amount"] = row_paid
+                        row_tx["overpaid_credit"] = row_ov
+                        row_tx["invoice_total_amount"] = inv_tot
+                        row_tx["invoice_paid_amount"] = inv_paid
+                        row_tx["invoice_overpaid_credit"] = overpaid_c
+                        row_tx["settlement_status"] = inv_st if len(g_rows) == 1 else normalize_settlement_status_label(
+                            row_tx.get("settlement_status"),
+                            row_tx.get("payment_type"),
+                            row_paid,
+                            int(row_tx.get("total_amount") or 0),
+                        )
+                        row_tx["timing_state"] = ""
+                        if overpaid_c > 0 and r_idx == 0:
+                            bal = -overpaid_c
+                        elif overpaid_c > 0:
+                            bal = 0
+                        else:
+                            bal = int(row_tx.get("total_amount") or 0) - row_paid
+                        _, row_tx["balance_direction_label"] = settlement_domain.party_balance_label("customer", bal, detailed=True)
+
             active_cal = self.cfg.get("calendar_type", "jalali")
             merged_tx.sort(
                 key=lambda r: (
@@ -7948,6 +10650,18 @@ class DatabaseManager:
                 """,
                 c_params_s,
             ).fetchall()
+            inst_list = []
+            for r in installments_rows:
+                d = dict(r)
+                rem = max(0, int(d.get("due_amount") or 0) - int(d.get("paid_amount") or 0))
+                d["timing_state"] = settlement_domain.evaluate_due_timing(
+                    d.get("due_date"),
+                    eval_time=eval_time,
+                    is_paid=(rem == 0),
+                    tz_name=d.get("due_timezone") or settlement_domain.DEFAULT_TIMEZONE_NAME,
+                )
+                inst_list.append(d)
+
             c_clause_chk = "WHERE customer_id=? AND direction='receivable'" if cid is not None else "WHERE direction='receivable'"
             check_rows = conn.execute(
                 f"""
@@ -7957,70 +10671,178 @@ class DatabaseManager:
                 """,
                 c_params_s,
             ).fetchall()
+            chk_list = []
+            for r in check_rows:
+                d = dict(r)
+                is_pd = str(d.get("status") or "") == "cleared"
+                d["timing_state"] = settlement_domain.evaluate_due_timing(
+                    d.get("due_date"),
+                    eval_time=eval_time,
+                    is_check=True,
+                    is_paid=is_pd,
+                    tz_name=d.get("due_timezone") or settlement_domain.DEFAULT_TIMEZONE_NAME,
+                )
+                chk_list.append(d)
+
+            cash_events = self._get_party_cash_events_tx(conn, "customer", cid, eval_time=eval_time)
             return {
                 "customer": dict(cust) if cust else None,
                 "sales": merged_tx,
-                "installments": [dict(r) for r in installments_rows],
-                "checks": [dict(r) for r in check_rows],
+                "cash_events": cash_events,
+                "installments": inst_list,
+                "checks": chk_list,
             }
 
-    def get_installments_overview(self, today_str: str = "") -> dict:
-        t_date = str(today_str or "").strip()[:10]
+    def get_installments_overview(
+        self,
+        today_str: str = "",
+        *,
+        eval_time: Any = None,
+        visible_employee_ids: Optional[set] = None,
+    ) -> dict:
+        eff_eval = eval_time if eval_time is not None else (str(today_str or "").strip() or None)
+        vis_ids = tuple(sorted(int(x) for x in visible_employee_ids)) if visible_employee_ids is not None else None
+        if vis_ids is not None and len(vis_ids) == 0:
+            return {
+                "total_receivables": 0,
+                "total_unpaid_installments": 0,
+                "overdue_count": 0,
+                "overdue_amount": 0,
+                "open_count": 0,
+            }
         with self.get_connection() as conn:
-            row = conn.execute(
-                """
-                SELECT
-                    COALESCE(SUM(CASE WHEN ip.status <> 'paid' THEN MAX(0, ip.due_amount - ip.paid_amount) ELSE 0 END), 0) AS total_unpaid_installments,
-                    COALESCE(SUM(CASE WHEN ip.status <> 'paid' AND ? <> '' AND substr(ip.due_date, 1, 10) < ? THEN 1 ELSE 0 END), 0) AS overdue_count,
-                    COALESCE(SUM(CASE WHEN ip.status <> 'paid' AND ? <> '' AND substr(ip.due_date, 1, 10) < ? THEN MAX(0, ip.due_amount - ip.paid_amount) ELSE 0 END), 0) AS overdue_amount,
-                    COALESCE(SUM(CASE WHEN ip.status <> 'paid' THEN 1 ELSE 0 END), 0) AS open_count
-                FROM installment_payments ip
-                JOIN installment_plans pl ON pl.id = ip.plan_id
-                WHERE pl.status = 'active'
-                """,
-                (t_date, t_date, t_date, t_date),
-            ).fetchone()
-            cust_debt = conn.execute(
-                """
-                SELECT (
-                    COALESCE((
-                        SELECT SUM(MAX(0, inv_tot - inv_paid))
-                        FROM (
-                            SELECT s.invoice_number,
-                                   COALESCE(SUM(s.total_amount), 0) + COALESCE(MAX(ih.extra_cost_total), 0) AS inv_tot,
-                                   MIN(
-                                       COALESCE(SUM(s.total_amount), 0) + COALESCE(MAX(ih.extra_cost_total), 0),
-                                       MAX(COALESCE(SUM(s.paid_amount), 0), COALESCE(MAX(ih.paid_amount), 0))
-                                   ) AS inv_paid
-                            FROM sales s
-                            LEFT JOIN invoice_headers ih ON ih.invoice_kind='sale' AND ih.invoice_number=s.invoice_number
-                            GROUP BY s.invoice_number
-                        )
-                    ), 0)
-                    +
-                    COALESCE((
-                        SELECT SUM(MAX(0, inv_tot - inv_paid))
-                        FROM (
-                            SELECT sr.invoice_number,
-                                   COALESCE(SUM(sr.service_fee), 0) + COALESCE(MAX(ih.extra_cost_total), 0) AS inv_tot,
-                                   MIN(
-                                       COALESCE(SUM(sr.service_fee), 0) + COALESCE(MAX(ih.extra_cost_total), 0),
-                                       MAX(COALESCE(SUM(sr.paid_amount), 0), COALESCE(MAX(ih.paid_amount), 0))
-                                   ) AS inv_paid
-                            FROM service_records sr
-                            LEFT JOIN invoice_headers ih ON ih.invoice_kind='service' AND ih.invoice_number=sr.invoice_number
-                            GROUP BY sr.invoice_number
-                        )
-                    ), 0)
-                )
-                """
-            ).fetchone()[0]
+            if vis_ids is not None:
+                marks = ",".join("?" for _ in vis_ids)
+                open_rows = conn.execute(
+                    f"""
+                    SELECT ip.due_date, ip.due_amount, ip.paid_amount,
+                           COALESCE(ip.due_timezone, pl.due_timezone, 'Asia/Tehran') AS due_tz
+                    FROM installment_payments ip
+                    JOIN installment_plans pl ON pl.id = ip.plan_id
+                    LEFT JOIN sales s ON s.id = pl.sale_id
+                    LEFT JOIN service_records sr ON sr.id = pl.service_record_id
+                    WHERE pl.status = 'active' AND ip.status <> 'paid'
+                      AND (
+                          (pl.sale_id IS NOT NULL AND s.seller_employee_id IN ({marks}))
+                          OR (pl.service_record_id IS NOT NULL AND (sr.seller_employee_id IN ({marks}) OR sr.technician_employee_id IN ({marks})))
+                      )
+                    """,
+                    (*vis_ids, *vis_ids, *vis_ids),
+                ).fetchall()
+            else:
+                open_rows = conn.execute(
+                    """
+                    SELECT ip.due_date, ip.due_amount, ip.paid_amount,
+                           COALESCE(ip.due_timezone, pl.due_timezone, 'Asia/Tehran') AS due_tz
+                    FROM installment_payments ip
+                    JOIN installment_plans pl ON pl.id = ip.plan_id
+                    WHERE pl.status = 'active' AND ip.status <> 'paid'
+                    """
+                ).fetchall()
+            total_unpaid = 0
+            overdue_cnt = 0
+            overdue_amt = 0
+            open_cnt = 0
+            for ipr in open_rows:
+                rem = max(0, int(ipr["due_amount"] or 0) - int(ipr["paid_amount"] or 0))
+                if rem <= 0:
+                    continue
+                open_cnt += 1
+                total_unpaid += rem
+                if settlement_domain.evaluate_due_timing(
+                    ipr["due_date"], eval_time=eff_eval, is_paid=False, tz_name=ipr["due_tz"]
+                ) == settlement_domain.TIMING_OVERDUE:
+                    overdue_cnt += 1
+                    overdue_amt += rem
+            if vis_ids is not None:
+                marks = ",".join("?" for _ in vis_ids)
+                sale_inv_rows = conn.execute(
+                    f"""
+                    SELECT s.invoice_number,
+                           COALESCE(SUM(s.total_amount), 0) AS full_sub,
+                           COALESCE(SUM(CASE WHEN s.seller_employee_id IN ({marks}) THEN s.total_amount ELSE 0 END), 0) AS vis_sub,
+                           COALESCE(SUM(CASE WHEN s.seller_employee_id IN ({marks}) THEN 1 ELSE 0 END), 0) AS vis_cnt,
+                           COALESCE(MAX(ih.extra_cost_total), 0) AS hdr_extra,
+                           COALESCE(SUM(s.paid_amount), 0) AS lines_paid,
+                           COALESCE(MAX(ih.paid_amount), 0) AS hdr_paid
+                    FROM sales s
+                    LEFT JOIN invoice_headers ih ON ih.invoice_kind='sale' AND ih.invoice_number=s.invoice_number
+                    GROUP BY s.invoice_number
+                    HAVING vis_cnt > 0
+                    """,
+                    (*vis_ids, *vis_ids),
+                ).fetchall()
+                srv_inv_rows = conn.execute(
+                    f"""
+                    SELECT sr.invoice_number,
+                           COALESCE(SUM(sr.service_fee), 0) AS full_sub,
+                           COALESCE(SUM(CASE WHEN (sr.seller_employee_id IN ({marks}) OR sr.technician_employee_id IN ({marks})) THEN sr.service_fee ELSE 0 END), 0) AS vis_sub,
+                           COALESCE(SUM(CASE WHEN (sr.seller_employee_id IN ({marks}) OR sr.technician_employee_id IN ({marks})) THEN 1 ELSE 0 END), 0) AS vis_cnt,
+                           COALESCE(MAX(ih.extra_cost_total), 0) AS hdr_extra,
+                           COALESCE(SUM(sr.paid_amount), 0) AS lines_paid,
+                           COALESCE(MAX(ih.paid_amount), 0) AS hdr_paid
+                    FROM service_records sr
+                    LEFT JOIN invoice_headers ih ON ih.invoice_kind='service' AND ih.invoice_number=sr.invoice_number
+                    GROUP BY sr.invoice_number
+                    HAVING vis_cnt > 0
+                    """,
+                    (*vis_ids, *vis_ids, *vis_ids, *vis_ids),
+                ).fetchall()
+                cust_debt = 0
+                for inv_r in list(sale_inv_rows) + list(srv_inv_rows):
+                    full_sub = int(inv_r["full_sub"] or 0)
+                    vis_sub = int(inv_r["vis_sub"] or 0)
+                    inv_tot = full_sub + int(inv_r["hdr_extra"] or 0)
+                    inv_paid = min(inv_tot, max(int(inv_r["lines_paid"] or 0), int(inv_r["hdr_paid"] or 0)))
+                    inv_rem = max(0, inv_tot - inv_paid)
+                    if inv_rem <= 0:
+                        continue
+                    if full_sub > 0 and vis_sub < full_sub:
+                        cust_debt += round_integer_division(inv_rem * vis_sub, full_sub)
+                    else:
+                        cust_debt += inv_rem
+            else:
+                cust_debt = conn.execute(
+                    """
+                    SELECT (
+                        COALESCE((
+                            SELECT SUM(MAX(0, inv_tot - inv_paid))
+                            FROM (
+                                SELECT s.invoice_number,
+                                       COALESCE(SUM(s.total_amount), 0) + COALESCE(MAX(ih.extra_cost_total), 0) AS inv_tot,
+                                       MIN(
+                                           COALESCE(SUM(s.total_amount), 0) + COALESCE(MAX(ih.extra_cost_total), 0),
+                                           MAX(COALESCE(SUM(s.paid_amount), 0), COALESCE(MAX(ih.paid_amount), 0))
+                                       ) AS inv_paid
+                                FROM sales s
+                                LEFT JOIN invoice_headers ih ON ih.invoice_kind='sale' AND ih.invoice_number=s.invoice_number
+                                GROUP BY s.invoice_number
+                            )
+                        ), 0)
+                        +
+                        COALESCE((
+                            SELECT SUM(MAX(0, inv_tot - inv_paid))
+                            FROM (
+                                SELECT sr.invoice_number,
+                                       COALESCE(SUM(sr.service_fee), 0) + COALESCE(MAX(ih.extra_cost_total), 0) AS inv_tot,
+                                       MIN(
+                                           COALESCE(SUM(sr.service_fee), 0) + COALESCE(MAX(ih.extra_cost_total), 0),
+                                           MAX(COALESCE(SUM(sr.paid_amount), 0), COALESCE(MAX(ih.paid_amount), 0))
+                                       ) AS inv_paid
+                                FROM service_records sr
+                                LEFT JOIN invoice_headers ih ON ih.invoice_kind='service' AND ih.invoice_number=sr.invoice_number
+                                GROUP BY sr.invoice_number
+                            )
+                        ), 0)
+                    )
+                    """
+                ).fetchone()[0]
             return {
                 "total_receivables": int(cust_debt or 0),
-                "total_unpaid_installments": int(row["total_unpaid_installments"] or 0) if row else 0,
-                "overdue_count": int(row["overdue_count"] or 0) if row else 0,
-                "overdue_amount": int(row["overdue_amount"] or 0) if row else 0,
-                "open_count": int(row["open_count"] or 0) if row else 0,
+                "total_unpaid_installments": total_unpaid,
+                "overdue_count": overdue_cnt,
+                "overdue_amount": overdue_amt,
+                "open_count": open_cnt,
             }
 
     def get_chart_analytics_data(
@@ -8032,17 +10854,28 @@ class DatabaseManager:
         top_n: int = 10,
         visible_employee_ids: Optional[set] = None,
     ) -> dict:
-        """Fast SQL GROUP BY aggregations for 50k+ sales across all native QPainter charts."""
+        """Fast SQL aggregations for 50k+ sales across all native QPainter charts with RBAC & local-timezone bucketing."""
+        self._require_perm_if_acting("charts.view", "مشاهده گزارش‌های نموداری")
+        acting_vis = self.get_visible_employee_ids() if getattr(self, "_acting_employee", None) is not None else None
+        if acting_vis is not None:
+            visible_employee_ids = acting_vis if visible_employee_ids is None else (set(visible_employee_ids) & set(acting_vis))
+            if seller_employee_id is not None and int(seller_employee_id) not in visible_employee_ids:
+                seller_employee_id = -1
+        allow_profit = (
+            self.has_permission("dashboard.metric.profit_today")
+            if getattr(self, "_acting_employee", None) is not None
+            else True
+        )
+
         clauses = ["1=1"]
         params = []
-        d_from = str(date_from or "").strip()[:10]
-        d_to = str(date_to or "").strip()[:10]
-        if d_from:
-            clauses.append("substr(s.sale_datetime, 1, 10) >= ?")
-            params.append(d_from)
-        if d_to:
-            clauses.append("substr(s.sale_datetime, 1, 10) <= ?")
-            params.append(d_to)
+        u_from, u_to = self._local_date_range_to_utc(date_from, date_to)
+        if u_from:
+            clauses.append("s.sale_datetime >= ?")
+            params.append(u_from)
+        if u_to:
+            clauses.append("s.sale_datetime <= ?")
+            params.append(u_to)
         if seller_employee_id is not None:
             clauses.append("s.seller_employee_id = ?")
             params.append(int(seller_employee_id))
@@ -8062,6 +10895,8 @@ class DatabaseManager:
 
         where_sql = " AND ".join(clauses)
         n_lim = max(1, min(50, int(top_n or 10)))
+        cal_pref, _tf_pref = self._active_datetime_prefs()
+        tz_pref = self._display_timezone_name()
 
         with self.get_connection() as conn:
             best_selling = [
@@ -8072,7 +10907,7 @@ class DatabaseManager:
                     ),
                     "qty": int(r["tot_qty"] or 0),
                     "revenue": int(r["tot_rev"] or 0),
-                    "profit": int(r["tot_prof"] or 0),
+                    "profit": int(r["tot_prof"] or 0) if allow_profit else 0,
                 }
                 for r in conn.execute(
                     f"""
@@ -8090,60 +10925,81 @@ class DatabaseManager:
                     params,
                 ).fetchall()
             ]
-            most_profitable = [
-                {
-                    "label": (
-                        f"{r['category'] or ''} {r['brand'] or ''} {r['model'] or ''}".strip()
-                        or str(r["name"] or r["code"] or "-")
-                    ),
-                    "profit": int(r["tot_prof"] or 0),
-                    "revenue": int(r["tot_rev"] or 0),
-                    "qty": int(r["tot_qty"] or 0),
-                }
-                for r in conn.execute(
-                    f"""
-                    SELECT p.code, p.category, p.brand, p.model, p.name,
-                           COALESCE(SUM(s.total_profit), 0) AS tot_prof,
-                           COALESCE(SUM(s.total_amount), 0) AS tot_rev,
-                           COALESCE(SUM(s.qty), 0) AS tot_qty
-                    FROM sales s
-                    JOIN products p ON p.id = s.product_id
-                    WHERE {where_sql}
-                    GROUP BY s.product_id
-                    ORDER BY tot_prof DESC, tot_rev DESC
-                    LIMIT {n_lim}
-                    """,
-                    params,
-                ).fetchall()
-            ]
+            most_profitable = (
+                [
+                    {
+                        "label": (
+                            f"{r['category'] or ''} {r['brand'] or ''} {r['model'] or ''}".strip()
+                            or str(r["name"] or r["code"] or "-")
+                        ),
+                        "profit": int(r["tot_prof"] or 0),
+                        "revenue": int(r["tot_rev"] or 0),
+                        "qty": int(r["tot_qty"] or 0),
+                    }
+                    for r in conn.execute(
+                        f"""
+                        SELECT p.code, p.category, p.brand, p.model, p.name,
+                               COALESCE(SUM(s.total_profit), 0) AS tot_prof,
+                               COALESCE(SUM(s.total_amount), 0) AS tot_rev,
+                               COALESCE(SUM(s.qty), 0) AS tot_qty
+                        FROM sales s
+                        JOIN products p ON p.id = s.product_id
+                        WHERE {where_sql}
+                        GROUP BY s.product_id
+                        ORDER BY tot_prof DESC, tot_rev DESC
+                        LIMIT {n_lim}
+                        """,
+                        params,
+                    ).fetchall()
+                ]
+                if allow_profit
+                else []
+            )
+            # Group sales trend by local calendar day in active timezone (not raw UTC YYYY-MM-DD substring)
+            trend_buckets: Dict[str, Dict[str, Any]] = {}
+            for r in conn.execute(
+                f"""
+                SELECT s.sale_datetime, s.total_amount, s.total_profit, s.qty
+                FROM sales s
+                JOIN products p ON p.id = s.product_id
+                WHERE {where_sql} AND length(trim(s.sale_datetime)) >= 10
+                ORDER BY s.sale_datetime ASC
+                """,
+                params,
+            ).fetchall():
+                try:
+                    greg_day = datetime_format.to_canonical_gregorian_date(
+                        str(r["sale_datetime"] or ""),
+                        tz_name=tz_pref,
+                    )
+                except Exception:
+                    greg_day = ""
+                if not greg_day:
+                    continue
+                bucket = trend_buckets.get(greg_day)
+                if bucket is None:
+                    disp_day = datetime_format.format_date_for_display(
+                        greg_day, cal_type=cal_pref, tz_name=tz_pref
+                    ) or greg_day
+                    bucket = {"greg": greg_day, "date": disp_day, "revenue": 0, "profit": 0, "qty": 0}
+                    trend_buckets[greg_day] = bucket
+                bucket["revenue"] += int(r["total_amount"] or 0)
+                bucket["profit"] += int(r["total_profit"] or 0) if allow_profit else 0
+                bucket["qty"] += int(r["qty"] or 0)
             time_trend = [
                 {
-                    "date": str(r["d_bucket"] or "-"),
-                    "revenue": int(r["tot_rev"] or 0),
-                    "profit": int(r["tot_prof"] or 0),
-                    "qty": int(r["tot_qty"] or 0),
+                    "date": b["date"],
+                    "revenue": b["revenue"],
+                    "profit": b["profit"],
+                    "qty": b["qty"],
                 }
-                for r in conn.execute(
-                    f"""
-                    SELECT substr(s.sale_datetime, 1, 10) AS d_bucket,
-                           COALESCE(SUM(s.total_amount), 0) AS tot_rev,
-                           COALESCE(SUM(s.total_profit), 0) AS tot_prof,
-                           COALESCE(SUM(s.qty), 0) AS tot_qty
-                    FROM sales s
-                    JOIN products p ON p.id = s.product_id
-                    WHERE {where_sql} AND length(trim(s.sale_datetime)) >= 10
-                    GROUP BY d_bucket
-                    ORDER BY d_bucket ASC
-                    LIMIT 90
-                    """,
-                    params,
-                ).fetchall()
+                for b in sorted(trend_buckets.values(), key=lambda x: x["greg"])[-90:]
             ]
             by_category = [
                 {
                     "label": str(r["cat"] or "سایر"),
                     "revenue": int(r["tot_rev"] or 0),
-                    "profit": int(r["tot_prof"] or 0),
+                    "profit": int(r["tot_prof"] or 0) if allow_profit else 0,
                     "qty": int(r["tot_qty"] or 0),
                 }
                 for r in conn.execute(
@@ -8166,7 +11022,7 @@ class DatabaseManager:
                 {
                     "label": str(r["seller_name"] or "نامشخص"),
                     "revenue": int(r["tot_rev"] or 0),
-                    "profit": int(r["tot_prof"] or 0),
+                    "profit": int(r["tot_prof"] or 0) if allow_profit else 0,
                     "qty": int(r["tot_qty"] or 0),
                     "invoices": int(r["inv_cnt"] or 0),
                 }
@@ -8181,7 +11037,7 @@ class DatabaseManager:
                     JOIN products p ON p.id = s.product_id
                     LEFT JOIN employees e ON e.id = s.seller_employee_id
                     WHERE {where_sql}
-                    GROUP BY seller_name
+                    GROUP BY COALESCE(s.seller_employee_id, -1), seller_name
                     ORDER BY tot_rev DESC
                     LIMIT 20
                     """,
@@ -8191,12 +11047,13 @@ class DatabaseManager:
             pm_row = conn.execute(
                 f"""
                 SELECT
-                    COALESCE(SUM(CASE WHEN COALESCE(s.payment_type, 'cash') = 'cash' THEN s.total_amount ELSE 0 END), 0) AS cash_total,
-                    COALESCE(SUM(CASE WHEN s.payment_type = 'installment' THEN s.paid_amount ELSE 0 END), 0) AS inst_collected,
-                    COALESCE(SUM(CASE WHEN s.payment_type = 'installment' THEN MAX(0, s.total_amount - s.paid_amount) ELSE 0 END), 0) AS inst_outstanding,
-                    COALESCE(SUM(CASE WHEN COALESCE(s.payment_type, 'cash') <> 'installment' AND s.settlement_status <> 'تسویه‌شده' THEN MAX(0, s.total_amount - s.paid_amount) ELSE 0 END), 0) AS credit_outstanding
+                    COALESCE(SUM(CASE WHEN COALESCE(s.payment_type, 'cash') = 'cash' AND COALESCE(sb.progress_state, s.settlement_status) = 'تسویه شده' THEN s.paid_amount ELSE 0 END), 0) AS cash_total,
+                    COALESCE(SUM(CASE WHEN s.payment_type IN ('installment', 'mixed') THEN s.paid_amount ELSE 0 END), 0) AS inst_collected,
+                    COALESCE(SUM(CASE WHEN s.payment_type IN ('installment', 'mixed') AND COALESCE(sb.progress_state, s.settlement_status) <> 'تسویه شده' THEN MAX(0, s.total_amount + COALESCE(s.extra_cost_share, 0) - s.paid_amount) ELSE 0 END), 0) AS inst_outstanding,
+                    COALESCE(SUM(CASE WHEN COALESCE(s.payment_type, 'cash') NOT IN ('installment', 'mixed') AND COALESCE(sb.progress_state, s.settlement_status) <> 'تسویه شده' THEN MAX(0, s.total_amount + COALESCE(s.extra_cost_share, 0) - s.paid_amount) ELSE 0 END), 0) AS credit_outstanding
                 FROM sales s
                 JOIN products p ON p.id = s.product_id
+                LEFT JOIN settlement_bundles sb ON sb.ref_type = 'sale' AND sb.invoice_number = s.invoice_number
                 WHERE {where_sql}
                 """,
                 params,
@@ -8217,31 +11074,83 @@ class DatabaseManager:
             }
 
     # =========================================================================
-    # چک‌ها و گزارش عملکرد بازه‌ای کاربران (Daqiq v5.0.0)
+    # چک‌ها و گزارش عملکرد بازه‌ای کاربران
     # =========================================================================
-    def get_checks_overview(self, today_str: str = "") -> dict:
-        t_date = str(today_str or "").strip()[:10]
-        with self.get_connection() as conn:
-            row = conn.execute(
-                """
-                SELECT
-                    COALESCE(SUM(CASE WHEN direction='receivable' AND status='pending' THEN 1 ELSE 0 END), 0) AS recv_pending_cnt,
-                    COALESCE(SUM(CASE WHEN direction='receivable' AND status='pending' THEN amount ELSE 0 END), 0) AS recv_pending_amt,
-                    COALESCE(SUM(CASE WHEN direction='receivable' AND status='pending' AND ? <> '' AND substr(due_date, 1, 10) < ? THEN 1 ELSE 0 END), 0) AS recv_overdue_cnt,
-                    COALESCE(SUM(CASE WHEN direction='payable' AND status='pending' THEN 1 ELSE 0 END), 0) AS pay_pending_cnt,
-                    COALESCE(SUM(CASE WHEN direction='payable' AND status='pending' THEN amount ELSE 0 END), 0) AS pay_pending_amt,
-                    COALESCE(SUM(CASE WHEN direction='payable' AND status='pending' AND ? <> '' AND substr(due_date, 1, 10) < ? THEN 1 ELSE 0 END), 0) AS pay_overdue_cnt
-                FROM checks
-                """,
-                (t_date, t_date, t_date, t_date),
-            ).fetchone()
+    def get_checks_overview(
+        self,
+        today_str: str = "",
+        *,
+        eval_time: Any = None,
+        visible_employee_ids: Optional[set] = None,
+    ) -> dict:
+        eff_eval = eval_time if eval_time is not None else (str(today_str or "").strip() or None)
+        vis_ids = tuple(sorted(int(x) for x in visible_employee_ids)) if visible_employee_ids is not None else None
+        if vis_ids is not None and len(vis_ids) == 0:
             return {
-                "receivable_pending_count": int(row["recv_pending_cnt"] or 0) if row else 0,
-                "receivable_pending_amount": int(row["recv_pending_amt"] or 0) if row else 0,
-                "receivable_overdue_count": int(row["recv_overdue_cnt"] or 0) if row else 0,
-                "payable_pending_count": int(row["pay_pending_cnt"] or 0) if row else 0,
-                "payable_pending_amount": int(row["pay_pending_amt"] or 0) if row else 0,
-                "payable_overdue_count": int(row["pay_overdue_cnt"] or 0) if row else 0,
+                "receivable_pending_count": 0,
+                "receivable_pending_amount": 0,
+                "receivable_overdue_count": 0,
+                "payable_pending_count": 0,
+                "payable_pending_amount": 0,
+                "payable_overdue_count": 0,
+            }
+        with self.get_connection() as conn:
+            if vis_ids is not None:
+                marks = ",".join("?" for _ in vis_ids)
+                pending_rows = conn.execute(
+                    f"""
+                    SELECT c.direction, c.amount, c.due_date, COALESCE(c.due_timezone, 'Asia/Tehran') AS due_tz
+                    FROM checks c
+                    WHERE c.status='pending'
+                      AND (
+                          (c.ref_type='sale' AND EXISTS (
+                              SELECT 1 FROM sales s
+                              WHERE (s.invoice_number=c.invoice_number OR s.id=c.ref_id)
+                                AND s.seller_employee_id IN ({marks})
+                          ))
+                          OR (c.ref_type='service' AND EXISTS (
+                              SELECT 1 FROM service_records sr
+                              WHERE (sr.invoice_number=c.invoice_number OR sr.id=c.ref_id)
+                                AND (sr.seller_employee_id IN ({marks}) OR sr.technician_employee_id IN ({marks}))
+                          ))
+                          OR (c.ref_type='batch' AND EXISTS (
+                              SELECT 1 FROM batches b
+                              WHERE (COALESCE(NULLIF(TRIM(b.purchase_invoice_code),''), NULLIF(TRIM(b.invoice_number),''), b.batch_code)=c.invoice_number OR b.id=c.ref_id)
+                                AND b.buyer_employee_id IN ({marks})
+                          ))
+                      )
+                    """,
+                    (*vis_ids, *vis_ids, *vis_ids, *vis_ids),
+                ).fetchall()
+            else:
+                pending_rows = conn.execute(
+                    "SELECT direction, amount, due_date, COALESCE(due_timezone, 'Asia/Tehran') AS due_tz FROM checks WHERE status='pending'"
+                ).fetchall()
+            recv_cnt = recv_amt = recv_ov = pay_cnt = pay_amt = pay_ov = 0
+            for ch in pending_rows:
+                amt = int(ch["amount"] or 0)
+                is_ov = (
+                    settlement_domain.evaluate_due_timing(
+                        ch["due_date"], eval_time=eff_eval, is_check=True, is_paid=False, tz_name=ch["due_tz"]
+                    ) == settlement_domain.TIMING_OVERDUE
+                )
+                if ch["direction"] == "payable":
+                    pay_cnt += 1
+                    pay_amt += amt
+                    if is_ov:
+                        pay_ov += 1
+                else:
+                    recv_cnt += 1
+                    recv_amt += amt
+                    if is_ov:
+                        recv_ov += 1
+            return {
+                "receivable_pending_count": recv_cnt,
+                "receivable_pending_amount": recv_amt,
+                "receivable_overdue_count": recv_ov,
+                "payable_pending_count": pay_cnt,
+                "payable_pending_amount": pay_amt,
+                "payable_overdue_count": pay_ov,
             }
 
     def list_checks(
@@ -8302,22 +11211,15 @@ class DatabaseManager:
         notes: str = "",
         operator_name: str = "",
         expected_row_version: Optional[int] = None,
+        operator_id: Optional[int] = None,
+        eval_time: Any = None,
     ) -> dict:
         cid = self._batch_integer(check_id, "شناسه چک", minimum=1)
-        clean_st = str(new_status or "").strip().lower()
-        if clean_st not in ("pending", "cleared", "bounced"):
-            st_map = {
-                "در انتظار وصول": "pending",
-                "وصول شده": "cleared",
-                "وصول‌شده": "cleared",
-                "برگشتی": "bounced",
-                "برگشت خورده": "bounced",
-            }
-            clean_st = st_map.get(str(new_status or "").strip(), "")
-        if clean_st not in ("pending", "cleared", "bounced"):
+        clean_st = settlement_domain.normalize_check_status_code(new_status)
+        if str(new_status or "").strip() == "":
             raise ValueError("وضعیت چک نامعتبر است.")
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.now_utc_iso()
 
         def _tx(conn):
             if expected_row_version is not None:
@@ -8325,7 +11227,12 @@ class DatabaseManager:
             chk = conn.execute("SELECT * FROM checks WHERE id=?", (cid,)).fetchone()
             if not chk:
                 raise ValueError("چک انتخاب‌شده یافت نشد.")
-            c_date = str(cleared_date or "").strip() if clean_st == "cleared" else ""
+            if str(chk["direction"] or "receivable") == "payable":
+                self._require_perm_if_acting(("suppliers.edit", "batches.edit"), "تغییر وضعیت چک پرداختنی", conn=conn)
+            else:
+                self._require_perm_if_acting(("customers.edit", "sales.edit"), "تغییر وضعیت چک دریافتنی", conn=conn)
+            old_st = settlement_domain.normalize_check_status_code(chk["status"])
+            c_date = self._canon_greg(cleared_date, default_today=True) if clean_st == "cleared" else ""
             merged_note = str(notes or "").strip() or str(chk["notes"] or "")
             conn.execute(
                 """
@@ -8336,23 +11243,516 @@ class DatabaseManager:
                 (clean_st, c_date, merged_note, mod_by, mod_at, cid),
             )
             inv_no = str(chk["invoice_number"] or "").strip()
-            ref_type = str(chk["ref_type"] or "")
+            ref_type = str(chk["ref_type"] or "sale")
+            chk_amt = max(0, int(chk["amount"] or 0))
+            direction = str(chk["direction"] or (settlement_domain.DIRECTION_PAYABLE if ref_type == "batch" else settlement_domain.DIRECTION_RECEIVABLE))
+            party_id = chk["supplier_id"] if ref_type == "batch" else chk["customer_id"]
+
             if inv_no:
-                if ref_type == "sale":
-                    conn.execute("UPDATE sales SET check_status=? WHERE invoice_number=?", (clean_st, inv_no))
-                elif ref_type == "batch":
+                bundle = self._get_settlement_bundle_tx(conn, ref_type, inv_no, eval_time=eval_time)
+                comps = list(bundle.get("components") or [])
+                matched_comp = None
+                for c in comps:
+                    if c.get("method") == settlement_domain.METHOD_CHECK and int(c.get("check_id") or 0) == cid:
+                        matched_comp = c
+                        break
+                if matched_comp is None:
+                    matched_comp = settlement_domain.PaymentComponent(
+                        method=settlement_domain.METHOD_CHECK,
+                        amount=chk_amt,
+                        paid_amount=chk_amt if old_st == "cleared" else 0,
+                        due_date=settlement_domain.format_gregorian_date_str(chk["due_date"] or ""),
+                        status=old_st,
+                        is_immediate=False,
+                        reference=str(chk["check_number"] or ""),
+                        counterparty=str(chk["party_name"] or ""),
+                        direction=direction,
+                        check_id=cid,
+                    ).to_dict()
+                    comps.append(matched_comp)
+
+                linked_bounce_uid = ""
+                if old_st == "bounced" and clean_st == "cleared":
+                    prev_b = conn.execute(
+                        "SELECT event_uid FROM payment_events WHERE check_id=? AND event_type='bounce' ORDER BY id DESC LIMIT 1",
+                        (cid,),
+                    ).fetchone()
+                    if prev_b:
+                        linked_bounce_uid = str(prev_b["event_uid"])
+                upd_comp, new_evt = settlement_domain.apply_check_status_action(
+                    matched_comp,
+                    clean_st,
+                    operator_id=operator_id,
+                    operator_name=mod_by,
+                    reference=str(chk["check_number"] or ""),
+                    note=merged_note,
+                    cleared_date=c_date,
+                    linked_event_id=linked_bounce_uid,
+                )
+                upd_comp["check_id"] = cid
+                new_evt["check_id"] = cid
+                new_comps = [upd_comp if (c.get("component_id") == upd_comp.get("component_id") or int(c.get("check_id") or 0) == cid) else c for c in comps]
+
+                hdr = conn.execute(
+                    "SELECT total_amount, paid_amount FROM invoice_headers WHERE invoice_kind=? AND invoice_number=?",
+                    (ref_type, inv_no),
+                ).fetchone()
+                tot_inv = int(hdr["total_amount"] or 0) if hdr else int(bundle.get("total_amount") or chk_amt)
+                ev_res = self._sync_settlement_bundle_tx(
+                    conn,
+                    ref_type=ref_type,
+                    invoice_number=inv_no,
+                    direction=direction,
+                    total_amount=tot_inv,
+                    components=new_comps,
+                    extra_events=[new_evt],
+                    operator_name=mod_by,
+                    eval_time=eval_time,
+                    party_id=party_id,
+                    primary_ref_id=int(chk["ref_id"] or 0),
+                )
+                if clean_st == "cleared" and old_st != "cleared":
                     conn.execute(
-                        "UPDATE batches SET check_status=? WHERE purchase_invoice_code=? OR invoice_number=?",
-                        (clean_st, inv_no, inv_no),
+                        "INSERT INTO payments (ref_type, ref_id, amount, payment_date, notes) VALUES (?, ?, ?, ?, ?)",
+                        (ref_type, int(chk["ref_id"] or 0), chk_amt, c_date.split(" ")[0], f"وصول چک #{chk['check_number'] or cid}"),
                     )
-                elif ref_type == "service":
-                    conn.execute("UPDATE service_records SET check_status=? WHERE invoice_number=?", (clean_st, inv_no))
-                conn.execute(
-                    "UPDATE invoice_headers SET check_status=?, last_modified_by=?, last_modified_at=? WHERE invoice_kind=? AND invoice_number=?",
-                    (clean_st, mod_by, mod_at, ref_type, inv_no),
+                self._sync_invoice_settlement_cache_tx(
+                    conn,
+                    ref_type,
+                    inv_no,
+                    settled_paid=ev_res.settled_paid,
+                    total_amount=tot_inv,
+                    progress_state=ev_res.progress_state,
+                    subtype=resolve_detailed_settlement_subtype(
+                        ev_res.payment_method_label, ev_res.progress_state, is_purchase=(ref_type == "batch")
+                    ),
+                    check_status=clean_st,
+                    operator_name=mod_by,
                 )
             self.log_audit(conn, "تغییر وضعیت چک", f"فاکتور {inv_no or cid} -> {clean_st}")
             return {"check_id": cid, "status": clean_st, "cleared_date": c_date}
+
+        return self.run_write_transaction(_tx)
+
+    def recover_bounced_check(
+        self,
+        check_id: int,
+        recovery_method: str,
+        amount: Optional[int] = None,
+        *,
+        replacement_due_date: str = "",
+        replacement_reference: str = "",
+        payment_date: str = "",
+        operator_id: Optional[int] = None,
+        operator_name: str = "",
+        note: str = "",
+        eval_time: Any = None,
+        variance_choice: str = "",
+    ) -> dict:
+        """Record explicit recovery (cash | cleared | replacement_check | pending) for a bounced cheque."""
+        cid = self._batch_integer(check_id, "شناسه چک", minimum=1)
+        rmode = str(recovery_method or "").strip().lower()
+        if rmode not in ("cash", "cleared", "replacement_check", "pending"):
+            raise ValueError("روش جبران چک برگشتی معتبر نیست.")
+        mod_by = str(operator_name or "").strip()
+        vchoice_raw = str(variance_choice or "").strip()
+        p_date = self._canon_greg(payment_date, default_today=True)
+        replacement_due_date = self._canon_greg(replacement_due_date) if replacement_due_date else ""
+
+        if rmode == "cleared":
+            return self.update_check_status(cid, "cleared", cleared_date=p_date, notes=note, operator_name=mod_by, operator_id=operator_id, eval_time=eval_time)
+        if rmode == "pending":
+            return self.update_check_status(cid, "pending", notes=note, operator_name=mod_by, operator_id=operator_id, eval_time=eval_time)
+
+        def _tx(conn):
+            chk = conn.execute("SELECT * FROM checks WHERE id=?", (cid,)).fetchone()
+            if not chk:
+                raise ValueError("چک انتخاب‌شده یافت نشد.")
+            if str(chk["direction"] or "receivable") == "payable":
+                self._require_perm_if_acting(("suppliers.edit", "batches.edit"), "جبران چک پرداختنی برگشتی", conn=conn)
+            else:
+                self._require_perm_if_acting(("customers.edit", "sales.edit"), "جبران چک دریافتنی برگشتی", conn=conn)
+            if settlement_domain.normalize_check_status_code(chk["status"]) != "bounced":
+                raise ValueError("این عملیات فقط برای چک برگشتی قابل ثبت است.")
+            inv_no = str(chk["invoice_number"] or "").strip()
+            ref_type = str(chk["ref_type"] or "sale")
+            direction = str(chk["direction"] or (settlement_domain.DIRECTION_PAYABLE if ref_type == "batch" else settlement_domain.DIRECTION_RECEIVABLE))
+            party_id = chk["supplier_id"] if ref_type == "batch" else chk["customer_id"]
+            rec_amt = self._batch_integer(chk["amount"] if amount is None else amount, "مبلغ جبران چک", minimum=1)
+            prev_b = conn.execute(
+                "SELECT event_uid FROM payment_events WHERE check_id=? AND event_type='bounce' ORDER BY id DESC LIMIT 1",
+                (cid,),
+            ).fetchone()
+            bounce_uid = str(prev_b["event_uid"]) if prev_b else ""
+            bundle = self._get_settlement_bundle_tx(conn, ref_type, inv_no, eval_time=eval_time)
+            comps = list(bundle.get("components") or [])
+
+            chk_orig_amt = int(chk["amount"] or 0)
+            rec_extra_events = []
+            cash_apply_amt = rec_amt
+            if rmode == "cash" and rec_amt > chk_orig_amt:
+                if not vchoice_raw:
+                    raise ValueError(
+                        f"مبلغ جبران چک ({rec_amt:,} تومان) نمی‌تواند از مبلغ چک برگشتی ({chk_orig_amt:,} تومان) بیشتر باشد؛ برای مازاد نوع مغایرت را مشخص کنید."
+                    )
+                r_vc_cash = pricing_domain.normalize_variance_choice(vchoice_raw, rec_amt - chk_orig_amt)
+                if r_vc_cash == pricing_domain.CHOICE_SETTLED_CREDIT:
+                    cash_apply_amt = chk_orig_amt
+                    excess_rec = rec_amt - chk_orig_amt
+                    rec_extra_events.append(
+                        settlement_domain.PaymentEvent(
+                            event_type=settlement_domain.EVENT_OVERPAYMENT_CREDIT,
+                            method=settlement_domain.METHOD_CASH,
+                            amount=excess_rec,
+                            affects_settled=1,
+                            direction=direction,
+                            operator_id=operator_id,
+                            operator_name=mod_by,
+                            reference=replacement_reference or f"recovery_credit_chk_{cid}",
+                            note=f"طلب مازاد جبران نقدی چک برگشتی #{chk['check_number'] or cid}: {excess_rec:,} ت",
+                            linked_event_id=bounce_uid,
+                            check_id=cid,
+                        ).to_dict()
+                    )
+
+            if rmode == "cash":
+                new_evt = settlement_domain.PaymentEvent(
+                    event_type=settlement_domain.EVENT_RECOVERY,
+                    method=settlement_domain.METHOD_CASH,
+                    amount=cash_apply_amt,
+                    affects_settled=1,
+                    direction=direction,
+                    operator_id=operator_id,
+                    operator_name=mod_by,
+                    reference=replacement_reference or f"recovery_chk_{cid}",
+                    note=note or f"جبران نقدی چک برگشتی #{chk['check_number'] or cid}",
+                    linked_event_id=bounce_uid,
+                    check_id=cid,
+                ).to_dict()
+                for c in comps:
+                    if c.get("method") == settlement_domain.METHOD_CHECK and int(c.get("check_id") or 0) == cid:
+                        c["recovered_amount"] = int(c.get("recovered_amount") or 0) + cash_apply_amt
+                comps.append(
+                    settlement_domain.PaymentComponent(
+                        method=settlement_domain.METHOD_CASH,
+                        amount=cash_apply_amt,
+                        paid_amount=cash_apply_amt,
+                        status="settled",
+                        is_immediate=True,
+                        reference=new_evt["reference"],
+                        counterparty=str(chk["party_name"] or ""),
+                        direction=direction,
+                        note=new_evt["note"],
+                    ).to_dict()
+                )
+                conn.execute(
+                    "INSERT INTO payments (ref_type, ref_id, amount, payment_date, notes) VALUES (?, ?, ?, ?, ?)",
+                    (ref_type, int(chk["ref_id"] or 0), rec_amt, p_date.split(" ")[0], new_evt["note"]),
+                )
+            else:
+                due_d = str(replacement_due_date or "").strip()
+                if not due_d:
+                    raise ValueError("برای چک جایگزین، تاریخ سررسید الزامی است.")
+                rep_id = self._record_check_tx(
+                    conn,
+                    direction=direction,
+                    ref_type=ref_type,
+                    ref_id=int(chk["ref_id"] or 0),
+                    invoice_number=inv_no,
+                    customer_id=chk["customer_id"],
+                    supplier_id=chk["supplier_id"],
+                    party_name=str(chk["party_name"] or ""),
+                    party_phone=str(chk["party_phone"] or ""),
+                    check_number=replacement_reference,
+                    amount=rec_amt,
+                    due_date=due_d,
+                    status="pending",
+                    notes=note or f"چک جایگزین چک برگشتی #{chk['check_number'] or cid}",
+                    operator_name=mod_by,
+                )
+                new_evt = settlement_domain.PaymentEvent(
+                    event_type=settlement_domain.EVENT_RECOVERY,
+                    method=settlement_domain.METHOD_CHECK,
+                    amount=rec_amt,
+                    affects_settled=0,
+                    direction=direction,
+                    due_date=settlement_domain.format_gregorian_date_str(due_d),
+                    operator_id=operator_id,
+                    operator_name=mod_by,
+                    reference=replacement_reference or f"rep_chk_{rep_id}",
+                    note=note or f"ثبت چک جایگزین برای چک برگشتی #{chk['check_number'] or cid}",
+                    linked_event_id=bounce_uid,
+                    check_id=rep_id,
+                ).to_dict()
+                for c in comps:
+                    if c.get("method") == settlement_domain.METHOD_CHECK and int(c.get("check_id") or 0) == cid:
+                        c["replaced_by_check_id"] = rep_id
+                        c["recovered_amount"] = max(int(c.get("recovered_amount") or 0), rec_amt)
+                comps.append(
+                    settlement_domain.PaymentComponent(
+                        method=settlement_domain.METHOD_CHECK,
+                        amount=rec_amt,
+                        paid_amount=0,
+                        due_date=settlement_domain.format_gregorian_date_str(due_d),
+                        status="pending",
+                        is_immediate=False,
+                        reference=replacement_reference,
+                        counterparty=str(chk["party_name"] or ""),
+                        direction=direction,
+                        note=new_evt["note"],
+                        check_id=rep_id,
+                    ).to_dict()
+                )
+
+            hdr = conn.execute(
+                "SELECT total_amount FROM invoice_headers WHERE invoice_kind=? AND invoice_number=?",
+                (ref_type, inv_no),
+            ).fetchone()
+            tot_inv = int(hdr["total_amount"] or 0) if hdr else int(bundle.get("total_amount") or rec_amt)
+            rec_extra_events = [new_evt] + rec_extra_events
+            if vchoice_raw and rec_amt != chk_orig_amt and rmode in ("cash", "replacement_check"):
+                r_vc = pricing_domain.normalize_variance_choice(vchoice_raw, rec_amt - chk_orig_amt)
+                diff_chk = rec_amt - chk_orig_amt
+                if diff_chk < 0 and r_vc == pricing_domain.CHOICE_DISCOUNT:
+                    disc_chk = abs(diff_chk)
+                    tot_inv = self._apply_invoice_obligation_adjustment_tx(
+                        conn, ref_type=ref_type, invoice_number=inv_no, delta_amount=-disc_chk, operator_name=mod_by
+                    )
+                    rec_extra_events.append(
+                        settlement_domain.PaymentEvent(
+                            event_type=settlement_domain.EVENT_ADJUSTMENT,
+                            method=settlement_domain.METHOD_CHECK,
+                            amount=disc_chk,
+                            affects_settled=0,
+                            direction=direction,
+                            operator_id=operator_id,
+                            operator_name=mod_by,
+                            note=f"تخفیف جبران چک #{chk['check_number'] or cid}: {disc_chk:,} ت",
+                            check_id=cid,
+                        ).to_dict()
+                    )
+                elif diff_chk > 0 and r_vc == pricing_domain.CHOICE_MARKUP:
+                    tot_inv = self._apply_invoice_obligation_adjustment_tx(
+                        conn, ref_type=ref_type, invoice_number=inv_no, delta_amount=diff_chk, operator_name=mod_by
+                    )
+                    rec_extra_events.append(
+                        settlement_domain.PaymentEvent(
+                            event_type=settlement_domain.EVENT_ADJUSTMENT,
+                            method=settlement_domain.METHOD_CHECK,
+                            amount=diff_chk,
+                            affects_settled=0,
+                            direction=direction,
+                            operator_id=operator_id,
+                            operator_name=mod_by,
+                            note=f"تشدید جبران چک #{chk['check_number'] or cid}: {diff_chk:,} ت",
+                            check_id=cid,
+                        ).to_dict()
+                    )
+            ev_res = self._sync_settlement_bundle_tx(
+                conn,
+                ref_type=ref_type,
+                invoice_number=inv_no,
+                direction=direction,
+                total_amount=tot_inv,
+                components=comps,
+                extra_events=rec_extra_events,
+                operator_name=mod_by,
+                eval_time=eval_time,
+                party_id=party_id,
+                primary_ref_id=int(chk["ref_id"] or 0),
+            )
+            self._sync_invoice_settlement_cache_tx(
+                conn,
+                ref_type,
+                inv_no,
+                settled_paid=ev_res.settled_paid,
+                total_amount=tot_inv,
+                progress_state=ev_res.progress_state,
+                subtype=resolve_detailed_settlement_subtype(
+                    ev_res.payment_method_label, ev_res.progress_state, is_purchase=(ref_type == "batch")
+                ),
+                operator_name=mod_by,
+            )
+            self.log_audit(conn, "جبران چک برگشتی", f"چک #{cid} -> {rmode} | مبلغ: {rec_amt:,}")
+            return {"check_id": cid, "recovery_method": rmode, "evaluation": ev_res.to_dict()}
+
+        return self.run_write_transaction(_tx)
+
+    def reallocate_invoice_settlement(
+        self,
+        ref_type: str,
+        invoice_number: str,
+        new_remaining_components: Sequence[Dict[str, Any]],
+        *,
+        allow_excess_credit: bool = False,
+        operator_id: Optional[int] = None,
+        operator_name: str = "",
+        eval_time: Any = None,
+    ) -> dict:
+        """Switch settlement method(s) for unpaid remaining obligation while preserving finalized history."""
+        rtype = str(ref_type or "").strip().lower()
+        inv_clean = str(invoice_number or "").strip()
+        if rtype not in ("sale", "batch", "service") or not inv_clean:
+            raise ValueError("نوع یا شماره فاکتور برای بازتخصیص تسویه معتبر نیست.")
+        if rtype == "batch":
+            self._require_perm_if_acting(("suppliers.edit", "batches.edit"), "بازتخصیص تسویه خرید")
+        elif rtype == "service":
+            self._require_perm_if_acting(("services.edit", "customers.edit"), "بازتخصیص تسویه خدمات")
+        else:
+            self._require_perm_if_acting(("sales.edit", "customers.edit"), "بازتخصیص تسویه فروش")
+        mod_by = str(operator_name or "").strip()
+
+        def _tx(conn):
+            bundle = self._get_settlement_bundle_tx(conn, rtype, inv_clean, eval_time=eval_time)
+            direction = settlement_domain.DIRECTION_PAYABLE if rtype == "batch" else settlement_domain.DIRECTION_RECEIVABLE
+            hdr = conn.execute(
+                "SELECT total_amount, party_id, party_name FROM invoice_headers WHERE invoice_kind=? AND invoice_number=?",
+                (rtype, inv_clean),
+            ).fetchone()
+            tot_inv = int(hdr["total_amount"] or 0) if hdr else int(bundle.get("total_amount") or 0)
+            party_id = hdr["party_id"] if hdr and hdr["party_id"] is not None else bundle.get("party_id")
+            party_name = str(hdr["party_name"] or "") if hdr else ""
+            prior_comps = list(bundle.get("components") or [])
+            prior_evts = list(bundle.get("events") or [])
+            combined_comps, _ = settlement_domain.reallocate_remaining_obligation(
+                tot_inv,
+                prior_comps,
+                prior_evts,
+                new_remaining_components,
+                direction=direction,
+                counterparty=party_name,
+                allow_excess_credit=allow_excess_credit,
+                allow_under_allocation=True,
+                operator_id=operator_id,
+                operator_name=mod_by,
+            )
+            # Clear only unpaid pending checks & unpaid future installment plans; keep cleared/bounced checks & finalized payments intact
+            conn.execute(
+                "DELETE FROM checks WHERE ref_type=? AND invoice_number=? AND status='pending'",
+                (rtype, inv_clean),
+            )
+            if rtype == "batch":
+                b_rows = conn.execute(
+                    "SELECT id FROM batches WHERE purchase_invoice_code=? OR invoice_number=? OR batch_code=? ORDER BY id ASC",
+                    (inv_clean, inv_clean, inv_clean),
+                ).fetchall()
+                primary_ref_id = int(b_rows[0]["id"]) if b_rows else 0
+                conn.execute(
+                    "DELETE FROM supplier_installment_payments WHERE status='pending' AND plan_id IN (SELECT id FROM supplier_installment_plans WHERE purchase_invoice_code=?)",
+                    (inv_clean,),
+                )
+            elif rtype == "sale":
+                s_rows = conn.execute("SELECT id FROM sales WHERE invoice_number=? ORDER BY id ASC", (inv_clean,)).fetchall()
+                primary_ref_id = int(s_rows[0]["id"]) if s_rows else 0
+                if s_rows:
+                    s_marks = ",".join("?" for _ in s_rows)
+                    conn.execute(
+                        f"DELETE FROM installment_payments WHERE status='pending' AND plan_id IN (SELECT id FROM installment_plans WHERE sale_id IN ({s_marks}))",
+                        [int(r["id"]) for r in s_rows],
+                    )
+            else:
+                sr_rows = conn.execute("SELECT id FROM service_records WHERE invoice_number=? ORDER BY id ASC", (inv_clean,)).fetchall()
+                primary_ref_id = int(sr_rows[0]["id"]) if sr_rows else 0
+                if sr_rows:
+                    sr_marks = ",".join("?" for _ in sr_rows)
+                    conn.execute(
+                        f"DELETE FROM installment_payments WHERE status='pending' AND plan_id IN (SELECT id FROM installment_plans WHERE service_record_id IN ({sr_marks}))",
+                        [int(r["id"]) for r in sr_rows],
+                    )
+
+            # Materialize newly added pending checks/installments from the new remaining slice
+            preserved_ids = {
+                str(c.get("component_id") or "")
+                for c in prior_comps
+                if (
+                    (c.get("method") == settlement_domain.METHOD_CASH and c.get("status") == "settled")
+                    or (c.get("method") == settlement_domain.METHOD_CHECK and settlement_domain.normalize_check_status_code(c.get("status")) in ("cleared", "bounced"))
+                    or (c.get("method") == settlement_domain.METHOD_INSTALLMENT and int(c.get("paid_amount") or 0) > 0)
+                )
+            }
+            new_evts = []
+            inv_date_only = datetime_format.get_today_date("gregorian")
+            for comp in combined_comps:
+                if str(comp.get("component_id") or "") in preserved_ids:
+                    continue
+                if comp.get("method") == settlement_domain.METHOD_CHECK and not comp.get("check_id"):
+                    c_st = settlement_domain.normalize_check_status_code(comp.get("status"))
+                    chk_id = self._record_check_tx(
+                        conn,
+                        direction=direction,
+                        ref_type=rtype,
+                        ref_id=primary_ref_id,
+                        invoice_number=inv_clean,
+                        customer_id=party_id if rtype != "batch" else None,
+                        supplier_id=party_id if rtype == "batch" else None,
+                        party_name=party_name,
+                        check_number=str(comp.get("reference") or ""),
+                        amount=int(comp["amount"]),
+                        due_date=str(comp.get("due_date") or inv_date_only),
+                        status=c_st,
+                        cleared_date=inv_date_only if c_st == "cleared" else "",
+                        notes=str(comp.get("note") or ""),
+                        operator_name=mod_by,
+                    )
+                    comp["check_id"] = chk_id
+                elif comp.get("method") == settlement_domain.METHOD_CASH and comp.get("status") == "scheduled":
+                    new_evts.append(
+                        settlement_domain.PaymentEvent(
+                            component_id=str(comp.get("component_id") or ""),
+                            event_type=settlement_domain.EVENT_SCHEDULED,
+                            method=settlement_domain.METHOD_CASH,
+                            amount=int(comp["amount"]),
+                            affects_settled=0,
+                            direction=direction,
+                            due_date=str(comp.get("due_date") or ""),
+                            operator_id=operator_id,
+                            operator_name=mod_by,
+                            reference=str(comp.get("reference") or ""),
+                            note=str(comp.get("note") or ""),
+                        ).to_dict()
+                    )
+                elif comp.get("method") == settlement_domain.METHOD_CASH and comp.get("status") == "settled":
+                    new_evts.append(
+                        settlement_domain.PaymentEvent(
+                            component_id=str(comp.get("component_id") or ""),
+                            event_type=settlement_domain.EVENT_PAYMENT,
+                            method=settlement_domain.METHOD_CASH,
+                            amount=int(comp["amount"]),
+                            affects_settled=1,
+                            direction=direction,
+                            operator_id=operator_id,
+                            operator_name=mod_by,
+                            reference=str(comp.get("reference") or ""),
+                            note=str(comp.get("note") or ""),
+                        ).to_dict()
+                    )
+            ev_res = self._sync_settlement_bundle_tx(
+                conn,
+                ref_type=rtype,
+                invoice_number=inv_clean,
+                direction=direction,
+                total_amount=tot_inv,
+                components=combined_comps,
+                extra_events=new_evts,
+                operator_name=mod_by,
+                eval_time=eval_time,
+                party_id=party_id,
+                primary_ref_id=primary_ref_id,
+            )
+            self._sync_invoice_settlement_cache_tx(
+                conn,
+                rtype,
+                inv_clean,
+                settled_paid=ev_res.settled_paid,
+                total_amount=tot_inv,
+                progress_state=ev_res.progress_state,
+                subtype=resolve_detailed_settlement_subtype(
+                    ev_res.payment_method_label, ev_res.progress_state, is_purchase=(rtype == "batch")
+                ),
+                operator_name=mod_by,
+            )
+            self.log_audit(conn, "بازتخصیص مانده تسویه", f"{rtype}:{inv_clean} -> {ev_res.combined_state}")
+            return {"invoice_number": inv_clean, "evaluation": ev_res.to_dict(), "components": combined_comps}
 
         return self.run_write_transaction(_tx)
 
@@ -8363,10 +11763,20 @@ class DatabaseManager:
         visible_employee_ids: Optional[set] = None,
     ) -> list[dict]:
         """Aggregate per-employee sales, services, upgrades, and installment/check collections over a date range."""
-        d_from = str(date_from or "").strip()[:10]
-        d_to = str(date_to or "").strip()[:10]
+        self._require_perm_if_acting("reports.view", "گزارش عملکرد کاربران")
+        acting_vis = self.get_visible_employee_ids() if getattr(self, "_acting_employee", None) is not None else None
+        if acting_vis is not None:
+            visible_employee_ids = acting_vis if visible_employee_ids is None else (set(visible_employee_ids) & set(acting_vis))
+        allow_profit = (
+            self.has_permission("dashboard.metric.profit_today")
+            if getattr(self, "_acting_employee", None) is not None
+            else True
+        )
+        u_from, u_to = self._local_date_range_to_utc(date_from, date_to)
+        d_from = self._canon_greg(date_from) if str(date_from or "").strip() else ""
+        d_to = self._canon_greg(date_to) if str(date_to or "").strip() else ""
         with self.get_connection() as conn:
-            emp_sql = "SELECT id, name, role, is_active FROM employees"
+            emp_sql = "SELECT id, name, role, is_active, created_at, updated_at FROM employees"
             emp_params: list = []
             if visible_employee_ids is not None:
                 if not visible_employee_ids:
@@ -8380,12 +11790,15 @@ class DatabaseManager:
             def _dt_clause(col: str) -> tuple[str, list]:
                 cl = ["1=1"]
                 pr: list = []
-                if d_from:
-                    cl.append(f"substr({col}, 1, 10) >= ?")
-                    pr.append(d_from)
-                if d_to:
-                    cl.append(f"substr({col}, 1, 10) <= ?")
-                    pr.append(d_to)
+                is_utc_col = ("datetime" in col) or col.endswith("_at")
+                lo = u_from if is_utc_col else d_from
+                hi = u_to if is_utc_col else d_to
+                if lo:
+                    cl.append(f"{col} >= ?")
+                    pr.append(lo)
+                if hi:
+                    cl.append(f"{col} <= ?")
+                    pr.append(hi)
                 return " AND ".join(cl), pr
 
             s_where, s_p = _dt_clause("sale_datetime")
@@ -8491,23 +11904,25 @@ class DatabaseManager:
                     "name": ename,
                     "role": str(emp["role"] or ""),
                     "is_active": bool(emp["is_active"]),
+                    "created_at": str(emp["created_at"] or ""),
+                    "updated_at": str(emp["updated_at"] or ""),
                     "sale_invoices": int(s_data.get("sale_invoices") or 0),
                     "sale_qty": int(s_data.get("sale_qty") or 0),
                     "sale_revenue": int(s_data.get("sale_revenue") or 0),
                     "sale_discount": int(s_data.get("sale_discount") or 0),
-                    "sale_profit": s_prof,
+                    "sale_profit": s_prof if allow_profit else 0,
                     "service_count": int(sv_data.get("srv_count") or 0) + int(st_data.get("tech_count") or 0),
                     "service_revenue": int(sv_data.get("srv_revenue") or 0),
-                    "service_profit": sv_prof,
+                    "service_profit": sv_prof if allow_profit else 0,
                     "upgrade_count": int(ug_data.get("upg_count") or 0),
                     "upgrade_labor": ug_lab,
                     "installments_collected": int(in_data.get("inst_collected_amt") or 0),
-                    "total_profit": s_prof + sv_prof,
+                    "total_profit": (s_prof + sv_prof) if allow_profit else 0,
                 })
             return results
 
     # =========================================================================
-    # اقساط خرید و دفتر حساب تأمین‌کنندگان (Daqiq v5.0.1 - REQ-06)
+    # اقساط خرید و دفتر حساب تأمین‌کنندگان
     # =========================================================================
     def pay_supplier_installment(
         self,
@@ -8517,15 +11932,20 @@ class DatabaseManager:
         notes: str = "",
         operator_name: str = "",
         expected_row_version: Optional[int] = None,
+        operator_id: Optional[int] = None,
+        eval_time: Any = None,
+        variance_choice: str = "",
     ) -> dict:
         iid = self._batch_integer(installment_id, "شناسه قسط تأمین‌کننده", minimum=1)
+        self._require_perm_if_acting(("suppliers.edit", "batches.edit"), "پرداخت قسط تأمین‌کننده")
         amt = self._batch_integer(pay_amount, "مبلغ پرداختی قسط", minimum=1)
-        p_date = str(payment_date or "").strip()
+        p_date = self._canon_greg(payment_date)
         if not p_date:
             raise ValueError("تاریخ پرداخت قسط مشخص نشده است.")
         clean_notes = str(notes or "").strip()
+        vchoice_raw = str(variance_choice or "").strip()
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.now_utc_iso()
 
         def _tx(conn):
             if expected_row_version is not None:
@@ -8544,21 +11964,78 @@ class DatabaseManager:
             rem_due = int(row["due_amount"]) - int(row["paid_amount"])
             if rem_due <= 0:
                 raise ValueError("این قسط قبلاً به‌طور کامل پرداخت شده است.")
+            adj_events = []
+            obl_delta = 0
+            new_due_amt = int(row["due_amount"])
+            inst_apply_amt = amt
+            allow_excess = False
             if amt > rem_due:
-                raise ValueError(
-                    f"مبلغ پرداختی ({amt:,} تومان) نمی‌تواند از مانده همین قسط ({rem_due:,} تومان) بیشتر باشد."
+                if not vchoice_raw:
+                    raise ValueError(
+                        f"مبلغ پرداختی ({amt:,} تومان) نمی‌تواند از مانده همین قسط ({rem_due:,} تومان) بیشتر باشد."
+                    )
+                resolved_vc = pricing_domain.normalize_variance_choice(vchoice_raw, amt - rem_due)
+                excess = amt - rem_due
+                if resolved_vc == pricing_domain.CHOICE_SETTLED_CREDIT:
+                    inst_apply_amt = rem_due
+                    allow_excess = True
+                    adj_events.append(
+                        settlement_domain.PaymentEvent(
+                            event_type=settlement_domain.EVENT_OVERPAYMENT_CREDIT,
+                            method=settlement_domain.METHOD_INSTALLMENT,
+                            amount=excess,
+                            affects_settled=1,
+                            direction=settlement_domain.DIRECTION_PAYABLE,
+                            operator_id=operator_id,
+                            operator_name=mod_by,
+                            note=f"طلب مازاد از تأمین‌کننده بابت قسط #{row['installment_no']}: {excess:,} ت",
+                            installment_slot_id=f"sup_{iid}",
+                        ).to_dict()
+                    )
+                else:
+                    new_due_amt += excess
+                    obl_delta = excess
+                    adj_events.append(
+                        settlement_domain.PaymentEvent(
+                            event_type=settlement_domain.EVENT_ADJUSTMENT,
+                            method=settlement_domain.METHOD_INSTALLMENT,
+                            amount=excess,
+                            affects_settled=0,
+                            direction=settlement_domain.DIRECTION_PAYABLE,
+                            operator_id=operator_id,
+                            operator_name=mod_by,
+                            note=f"تشدید قسط تأمین‌کننده #{row['installment_no']}: {excess:,} ت",
+                            installment_slot_id=f"sup_{iid}",
+                        ).to_dict()
+                    )
+            elif amt < rem_due and vchoice_raw and pricing_domain.normalize_variance_choice(vchoice_raw, amt - rem_due) == pricing_domain.CHOICE_DISCOUNT:
+                disc_amt = rem_due - amt
+                new_due_amt = int(row["paid_amount"]) + amt
+                obl_delta = -disc_amt
+                adj_events.append(
+                    settlement_domain.PaymentEvent(
+                        event_type=settlement_domain.EVENT_ADJUSTMENT,
+                        method=settlement_domain.METHOD_INSTALLMENT,
+                        amount=disc_amt,
+                        affects_settled=0,
+                        direction=settlement_domain.DIRECTION_PAYABLE,
+                        operator_id=operator_id,
+                        operator_name=mod_by,
+                        note=f"تخفیف تأمین‌کننده بابت قسط #{row['installment_no']}: {disc_amt:,} ت",
+                        installment_slot_id=f"sup_{iid}",
+                    ).to_dict()
                 )
-            new_paid = int(row["paid_amount"]) + amt
-            new_status = "paid" if new_paid >= int(row["due_amount"]) else "partial"
+            new_paid = int(row["paid_amount"]) + inst_apply_amt
+            new_status = "paid" if new_paid >= new_due_amt else "partial"
             merged_note = clean_notes or str(row["notes"] or "")
             conn.execute(
                 """
                 UPDATE supplier_installment_payments
-                SET paid_amount=?, paid_date=?, status=?, notes=?,
+                SET due_amount=?, paid_amount=?, paid_date=?, status=?, notes=?,
                     last_modified_by=?, last_modified_at=?
                 WHERE id=?
                 """,
-                (new_paid, p_date, new_status, merged_note, mod_by, mod_at, iid),
+                (new_due_amt, new_paid, p_date, new_status, merged_note, mod_by, mod_at, iid),
             )
             pinv_code = str(row["purchase_invoice_code"] or "").strip()
             batch_rows = conn.execute(
@@ -8576,7 +12053,7 @@ class DatabaseManager:
                     "SELECT total_amount, extra_cost_total, paid_amount FROM invoice_headers WHERE invoice_kind='batch' AND invoice_number=?",
                     (pinv_code,),
                 ).fetchone()
-            rem_to_apply = amt
+            rem_to_apply = inst_apply_amt
             sum_item_extra = sum(int(br["extra_cost_total"] or 0) for br in batch_rows)
             hdr_extra_val = int(hdr_extra_row["extra_cost_total"] or 0) if hdr_extra_row else 0
             total_bill_all = max(0, hdr_extra_val - sum_item_extra)
@@ -8589,7 +12066,7 @@ class DatabaseManager:
                 add_here = min(room, rem_to_apply)
                 rem_to_apply = max(0, rem_to_apply - add_here)
                 upd_paid = cur_paid + add_here
-                b_status = "تسویه‌شده" if upd_paid >= line_bill else "تسویه جزئی"
+                b_status = normalize_settlement_status_label("", paid_amount=upd_paid, total_amount=line_bill)
                 b_sub = resolve_detailed_settlement_subtype("installment", b_status, is_purchase=True)
                 conn.execute(
                     "UPDATE batches SET paid_amount=?, settlement_status=?, settlement_subtype=? WHERE id=?",
@@ -8598,6 +12075,7 @@ class DatabaseManager:
                 total_bill_all += line_bill
                 total_paid_all += upd_paid
 
+            primary_bid = int(batch_rows[0]["id"]) if batch_rows else int(row["batch_id"])
             if batch_rows:
                 conn.execute(
                     """
@@ -8605,23 +12083,72 @@ class DatabaseManager:
                     VALUES ('batch', ?, ?, ?, ?)
                     """,
                     (
-                        int(batch_rows[0]["id"]),
+                        primary_bid,
                         amt,
                         p_date.split(" ")[0],
                         f"پرداخت قسط #{row['installment_no']} فاکتور خرید {pinv_code or row['batch_id']}",
                     ),
                 )
             if pinv_code:
-                eff_hdr_paid = min(total_bill_all, max(total_paid_all, prev_hdr_paid + amt))
-                hdr_st = "تسویه‌شده" if eff_hdr_paid >= total_bill_all else "تسویه جزئی"
-                hdr_sub = resolve_detailed_settlement_subtype("installment", hdr_st, is_purchase=True)
-                conn.execute(
-                    """
-                    UPDATE invoice_headers
-                    SET paid_amount=?, settlement_status=?, settlement_subtype=?, last_modified_by=?, last_modified_at=?
-                    WHERE invoice_kind='batch' AND invoice_number=?
-                    """,
-                    (eff_hdr_paid, hdr_st, hdr_sub, mod_by, mod_at, pinv_code),
+                new_tot_sup = self._apply_invoice_obligation_adjustment_tx(
+                    conn,
+                    ref_type="batch",
+                    invoice_number=pinv_code,
+                    delta_amount=obl_delta,
+                    operator_name=mod_by,
+                )
+                bundle = self._get_settlement_bundle_tx(conn, "batch", pinv_code, eval_time=eval_time)
+                comps = list(bundle.get("components") or [])
+                slot_key = str(row["installment_no"])
+                for c in comps:
+                    if c.get("method") == settlement_domain.METHOD_INSTALLMENT:
+                        for s in (c.get("slots") or []):
+                            if str(s.get("installment_number") or "") == slot_key:
+                                s["due_amount"] = new_due_amt
+                                s["paid_amount"] = new_paid
+                                s["remaining_amount"] = max(0, new_due_amt - new_paid)
+                                s["paid_at_utc"] = settlement_domain.utc_now_iso()
+                        c["paid_amount"] = int(c.get("down_payment") or 0) + sum(int(s.get("paid_amount") or 0) for s in (c.get("slots") or []))
+                        if obl_delta != 0:
+                            c["amount"] = max(0, int(c.get("amount") or 0) + obl_delta)
+                sup_cash_evt = inst_apply_amt if allow_excess else amt
+                ev_res_sup = self._sync_settlement_bundle_tx(
+                    conn,
+                    ref_type="batch",
+                    invoice_number=pinv_code,
+                    direction=settlement_domain.DIRECTION_PAYABLE,
+                    total_amount=new_tot_sup,
+                    components=comps,
+                    extra_events=[
+                        settlement_domain.PaymentEvent(
+                            event_type=settlement_domain.EVENT_PAYMENT,
+                            method=settlement_domain.METHOD_INSTALLMENT,
+                            amount=sup_cash_evt,
+                            affects_settled=1,
+                            direction=settlement_domain.DIRECTION_PAYABLE,
+                            due_date=settlement_domain.format_gregorian_date_str(row["due_date"] or ""),
+                            operator_id=operator_id,
+                            operator_name=mod_by,
+                            note=clean_notes or f"پرداخت قسط #{row['installment_no']}",
+                            installment_slot_id=f"sup_{iid}",
+                        ).to_dict()
+                    ] + adj_events,
+                    operator_name=mod_by,
+                    eval_time=eval_time,
+                    party_id=int(row["supplier_id"]) if row["supplier_id"] is not None else None,
+                    primary_ref_id=primary_bid,
+                )
+                self._sync_invoice_settlement_cache_tx(
+                    conn,
+                    "batch",
+                    pinv_code,
+                    settled_paid=ev_res_sup.settled_paid,
+                    total_amount=new_tot_sup,
+                    progress_state=ev_res_sup.progress_state,
+                    subtype=resolve_detailed_settlement_subtype(
+                        ev_res_sup.payment_method_label, ev_res_sup.progress_state, is_purchase=True
+                    ),
+                    operator_name=mod_by,
                 )
             open_cnt = conn.execute(
                 "SELECT COUNT(*) FROM supplier_installment_payments WHERE plan_id=? AND status <> 'paid'",
@@ -8653,11 +12180,13 @@ class DatabaseManager:
         search_text: str = "",
         limit: Optional[int] = None,
         offset: int = 0,
+        *,
+        eval_time: Any = None,
     ) -> list[dict]:
         """Single-query SQL aggregation of suppliers, purchase volume, debt, installments, and payable checks."""
         q_filter = ""
         clean_search = str(search_text or "").strip()
-        params: list = [str(today_str or "").strip(), str(today_str or "").strip()]
+        params: list = []
         if clean_search:
             like = f"%{clean_search}%"
             q_filter = "WHERE (s.name LIKE ? OR s.phone LIKE ? OR s.address LIKE ? OR s.notes LIKE ?)"
@@ -8672,15 +12201,14 @@ class DatabaseManager:
                     COALESCE(NULLIF(b.purchase_invoice_code, ''), NULLIF(b.invoice_number, ''), b.batch_code) AS inv_key,
                     COALESCE(SUM(b.unit_purchase_price * b.initial_qty), 0)
                         + MAX(COALESCE(SUM(b.extra_cost_total), 0), COALESCE(MAX(ih.extra_cost_total), 0)) AS inv_total,
-                    MIN(
-                        COALESCE(SUM(b.unit_purchase_price * b.initial_qty), 0)
-                            + MAX(COALESCE(SUM(b.extra_cost_total), 0), COALESCE(MAX(ih.extra_cost_total), 0)),
-                        MAX(COALESCE(SUM(b.paid_amount), 0), COALESCE(MAX(ih.paid_amount), 0))
-                    ) AS inv_paid
+                    MAX(COALESCE(MAX(sb.settled_paid), 0), COALESCE(SUM(b.paid_amount), 0), COALESCE(MAX(ih.paid_amount), 0)) AS inv_paid
                 FROM batches b
                 LEFT JOIN invoice_headers ih
                        ON ih.invoice_kind='batch'
                       AND ih.invoice_number=COALESCE(NULLIF(b.purchase_invoice_code, ''), NULLIF(b.invoice_number, ''), b.batch_code)
+                LEFT JOIN settlement_bundles sb
+                       ON sb.ref_type='batch'
+                      AND sb.invoice_number=COALESCE(NULLIF(b.purchase_invoice_code, ''), NULLIF(b.invoice_number, ''), b.batch_code)
                 WHERE b.supplier_id IS NOT NULL
                 GROUP BY b.supplier_id, COALESCE(NULLIF(b.purchase_invoice_code, ''), NULLIF(b.invoice_number, ''), b.batch_code)
             ),
@@ -8690,15 +12218,14 @@ class DatabaseManager:
                     COUNT(*) AS invoice_count,
                     COALESCE(SUM(inv_total), 0) AS total_purchases,
                     COALESCE(SUM(inv_paid), 0) AS total_paid,
-                    COALESCE(SUM(MAX(0, inv_total - inv_paid)), 0) AS remaining_debt
+                    COALESCE(SUM(inv_total - inv_paid), 0) AS remaining_debt
                 FROM batch_inv
                 GROUP BY supplier_id
             ),
             inst_agg AS (
                 SELECT
                     p.supplier_id,
-                    COALESCE(SUM(CASE WHEN sp.status <> 'paid' THEN 1 ELSE 0 END), 0) AS open_installments,
-                    COALESCE(SUM(CASE WHEN sp.status <> 'paid' AND ? <> '' AND substr(sp.due_date, 1, 10) < substr(?, 1, 10) THEN 1 ELSE 0 END), 0) AS overdue_count
+                    COALESCE(SUM(CASE WHEN sp.status <> 'paid' THEN 1 ELSE 0 END), 0) AS open_installments
                 FROM supplier_installment_plans p
                 JOIN supplier_installment_payments sp ON sp.plan_id = p.id
                 WHERE p.status = 'active'
@@ -8708,7 +12235,9 @@ class DatabaseManager:
                 SELECT
                     supplier_id,
                     COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END), 0) AS pending_checks_count,
-                    COALESCE(SUM(CASE WHEN status='pending' THEN amount ELSE 0 END), 0) AS pending_checks_amount
+                    COALESCE(SUM(CASE WHEN status='pending' THEN amount ELSE 0 END), 0) AS pending_checks_amount,
+                    COALESCE(SUM(CASE WHEN status='bounced' THEN 1 ELSE 0 END), 0) AS bounced_checks_count,
+                    COALESCE(SUM(CASE WHEN status='bounced' THEN amount ELSE 0 END), 0) AS bounced_checks_amount
                 FROM checks
                 WHERE supplier_id IS NOT NULL AND direction='payable'
                 GROUP BY supplier_id
@@ -8720,9 +12249,11 @@ class DatabaseManager:
                 COALESCE(ba.total_paid, 0) AS total_paid,
                 COALESCE(ba.remaining_debt, 0) AS remaining_debt,
                 COALESCE(ia.open_installments, 0) AS open_installments,
-                COALESCE(ia.overdue_count, 0) AS overdue_count,
+                0 AS overdue_count,
                 COALESCE(ca.pending_checks_count, 0) AS pending_checks_count,
-                COALESCE(ca.pending_checks_amount, 0) AS pending_checks_amount
+                COALESCE(ca.pending_checks_amount, 0) AS pending_checks_amount,
+                COALESCE(ca.bounced_checks_count, 0) AS bounced_checks_count,
+                COALESCE(ca.bounced_checks_amount, 0) AS bounced_checks_amount
             FROM suppliers s
             LEFT JOIN batch_agg ba ON ba.supplier_id = s.id
             LEFT JOIN inst_agg ia ON ia.supplier_id = s.id
@@ -8731,10 +12262,383 @@ class DatabaseManager:
             ORDER BY COALESCE(ba.remaining_debt, 0) DESC, s.updated_at DESC, s.id DESC
             {limit_sql}
         """
+        eff_eval = eval_time if eval_time is not None else (str(today_str or "").strip() or None)
         with self.get_connection() as conn:
-            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+            out = [dict(r) for r in conn.execute(sql, params).fetchall()]
+            if out:
+                ov_map: dict[int, int] = {}
+                open_sps = conn.execute(
+                    """
+                    SELECT p.supplier_id, sp.due_date, COALESCE(sp.due_timezone, p.due_timezone, 'Asia/Tehran') AS due_tz
+                    FROM supplier_installment_payments sp
+                    JOIN supplier_installment_plans p ON p.id = sp.plan_id
+                    WHERE p.status = 'active' AND p.supplier_id IS NOT NULL AND sp.status <> 'paid'
+                    """
+                ).fetchall()
+                for spr in open_sps:
+                    if settlement_domain.evaluate_due_timing(
+                        spr["due_date"], eval_time=eff_eval, tz_name=spr["due_tz"]
+                    ) == settlement_domain.TIMING_OVERDUE:
+                        sid_k = int(spr["supplier_id"])
+                        ov_map[sid_k] = ov_map.get(sid_k, 0) + 1
+                for row_out in out:
+                    row_out["overdue_count"] = ov_map.get(int(row_out["id"]), 0)
+            return out
 
-    def get_supplier_purchases_and_installments(self, supplier_id: Optional[int] = None) -> dict:
+    def _get_party_cash_events_tx(
+        self,
+        conn,
+        party_kind: str,
+        party_id: Optional[int] = None,
+        *,
+        eval_time: Any = None,
+    ) -> list[dict]:
+        """Return cash / scheduled cash / recovery / reversal events for a customer or supplier."""
+        is_supplier = str(party_kind or "").strip().lower() in ("supplier", "batch", "payable")
+        if is_supplier:
+            self._require_perm_if_acting(("suppliers_payments.view", "batches.view"), "مشاهده پرداخت‌های نقدی تأمین‌کننده", conn=conn)
+        else:
+            self._require_perm_if_acting(("customers.view", "sales.view", "services.view"), "مشاهده دریافت‌های نقدی مشتری", conn=conn)
+        direction = settlement_domain.DIRECTION_PAYABLE if is_supplier else settlement_domain.DIRECTION_RECEIVABLE
+        clauses = ["pe.direction=?", "pe.method='cash'"]
+        params: list = [direction]
+        if party_id is not None:
+            clauses.append("pe.party_id=?")
+            params.append(int(party_id))
+        where_sql = " AND ".join(clauses)
+        if is_supplier:
+            party_join = "LEFT JOIN suppliers pty ON pty.id = pe.party_id"
+        else:
+            party_join = "LEFT JOIN customers pty ON pty.id = pe.party_id"
+        rows = conn.execute(
+            f"""
+            SELECT pe.*, COALESCE(pty.name, '-') AS party_name
+            FROM payment_events pe
+            {party_join}
+            WHERE {where_sql}
+            ORDER BY pe.occurred_at_utc DESC, pe.id DESC
+            """,
+            params,
+        ).fetchall()
+        out = []
+        reversed_uids = {str(r["linked_event_id"] or "") for r in rows if r["event_type"] in ("reversal", "cancel") and r["linked_event_id"]}
+        for r in rows:
+            d = dict(r)
+            uid = str(d.get("event_uid") or "")
+            etype = str(d.get("event_type") or "")
+            d["is_reversed"] = uid in reversed_uids
+            if etype == "scheduled" and not d["is_reversed"]:
+                d["timing_state"] = settlement_domain.evaluate_due_timing(
+                    d.get("due_at_utc") or d.get("due_date"),
+                    eval_time=eval_time,
+                    is_check=False,
+                    is_paid=False,
+                    tz_name=d.get("due_timezone") or d.get("timezone_snapshot") or settlement_domain.DEFAULT_TIMEZONE_NAME,
+                )
+                d["status_label"] = d["timing_state"] or settlement_domain.TIMING_PENDING_PAY
+            elif etype in ("reversal", "cancel") or d["is_reversed"]:
+                d["timing_state"] = ""
+                d["status_label"] = "برگشت‌خورده / لغوشده" if d["is_reversed"] else ("لغو" if etype == "cancel" else "برگشت تسویه")
+            else:
+                d["timing_state"] = ""
+                d["status_label"] = settlement_domain.PROGRESS_SETTLED
+            out.append(d)
+        return out
+
+    def record_party_cash_settlement(
+        self,
+        party_kind: str,
+        party_id: Optional[int],
+        invoice_number: str,
+        amount: int,
+        *,
+        is_scheduled: bool = False,
+        due_date: str = "",
+        operator_id: Optional[int] = None,
+        operator_name: str = "",
+        reference: str = "",
+        note: str = "",
+        eval_time: Any = None,
+        variance_choice: str = "",
+    ) -> dict:
+        """Record an immediate or scheduled cash payment against a customer or supplier invoice."""
+        amt = self._batch_integer(amount, "مبلغ پرداخت نقدی", minimum=1)
+        inv_clean = str(invoice_number or "").strip()
+        if not inv_clean:
+            raise ValueError("شماره فاکتور برای ثبت پرداخت نقدی مشخص نشده است.")
+        is_supplier = str(party_kind or "").strip().lower() in ("supplier", "batch", "payable")
+        if is_supplier:
+            self._require_perm_if_acting(("suppliers.edit", "batches.edit"), "ثبت پرداخت نقدی به تأمین‌کننده")
+        else:
+            self._require_perm_if_acting(("customers.edit", "sales.edit"), "ثبت دریافت نقدی از مشتری")
+        direction = settlement_domain.DIRECTION_PAYABLE if is_supplier else settlement_domain.DIRECTION_RECEIVABLE
+        vchoice_raw = str(variance_choice or "").strip()
+        mod_by = str(operator_name or "").strip()
+        p_date = self._canon_greg("", default_today=True)
+        due_norm = self._canon_greg(due_date) if is_scheduled else ""
+        if is_scheduled and not due_norm:
+            raise ValueError("برای پرداخت نقدی زمان‌بندی‌شده باید تاریخ سررسید مشخص شود.")
+
+        def _tx(conn):
+            if is_supplier:
+                ref_type = "batch"
+                hdr = conn.execute(
+                    "SELECT * FROM invoice_headers WHERE invoice_kind='batch' AND invoice_number=?",
+                    (inv_clean,),
+                ).fetchone()
+                if hdr:
+                    tot_inv = int(hdr["total_amount"] or 0)
+                    resolved_pid = hdr["party_id"] if hdr["party_id"] is not None else party_id
+                    first_b = conn.execute(
+                        "SELECT id FROM batches WHERE purchase_invoice_code=? OR invoice_number=? OR batch_code=? ORDER BY id ASC LIMIT 1",
+                        (inv_clean, inv_clean, inv_clean),
+                    ).fetchone()
+                    primary_ref_id = int(first_b["id"]) if first_b else 0
+                else:
+                    rows = conn.execute(
+                        "SELECT id, supplier_id, unit_purchase_price, initial_qty, extra_cost_total FROM batches WHERE purchase_invoice_code=? OR invoice_number=? OR batch_code=? ORDER BY id ASC",
+                        (inv_clean, inv_clean, inv_clean),
+                    ).fetchall()
+                    if not rows:
+                        raise ValueError("فاکتور خرید یافت نشد.")
+                    tot_inv = sum(int(r["unit_purchase_price"] or 0) * int(r["initial_qty"] or 0) + int(r["extra_cost_total"] or 0) for r in rows)
+                    resolved_pid = rows[0]["supplier_id"] if rows[0]["supplier_id"] is not None else party_id
+                    primary_ref_id = int(rows[0]["id"])
+            else:
+                hdr = conn.execute(
+                    "SELECT invoice_kind, total_amount, party_id FROM invoice_headers WHERE invoice_kind IN ('sale', 'service') AND invoice_number=? LIMIT 1",
+                    (inv_clean,),
+                ).fetchone()
+                if hdr:
+                    ref_type = str(hdr["invoice_kind"])
+                    tot_inv = int(hdr["total_amount"] or 0)
+                    resolved_pid = hdr["party_id"] if hdr["party_id"] is not None else party_id
+                    if ref_type == "service":
+                        first_ref = conn.execute("SELECT id FROM service_records WHERE invoice_number=? ORDER BY id ASC LIMIT 1", (inv_clean,)).fetchone()
+                    else:
+                        first_ref = conn.execute("SELECT id FROM sales WHERE invoice_number=? ORDER BY id ASC LIMIT 1", (inv_clean,)).fetchone()
+                    primary_ref_id = int(first_ref["id"]) if first_ref else 0
+                else:
+                    srow = conn.execute("SELECT id, customer_id, total_amount FROM sales WHERE invoice_number=? ORDER BY id ASC", (inv_clean,)).fetchall()
+                    if srow:
+                        ref_type = "sale"
+                        tot_inv = sum(int(r["total_amount"] or 0) for r in srow)
+                        resolved_pid = srow[0]["customer_id"] if srow[0]["customer_id"] is not None else party_id
+                        primary_ref_id = int(srow[0]["id"])
+                    else:
+                        srvrow = conn.execute("SELECT id, customer_id, (service_fee + COALESCE(extra_cost_share, 0)) AS bill FROM service_records WHERE invoice_number=? ORDER BY id ASC", (inv_clean,)).fetchall()
+                        if not srvrow:
+                            raise ValueError("فاکتور مشتری یافت نشد.")
+                        ref_type = "service"
+                        tot_inv = sum(int(r["bill"] or 0) for r in srvrow)
+                        resolved_pid = srvrow[0]["customer_id"] if srvrow[0]["customer_id"] is not None else party_id
+                        primary_ref_id = int(srvrow[0]["id"])
+
+            bundle = self._get_settlement_bundle_tx(conn, ref_type, inv_clean, eval_time=eval_time)
+            comps = list(bundle.get("components") or [])
+            rem_inv = max(0, tot_inv - int((bundle.get("evaluation") or {}).get("settled_paid") or 0))
+            adj_cash_events = []
+            if not is_scheduled and vchoice_raw and rem_inv > 0 and amt != rem_inv:
+                r_vc = pricing_domain.normalize_variance_choice(vchoice_raw, amt - rem_inv)
+                if amt < rem_inv and r_vc == pricing_domain.CHOICE_DISCOUNT:
+                    disc_v = rem_inv - amt
+                    tot_inv = self._apply_invoice_obligation_adjustment_tx(
+                        conn, ref_type=ref_type, invoice_number=inv_clean, delta_amount=-disc_v, operator_name=mod_by
+                    )
+                    adj_cash_events.append(
+                        settlement_domain.PaymentEvent(
+                            event_type=settlement_domain.EVENT_ADJUSTMENT,
+                            method=settlement_domain.METHOD_CASH,
+                            amount=disc_v,
+                            affects_settled=0,
+                            direction=direction,
+                            operator_id=operator_id,
+                            operator_name=mod_by,
+                            reference=reference,
+                            note=f"تخفیف نقدی تسویه فاکتور {inv_clean}: {disc_v:,} ت",
+                        ).to_dict()
+                    )
+                elif amt > rem_inv and r_vc == pricing_domain.CHOICE_MARKUP:
+                    mark_v = amt - rem_inv
+                    tot_inv = self._apply_invoice_obligation_adjustment_tx(
+                        conn, ref_type=ref_type, invoice_number=inv_clean, delta_amount=mark_v, operator_name=mod_by
+                    )
+                    adj_cash_events.append(
+                        settlement_domain.PaymentEvent(
+                            event_type=settlement_domain.EVENT_ADJUSTMENT,
+                            method=settlement_domain.METHOD_CASH,
+                            amount=mark_v,
+                            affects_settled=0,
+                            direction=direction,
+                            operator_id=operator_id,
+                            operator_name=mod_by,
+                            reference=reference,
+                            note=f"تشدید/اضافه‌بهای تسویه فاکتور {inv_clean}: {mark_v:,} ت",
+                        ).to_dict()
+                    )
+            comp = settlement_domain.PaymentComponent(
+                method=settlement_domain.METHOD_CASH,
+                amount=amt,
+                paid_amount=0 if is_scheduled else amt,
+                due_date=due_norm,
+                status="scheduled" if is_scheduled else "settled",
+                is_immediate=not is_scheduled,
+                reference=reference,
+                direction=direction,
+                note=note or ("تعهد نقدی زمان‌بندی‌شده" if is_scheduled else "دریافت/پرداخت نقدی در دفتر حساب"),
+            ).to_dict()
+            comps.append(comp)
+            evt = settlement_domain.PaymentEvent(
+                component_id=comp["component_id"],
+                event_type=settlement_domain.EVENT_SCHEDULED if is_scheduled else settlement_domain.EVENT_PAYMENT,
+                method=settlement_domain.METHOD_CASH,
+                amount=amt,
+                affects_settled=0 if is_scheduled else 1,
+                direction=direction,
+                due_date=due_norm,
+                operator_id=operator_id,
+                operator_name=mod_by,
+                reference=reference,
+                note=comp["note"],
+            ).to_dict()
+            if not is_scheduled:
+                conn.execute(
+                    "INSERT INTO payments (ref_type, ref_id, amount, payment_date, notes) VALUES (?, ?, ?, ?, ?)",
+                    (ref_type, primary_ref_id, amt, p_date, comp["note"]),
+                )
+            ev_res = self._sync_settlement_bundle_tx(
+                conn,
+                ref_type=ref_type,
+                invoice_number=inv_clean,
+                direction=direction,
+                total_amount=tot_inv,
+                components=comps,
+                extra_events=[evt] + adj_cash_events,
+                operator_name=mod_by,
+                eval_time=eval_time,
+                party_id=resolved_pid,
+                primary_ref_id=primary_ref_id,
+            )
+            self._sync_invoice_settlement_cache_tx(
+                conn,
+                ref_type,
+                inv_clean,
+                settled_paid=ev_res.settled_paid,
+                total_amount=tot_inv,
+                progress_state=ev_res.progress_state,
+                subtype=resolve_detailed_settlement_subtype(
+                    ev_res.payment_method_label, ev_res.progress_state, is_purchase=is_supplier
+                ),
+                operator_name=mod_by,
+            )
+            self.log_audit(conn, "ثبت پرداخت نقدی دفتر حساب", f"فاکتور {inv_clean} | مبلغ: {amt:,} | زمان‌بندی: {is_scheduled}")
+            return {"invoice_number": inv_clean, "event_uid": evt["event_id"], "evaluation": ev_res.to_dict()}
+
+        return self.run_write_transaction(_tx)
+
+    def update_scheduled_or_cash_event(
+        self,
+        event_uid: str,
+        action: str,  # finalize | cancel | reverse
+        *,
+        operator_id: Optional[int] = None,
+        operator_name: str = "",
+        note: str = "",
+        eval_time: Any = None,
+    ) -> dict:
+        """Finalize a scheduled cash item or void/reverse a cash payment immutably."""
+        uid = str(event_uid or "").strip()
+        if not uid:
+            raise ValueError("شناسه رویداد پرداخت مشخص نشده است.")
+        act = str(action or "").strip().lower()
+        if act not in ("finalize", "cancel", "reverse", "fail"):
+            raise ValueError("عملیات پرداخت نقدی معتبر نیست.")
+        mod_by = str(operator_name or "").strip()
+
+        def _tx(conn):
+            row = conn.execute("SELECT * FROM payment_events WHERE event_uid=?", (uid,)).fetchone()
+            if not row:
+                raise ValueError("رویداد پرداخت انتخاب‌شده یافت نشد.")
+            already = conn.execute(
+                "SELECT 1 FROM payment_events WHERE linked_event_id=? AND event_type IN ('payment', 'reversal', 'cancel') LIMIT 1",
+                (uid,),
+            ).fetchone()
+            if already:
+                raise ValueError("این رویداد قبلاً نهایی یا ابطال شده است.")
+            ref_type = str(row["ref_type"] or "sale")
+            direction = str(row["direction"] or settlement_domain.DIRECTION_RECEIVABLE)
+            if direction == settlement_domain.DIRECTION_PAYABLE or ref_type == "batch":
+                self._require_perm_if_acting(("suppliers.edit", "batches.edit"), "بروزرسانی رویداد نقدی تأمین‌کننده", conn=conn)
+            else:
+                self._require_perm_if_acting(("customers.edit", "sales.edit", "services.edit"), "بروزرسانی رویداد نقدی مشتری", conn=conn)
+            inv_no = str(row["invoice_number"] or "")
+            bundle = self._get_settlement_bundle_tx(conn, ref_type, inv_no, eval_time=eval_time)
+            comps = list(bundle.get("components") or [])
+            comp_id = str(row["component_id"] or "")
+            target_comp = next((c for c in comps if c.get("component_id") == comp_id), None)
+            if target_comp is None:
+                target_comp = settlement_domain.PaymentComponent(
+                    component_id=comp_id or settlement_domain.new_component_id("cmp"),
+                    method=settlement_domain.METHOD_CASH,
+                    amount=int(row["amount"] or 0),
+                    paid_amount=int(row["amount"] or 0) if int(row["affects_settled"] or 0) > 0 else 0,
+                    due_date=str(row["due_date"] or ""),
+                    status="settled" if int(row["affects_settled"] or 0) > 0 else "scheduled",
+                    is_immediate=(str(row["event_type"]) != "scheduled"),
+                    direction=direction,
+                ).to_dict()
+                comps.append(target_comp)
+            upd_comp, new_evt = settlement_domain.apply_cash_component_action(
+                target_comp,
+                act,
+                operator_id=operator_id,
+                operator_name=mod_by,
+                note=note or str(row["note"] or ""),
+            )
+            new_evt["linked_event_id"] = uid
+            if act == "finalize" and int(row["amount"] or 0) > 0:
+                p_date_fin = self._canon_greg("", default_today=True)
+                conn.execute(
+                    "INSERT INTO payments (ref_type, ref_id, amount, payment_date, notes) VALUES (?, ?, ?, ?, ?)",
+                    (ref_type, int(row["ref_id"] or 0), int(row["amount"] or 0), p_date_fin, note or str(row["note"] or "نهایی‌سازی پرداخت نقدی زمان‌بندی‌شده")),
+                )
+            new_comps = [upd_comp if c.get("component_id") == upd_comp.get("component_id") else c for c in comps]
+            hdr = conn.execute(
+                "SELECT total_amount FROM invoice_headers WHERE invoice_kind=? AND invoice_number=?",
+                (ref_type, inv_no),
+            ).fetchone()
+            tot_inv = int(hdr["total_amount"] or 0) if hdr else int(bundle.get("total_amount") or 0)
+            ev_res = self._sync_settlement_bundle_tx(
+                conn,
+                ref_type=ref_type,
+                invoice_number=inv_no,
+                direction=direction,
+                total_amount=tot_inv,
+                components=new_comps,
+                extra_events=[new_evt],
+                operator_name=mod_by,
+                eval_time=eval_time,
+                party_id=row["party_id"],
+                primary_ref_id=int(row["ref_id"] or 0),
+            )
+            self._sync_invoice_settlement_cache_tx(
+                conn,
+                ref_type,
+                inv_no,
+                settled_paid=ev_res.settled_paid,
+                total_amount=tot_inv,
+                progress_state=ev_res.progress_state,
+                subtype=resolve_detailed_settlement_subtype(
+                    ev_res.payment_method_label, ev_res.progress_state, is_purchase=(ref_type == "batch")
+                ),
+                operator_name=mod_by,
+            )
+            self.log_audit(conn, "تغییر وضعیت پرداخت نقدی", f"فاکتور {inv_no} | رویداد {uid} -> {act}")
+            return {"event_uid": new_evt["event_id"], "evaluation": ev_res.to_dict()}
+
+        return self.run_write_transaction(_tx)
+
+    def get_supplier_purchases_and_installments(self, supplier_id: Optional[int] = None, *, eval_time: Any = None) -> dict:
         sid = int(supplier_id) if supplier_id is not None else None
         s_clause = "WHERE b.supplier_id=?" if sid is not None else ""
         s_params = (sid,) if sid is not None else ()
@@ -8778,15 +12682,144 @@ class DatabaseManager:
                 """,
                 s_params,
             ).fetchall()
+            bundle_rows = conn.execute(
+                "SELECT invoice_number, total_amount, settled_paid, overpaid_credit, progress_state, timing_state, components_json FROM settlement_bundles WHERE ref_type='batch'"
+            ).fetchall()
+            bundle_map = {str(b["invoice_number"]): dict(b) for b in bundle_rows}
+            hdr_rows = conn.execute(
+                "SELECT invoice_number, extra_cost_total, total_amount, paid_amount FROM invoice_headers WHERE invoice_kind='batch'"
+            ).fetchall()
+            hdr_map = {str(h["invoice_number"]): dict(h) for h in hdr_rows}
             b_list = [dict(r) for r in batches_rows]
+            b_groups: dict[str, list[dict]] = {}
+            for brow in b_list:
+                inv_k = str(brow.get("purchase_invoice_code") or brow.get("invoice_number") or brow.get("batch_code") or "")
+                b_groups.setdefault(inv_k, []).append(brow)
+            for inv_k, g_rows in b_groups.items():
+                binfo = bundle_map.get(inv_k)
+                hinfo = hdr_map.get(inv_k) or {}
+                if binfo:
+                    try:
+                        comps_b = json.loads(binfo.get("components_json") or "[]")
+                    except Exception:
+                        comps_b = []
+                    line_totals = [max(0, int(r.get("total_amount") or 0)) for r in g_rows]
+                    sum_lines = sum(line_totals)
+                    inv_tot = max(0, int(binfo.get("total_amount") or 0)) if binfo.get("total_amount") is not None else max(sum_lines, int(hinfo.get("total_amount") or 0))
+                    if inv_tot > sum_lines and g_rows:
+                        diff_tot = inv_tot - sum_lines
+                        g_rows[0]["total_amount"] = int(g_rows[0].get("total_amount") or 0) + diff_tot
+                        line_totals[0] += diff_tot
+                    elif 0 <= inv_tot < sum_lines and g_rows:
+                        line_totals = pricing_domain.allocate_extra_cost(inv_tot, line_totals, "proportional")
+                        for r_idx, brow in enumerate(g_rows):
+                            brow["total_amount"] = int(line_totals[r_idx])
+                    eff_paid_b = max(
+                        sum(max(0, int(r.get("paid_amount") or 0)) for r in g_rows),
+                        int(binfo.get("settled_paid") or 0),
+                    )
+                    ev_b = settlement_domain.evaluate_settlement(
+                        inv_tot,
+                        comps_b,
+                        settled_paid_override=eff_paid_b,
+                        eval_time=eval_time,
+                        direction=settlement_domain.DIRECTION_PAYABLE,
+                    )
+                    overpaid_b = int(binfo.get("overpaid_credit") or ev_b.overpaid_credit or 0)
+                    alloc_b = pricing_domain.allocate_extra_cost(
+                        min(inv_tot, ev_b.settled_paid),
+                        line_totals,
+                        "proportional",
+                    )
+                    excess_b = max(0, ev_b.settled_paid - min(inv_tot, ev_b.settled_paid))
+                    for r_idx, brow in enumerate(g_rows):
+                        row_paid = int(alloc_b[r_idx]) if r_idx < len(alloc_b) else 0
+                        if r_idx == 0 and excess_b > 0:
+                            row_paid += excess_b
+                        row_ov = overpaid_b if r_idx == 0 else 0
+                        brow["paid_amount"] = row_paid
+                        brow["overpaid_credit"] = row_ov
+                        brow["invoice_total_amount"] = inv_tot
+                        brow["invoice_paid_amount"] = ev_b.settled_paid
+                        brow["invoice_overpaid_credit"] = overpaid_b
+                        brow["settlement_status"] = ev_b.progress_state
+                        brow["timing_state"] = ev_b.timing_state
+                        if overpaid_b > 0 and r_idx == 0:
+                            bal = -overpaid_b
+                        elif overpaid_b > 0:
+                            bal = 0
+                        else:
+                            bal = int(brow.get("total_amount") or 0) - row_paid
+                        _, brow["balance_direction_label"] = settlement_domain.party_balance_label("supplier", bal, detailed=True)
+                else:
+                    line_totals = [max(0, int(r.get("total_amount") or 0)) for r in g_rows]
+                    sum_lines = sum(line_totals)
+                    inv_tot = max(sum_lines, int(hinfo.get("total_amount") or 0))
+                    if inv_tot > sum_lines and g_rows:
+                        diff_tot = inv_tot - sum_lines
+                        g_rows[0]["total_amount"] = int(g_rows[0].get("total_amount") or 0) + diff_tot
+                        line_totals[0] += diff_tot
+                    inv_paid = max(
+                        sum(max(0, int(r.get("paid_amount") or 0)) for r in g_rows),
+                        int(hinfo.get("paid_amount") or 0),
+                    )
+                    overpaid_b = max(0, inv_paid - inv_tot)
+                    alloc_b = pricing_domain.allocate_extra_cost(min(inv_tot, inv_paid), line_totals, "proportional") if g_rows else []
+                    excess_b = max(0, inv_paid - min(inv_tot, inv_paid))
+                    inv_st = normalize_settlement_status_label("", "", inv_paid, inv_tot)
+                    for r_idx, brow in enumerate(g_rows):
+                        row_paid = int(alloc_b[r_idx]) if len(g_rows) > 1 or inv_paid > int(brow.get("paid_amount") or 0) else int(brow.get("paid_amount") or 0)
+                        if r_idx == 0 and len(g_rows) > 1 and excess_b > 0:
+                            row_paid += excess_b
+                        elif len(g_rows) == 1:
+                            row_paid = inv_paid
+                        brow["paid_amount"] = row_paid
+                        brow["overpaid_credit"] = overpaid_b if r_idx == 0 else 0
+                        brow["settlement_status"] = inv_st if len(g_rows) == 1 else normalize_settlement_status_label(
+                            brow.get("settlement_status"),
+                            brow.get("payment_type"),
+                            row_paid,
+                            int(brow.get("total_amount") or 0),
+                        )
+                        brow["timing_state"] = ""
+                        brow["invoice_total_amount"] = inv_tot
+                        brow["invoice_paid_amount"] = inv_paid
+                        brow["invoice_overpaid_credit"] = overpaid_b
+                        bal = (-overpaid_b if r_idx == 0 else 0) if overpaid_b > 0 else (int(brow.get("total_amount") or 0) - row_paid)
+                        _, brow["balance_direction_label"] = settlement_domain.party_balance_label("supplier", bal, detailed=True)
+
+            active_cal = self.cfg.get("calendar_type", "jalali")
             b_list.sort(
                 key=lambda r: (
-                    chronological_sort_key(r.get("purchase_date")) or (-1, 0, 0, 0, 0, 0),
+                    chronological_sort_key(r.get("purchase_date"), fallback_cal=active_cal) or (-1, 0, 0, 0, 0, 0),
                     int(r.get("id") or 0),
                 ),
                 reverse=True,
             )
-            c_list = [dict(r) for r in check_rows]
+            inst_list = []
+            for r in installments_rows:
+                d = dict(r)
+                rem = max(0, int(d.get("due_amount") or 0) - int(d.get("paid_amount") or 0))
+                d["timing_state"] = settlement_domain.evaluate_due_timing(
+                    d.get("due_date"),
+                    eval_time=eval_time,
+                    is_paid=(rem == 0),
+                    tz_name=d.get("due_timezone") or settlement_domain.DEFAULT_TIMEZONE_NAME,
+                )
+                inst_list.append(d)
+
+            c_list = []
+            for r in check_rows:
+                d = dict(r)
+                is_pd = str(d.get("status") or "") == "cleared"
+                d["timing_state"] = settlement_domain.evaluate_due_timing(
+                    d.get("due_date"),
+                    eval_time=eval_time,
+                    is_check=True,
+                    is_paid=is_pd,
+                    tz_name=d.get("due_timezone") or settlement_domain.DEFAULT_TIMEZONE_NAME,
+                )
+                c_list.append(d)
             c_list.sort(
                 key=lambda r: (
                     chronological_sort_key(r.get("updated_at") or r.get("created_at") or r.get("due_date")) or (-1, 0, 0, 0, 0, 0),
@@ -8794,29 +12827,47 @@ class DatabaseManager:
                 ),
                 reverse=True,
             )
+            cash_events = self._get_party_cash_events_tx(conn, "supplier", sid, eval_time=eval_time)
             return {
                 "supplier": dict(sup) if sup else None,
                 "batches": b_list,
-                "installments": [dict(r) for r in installments_rows],
+                "cash_events": cash_events,
+                "installments": inst_list,
                 "checks": c_list,
             }
 
-    def get_supplier_installments_overview(self, today_str: str = "") -> dict:
-        t_date = str(today_str or "").strip()[:10]
+    def get_supplier_installments_overview(self, today_str: str = "", *, eval_time: Any = None) -> dict:
+        eff_eval = eval_time if eval_time is not None else (str(today_str or "").strip() or None)
         with self.get_connection() as conn:
-            row = conn.execute(
+            open_rows = conn.execute(
                 """
-                SELECT
-                    COALESCE(SUM(CASE WHEN sp.status <> 'paid' THEN MAX(0, sp.due_amount - sp.paid_amount) ELSE 0 END), 0) AS total_unpaid_installments,
-                    COALESCE(SUM(CASE WHEN sp.status <> 'paid' AND ? <> '' AND substr(sp.due_date, 1, 10) < ? THEN 1 ELSE 0 END), 0) AS overdue_count,
-                    COALESCE(SUM(CASE WHEN sp.status <> 'paid' AND ? <> '' AND substr(sp.due_date, 1, 10) < ? THEN MAX(0, sp.due_amount - sp.paid_amount) ELSE 0 END), 0) AS overdue_amount,
-                    COALESCE(SUM(CASE WHEN sp.status <> 'paid' THEN 1 ELSE 0 END), 0) AS open_count
+                SELECT sp.due_date, sp.due_amount, sp.paid_amount,
+                       COALESCE(sp.due_timezone, pl.due_timezone, 'Asia/Tehran') AS due_tz
                 FROM supplier_installment_payments sp
                 JOIN supplier_installment_plans pl ON pl.id = sp.plan_id
-                WHERE pl.status = 'active'
-                """,
-                (t_date, t_date, t_date, t_date),
-            ).fetchone()
+                WHERE pl.status = 'active' AND sp.status <> 'paid'
+                """
+            ).fetchall()
+            total_unpaid_installments = 0
+            overdue_count = 0
+            overdue_amount = 0
+            open_count = 0
+            for r in open_rows:
+                rem = max(0, int(r["due_amount"] or 0) - int(r["paid_amount"] or 0))
+                if rem <= 0:
+                    continue
+                total_unpaid_installments += rem
+                open_count += 1
+                timing = settlement_domain.evaluate_due_timing(
+                    r["due_date"],
+                    eval_time=eff_eval,
+                    is_check=False,
+                    is_paid=False,
+                    tz_name=str(r["due_tz"] or settlement_domain.DEFAULT_TIMEZONE_NAME),
+                )
+                if timing == settlement_domain.TIMING_OVERDUE:
+                    overdue_count += 1
+                    overdue_amount += rem
             sup_debt = conn.execute(
                 """
                 SELECT COALESCE(SUM(MAX(0, inv_tot - inv_paid)), 0)
@@ -8839,15 +12890,15 @@ class DatabaseManager:
                 """
             ).fetchone()[0]
             return {
-                "total_unpaid_installments": int(row["total_unpaid_installments"] or 0) if row else 0,
-                "overdue_count": int(row["overdue_count"] or 0) if row else 0,
-                "overdue_amount": int(row["overdue_amount"] or 0) if row else 0,
-                "open_count": int(row["open_count"] or 0) if row else 0,
+                "total_unpaid_installments": int(total_unpaid_installments),
+                "overdue_count": int(overdue_count),
+                "overdue_amount": int(overdue_amount),
+                "open_count": int(open_count),
                 "total_supplier_debt": int(sup_debt or 0),
             }
 
     # =========================================================================
-    # پیش‌فاکتورها (Proforma Invoices - Daqiq v5.0.2 - PI- & Mixed Product/Service)
+    # پیش‌فاکتورها (Proforma Invoices & Mixed Product/Service)
     # =========================================================================
     def _prepare_proforma_items(self, items, notes: str = ""):
         if not items or not isinstance(items, (list, tuple)):
@@ -8861,10 +12912,18 @@ class DatabaseManager:
             if kind == "service":
                 srv_id = self._batch_optional_id(raw.get("service_id"), "خدمت")
                 q = self._batch_integer(raw.get("qty", 1), "تعداد", minimum=1)
-                act_u = self._batch_integer(raw.get("actual_unit_price", raw.get("service_fee", 0)), "هزینه خدمت")
-                sug_u = self._batch_integer(raw.get("suggested_unit_price", act_u), "تعرفه مرجع")
-                scost = self._batch_integer(raw.get("side_cost", 0), "هزینه جانبی")
-                line_tot = self._sqlite_integer(act_u * q, "مبلغ کل ردیف خدمت پیش‌فاکتور")
+                act_u_raw = self._batch_integer(raw.get("actual_unit_price", raw.get("service_fee", 0)), "هزینه خدمت")
+                sug_u = self._batch_integer(raw.get("suggested_unit_price", act_u_raw), "تعرفه مرجع")
+                var_c_ps = str(raw.get("variance_choice") or "").strip()
+                lp_ps = pricing_domain.compute_line_pricing(
+                    sug_u, act_u_raw, q, variance_choice=var_c_ps, context=pricing_domain.CONTEXT_CUSTOMER
+                )
+                act_u = act_u_raw if int(lp_ps["line_total"]) == (act_u_raw * q) else sug_u
+                scost = self._batch_integer(
+                    raw.get("item_extra_cost", raw.get("extra_cost_share", raw.get("side_cost", 0))),
+                    "هزینه جانبی",
+                )
+                line_tot = self._sqlite_integer(int(lp_ps["line_total"]), "مبلغ کل ردیف خدمت پیش‌فاکتور")
                 total_amount = self._sqlite_integer(total_amount + line_tot, "جمع کل پیش‌فاکتور")
                 prepared.append({
                     "item_kind": "service",
@@ -8873,7 +12932,8 @@ class DatabaseManager:
                     "service_id": srv_id,
                     "service_type": str(raw.get("service_type") or "خدمات عمومی").strip(),
                     "service_name": str(raw.get("service_name") or raw.get("description") or "خدمت فنی").strip(),
-                    "side_cost": scost,
+                    "item_extra_cost": scost,
+                    "side_cost": 0,
                     "qty": q,
                     "suggested_unit_price": sug_u,
                     "actual_unit_price": act_u,
@@ -8894,8 +12954,14 @@ class DatabaseManager:
                 bid = self._batch_integer(raw.get("batch_id"), "محموله", minimum=1)
                 q = self._batch_integer(raw.get("qty"), "تعداد", minimum=1)
                 sug_u = self._batch_integer(raw.get("suggested_unit_price", raw.get("actual_unit_price", 0)), "قیمت پیشنهادی واحد")
-                act_u = self._batch_integer(raw.get("actual_unit_price"), "قیمت واحد")
-                line_tot = self._sqlite_integer(act_u * q, "مبلغ کل ردیف پیش‌فاکتور")
+                act_u_raw = self._batch_integer(raw.get("actual_unit_price"), "قیمت واحد")
+                var_c_pp = str(raw.get("variance_choice") or "").strip()
+                lp_pp = pricing_domain.compute_line_pricing(
+                    sug_u, act_u_raw, q, variance_choice=var_c_pp, context=pricing_domain.CONTEXT_CUSTOMER
+                )
+                act_u = act_u_raw if int(lp_pp["line_total"]) == (act_u_raw * q) else sug_u
+                item_extra_p = self._batch_integer(raw.get("item_extra_cost", 0), "هزینه جانبی ردیف")
+                line_tot = self._sqlite_integer(int(lp_pp["line_total"]), "مبلغ کل ردیف پیش‌فاکتور")
                 total_amount = self._sqlite_integer(total_amount + line_tot, "جمع کل پیش‌فاکتور")
                 prepared.append({
                     "item_kind": "product",
@@ -8904,6 +12970,7 @@ class DatabaseManager:
                     "service_id": None,
                     "service_type": "",
                     "service_name": "",
+                    "item_extra_cost": item_extra_p,
                     "side_cost": 0,
                     "qty": q,
                     "suggested_unit_price": sug_u,
@@ -8911,10 +12978,10 @@ class DatabaseManager:
                     "line_total": line_tot,
                     "serial_number": str(raw.get("serial_number") or "").strip(),
                     "warranty_company": str(raw.get("warranty_company") or "").strip(),
-                    "warranty_start": str(raw.get("warranty_start") or "").strip(),
+                    "warranty_start": self._canon_greg(raw.get("warranty_start")),
                     "warranty_months": int(raw.get("warranty_months") or 0),
                     "warranty_days": int(raw.get("warranty_days") if raw.get("warranty_days") is not None else int(raw.get("warranty_months") or 0) * 30),
-                    "warranty_end": str(raw.get("warranty_end") or "").strip(),
+                    "warranty_end": self._canon_greg(raw.get("warranty_end")),
                     "specifications": str(raw.get("specifications") or ""),
                     "colors_json": json.dumps(self._normalize_color_list(raw.get("colors")) or [], ensure_ascii=False),
                     "notes": str(raw.get("notes") or notes or "").strip(),
@@ -8925,29 +12992,32 @@ class DatabaseManager:
     @staticmethod
     def _apply_proforma_item_settlement(raw: dict, line_tot: int, default_meta: Optional[dict] = None) -> dict:
         dm = default_meta or {}
-        st = str(raw.get("settlement_status") or dm.get("settlement_status") or "تسویه‌شده").strip()
-        if st not in ("تسویه‌شده", "تسویه‌نشده", "تسویه جزئی", "فروش اقساطی"):
-            st = "تسویه‌شده"
+        raw_st = str(raw.get("settlement_status") or dm.get("settlement_status") or settlement_domain.PROGRESS_SETTLED).strip()
+        is_inst_alias = raw_st == "فروش اقساطی"
+        st = settlement_domain.PROGRESS_PARTIAL if is_inst_alias else settlement_domain.normalize_settlement_status_label(raw_st)
         pt = str(raw.get("payment_type") or dm.get("payment_type") or "cash").strip().lower()
         sub = str(raw.get("settlement_subtype") or dm.get("settlement_subtype") or "").strip()
-        if sub == "تسویه چکی" and st != "فروش اقساطی":
+        if sub == "تسویه چکی" and not is_inst_alias:
             pt = "check"
-        elif st == "فروش اقساطی":
+        elif is_inst_alias:
             pt = "installment"
-        elif pt not in ("cash", "check", "installment", "partial"):
+        elif pt not in ("cash", "check", "installment", "partial", "mixed"):
             pt = "cash"
         raw_paid = raw.get("paid_amount")
-        if st == "تسویه‌نشده":
+        if st == settlement_domain.PROGRESS_UNSETTLED:
             paid = 0
             if pt == "cash":
                 pt = "partial"
-        elif st == "تسویه‌شده" and raw_paid is None:
+        elif st == settlement_domain.PROGRESS_SETTLED and raw_paid is None:
             paid = line_tot
         else:
-            paid = min(line_tot, max(0, int(raw_paid if raw_paid is not None else (line_tot if st == "تسویه‌شده" else 0))))
-            if st == "تسویه جزئی" and paid == 0:
-                st = "تسویه‌نشده"
-            if st != "تسویه‌شده" and pt == "cash":
+            paid = min(
+                line_tot,
+                max(0, int(raw_paid if raw_paid is not None else (line_tot if st == settlement_domain.PROGRESS_SETTLED else 0))),
+            )
+            if st == settlement_domain.PROGRESS_PARTIAL and paid == 0:
+                st = settlement_domain.PROGRESS_UNSETTLED
+            if st != settlement_domain.PROGRESS_SETTLED and pt == "cash":
                 pt = "partial"
         resolved_sub = resolve_detailed_settlement_subtype(pt, st, sub, is_purchase=False)
         chk_due = str(raw.get("check_due_date") or dm.get("check_due_date") or "").strip() if pt == "check" else ""
@@ -8967,7 +13037,7 @@ class DatabaseManager:
         dt_str: str,
         *,
         payment_type: str = "cash",
-        settlement_status: str = "تسویه‌شده",
+        settlement_status: str = settlement_domain.PROGRESS_SETTLED,
         settlement_subtype: str = "تسویه نقدی",
         paid_amount=None,
         check_due_date: str = "",
@@ -8999,23 +13069,29 @@ class DatabaseManager:
             )
             inst_count = self._batch_integer(installment_plan.get("count", 4), "تعداد اقساط", minimum=1)
             inst_interval = self._batch_integer(installment_plan.get("interval_days", 30), "فاصله اقساط (روز)", minimum=1)
-            inst_start_due = str(installment_plan.get("start_due_date") or dt_str.split(" ")[0]).strip()
+            inst_start_due = self._canon_greg(installment_plan.get("start_due_date") or dt_str, default_today=True)
             first_inst_paid = bool(installment_plan.get("first_installment_paid", False))
-            st_req = normalize_settlement_status_label(settlement_status) if settlement_status is not None else ""
-            st_val = "تسویه‌شده" if (st_req == "تسویه‌شده" or (paid_val >= total_amount and total_amount > 0)) else "تسویه جزئی"
+            st_val = (
+                settlement_domain.PROGRESS_SETTLED if (paid_val >= total_amount and total_amount > 0)
+                else (settlement_domain.PROGRESS_PARTIAL if (paid_val > 0 or first_inst_paid) else settlement_domain.PROGRESS_UNSETTLED)
+            )
             clean_sub = resolve_detailed_settlement_subtype("installment", st_val, "", is_purchase=False)
         else:
             st_val = normalize_settlement_status_label(settlement_status)
-            if st_val not in ("تسویه‌شده", "تسویه‌نشده", "تسویه جزئی"):
-                st_val = "تسویه‌شده"
+            if st_val not in (settlement_domain.PROGRESS_SETTLED, settlement_domain.PROGRESS_UNSETTLED, settlement_domain.PROGRESS_PARTIAL):
+                st_val = settlement_domain.PROGRESS_SETTLED
             if ptype == "partial":
                 ptype = "cash"
-            if st_val == "تسویه‌شده":
+            if ptype == "check" and clean_chk_st != "cleared":
+                st_val = settlement_domain.PROGRESS_UNSETTLED
+                paid_val = 0
+                clean_sub = resolve_detailed_settlement_subtype("check", st_val, clean_sub, is_purchase=False)
+            elif st_val == settlement_domain.PROGRESS_SETTLED:
                 paid_val = total_amount if paid_amount is None else max(0, self._batch_integer(paid_amount, "مبلغ دریافتی"))
                 if paid_val == 0 and paid_amount is None:
                     paid_val = total_amount
                 clean_sub = resolve_detailed_settlement_subtype(ptype, st_val, clean_sub, is_purchase=False)
-            elif st_val == "تسویه‌نشده":
+            elif st_val == settlement_domain.PROGRESS_UNSETTLED:
                 paid_val = 0
                 clean_sub = resolve_detailed_settlement_subtype(ptype, st_val, clean_sub, is_purchase=False)
             else:
@@ -9048,33 +13124,41 @@ class DatabaseManager:
         extra_cost_total=0,
         extra_cost_mode="proportional",
         payment_type="cash",
-        settlement_status="تسویه‌شده",
+        settlement_status="تسویه شده",
         settlement_subtype="تسویه نقدی",
         paid_amount=None,
         check_due_date="",
         check_status="pending",
         installment_plan=None,
+        settlement_components=None,
         notes="",
         operator_name="",
     ) -> str:
         clean_num = str(proforma_number or "").strip()
+        self._require_perm_if_acting("proforma.create", "ثبت پیش‌فاکتور")
         customer_id = self._batch_optional_id(customer_id, "مشتری")
         seller_employee_id = self._batch_optional_id(seller_employee_id, "فروشنده")
         c_name = str(customer_name or "").strip()
         c_phone = str(customer_phone or "").strip()
-        dt_str = str(proforma_datetime or "").strip()
-        if not dt_str:
-            cal, tf = self._active_datetime_prefs()
-            dt_str = datetime_format.get_now_datetime(cal, tf)
-        v_until = str(valid_until or "").strip()
+        dt_str = self._canon_utc(proforma_datetime)
+        v_until = self._canon_greg(valid_until)
         clean_notes = str(notes or "").strip()
         resolved_extra_mode = normalize_extra_cost_mode(extra_cost_mode)
         hdr_extra = self._batch_integer(extra_cost_total, "هزینه جانبی کل")
         prepared, items_total = self._prepare_proforma_items(items, clean_notes)
-        pf_shares = allocate_extra_cost(hdr_extra, [it["line_total"] for it in prepared], resolved_extra_mode)
+        pf_shares = allocate_extra_cost(
+            hdr_extra,
+            [it["line_total"] for it in prepared],
+            resolved_extra_mode,
+            quantities=[int(it["qty"] or 1) for it in prepared],
+        )
+        total_item_extra = 0
         for it, eshare in zip(prepared, pf_shares):
-            it["extra_cost_share"] = eshare
-        total_amount = self._sqlite_integer(items_total + hdr_extra, "جمع کل پیش‌فاکتور با هزینه جانبی")
+            i_ext = int(it.get("item_extra_cost") or 0) if hdr_extra == 0 else 0
+            it["extra_cost_share"] = i_ext + eshare
+            total_item_extra += i_ext
+        effective_hdr_extra = hdr_extra if hdr_extra > 0 else total_item_extra
+        total_amount = self._sqlite_integer(items_total + effective_hdr_extra, "جمع کل پیش‌فاکتور با هزینه جانبی")
         pmeta = self._normalize_proforma_payment_meta(
             total_amount,
             dt_str,
@@ -9086,8 +13170,23 @@ class DatabaseManager:
             check_status=check_status,
             installment_plan=installment_plan,
         )
+        pf_norm_comps = None
+        if settlement_components is not None:
+            pf_norm_comps, _ = settlement_domain.normalize_component_payload(
+                total_amount,
+                settlement_components,
+                direction=settlement_domain.DIRECTION_RECEIVABLE,
+                counterparty=c_name,
+                allow_excess_credit=True,
+                allow_under_allocation=True,
+                operator_name=operator_name,
+            )
+            pf_eval = settlement_domain.evaluate_settlement(total_amount, pf_norm_comps, direction=settlement_domain.DIRECTION_RECEIVABLE)
+            pmeta["settlement_status"] = pf_eval.progress_state
+            pmeta["paid_amount"] = min(total_amount, pf_eval.settled_paid)
+            pmeta["settlement_subtype"] = resolve_detailed_settlement_subtype(pf_eval.payment_method_label, pf_eval.progress_state)
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.now_utc_iso()
 
         def _tx(conn):
             nonlocal clean_num, customer_id
@@ -9115,17 +13214,17 @@ class DatabaseManager:
                     total_amount, extra_cost_total, extra_cost_mode, payment_type, settlement_status, settlement_subtype,
                     paid_amount, check_due_date, check_status, first_installment_paid,
                     installment_count, installment_interval_days, installment_start_due,
-                    notes, last_modified_by, last_modified_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    notes, last_modified_by, last_modified_at, timezone_snapshot
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     clean_num, customer_id, c_name, c_phone, seller_employee_id,
-                    dt_str, v_until, total_amount, hdr_extra, resolved_extra_mode,
+                    dt_str, v_until, total_amount, effective_hdr_extra, resolved_extra_mode,
                     pmeta["payment_type"], pmeta["settlement_status"], pmeta["settlement_subtype"],
                     pmeta["paid_amount"], pmeta["check_due_date"], pmeta["check_status"],
                     pmeta["first_installment_paid"], pmeta["installment_count"],
                     pmeta["installment_interval_days"], pmeta["installment_start_due"],
-                    clean_notes, mod_by, mod_at,
+                    clean_notes, mod_by, mod_at, self._active_timezone_name(conn=conn),
                 ),
             )
             pf_id = int(cur.lastrowid)
@@ -9153,6 +13252,20 @@ class DatabaseManager:
                         item["payment_type"], item["check_due_date"], item["check_status"],
                     ),
                 )
+            if pf_norm_comps is not None:
+                self._sync_settlement_bundle_tx(
+                    conn,
+                    ref_type="proforma",
+                    invoice_number=clean_num,
+                    direction=settlement_domain.DIRECTION_RECEIVABLE,
+                    total_amount=total_amount,
+                    components=pf_norm_comps,
+                    extra_events=None,
+                    operator_name=mod_by,
+                    settled_paid_override=pmeta["paid_amount"],
+                    party_id=customer_id,
+                    primary_ref_id=pf_id,
+                )
             self.log_audit(
                 conn,
                 "ثبت پیش‌فاکتور",
@@ -9178,24 +13291,26 @@ class DatabaseManager:
         extra_cost_total=0,
         extra_cost_mode="proportional",
         payment_type="cash",
-        settlement_status="تسویه‌شده",
+        settlement_status="تسویه شده",
         settlement_subtype="تسویه نقدی",
         paid_amount=None,
         check_due_date="",
         check_status="pending",
         installment_plan=None,
+        settlement_components=None,
         notes="",
         operator_name="",
         expected_row_version=None,
     ) -> str:
         pf_id = self._batch_integer(proforma_id, "شناسه پیش‌فاکتور", minimum=1)
+        self._require_perm_if_acting("proforma.edit", "ویرایش پیش‌فاکتور")
         clean_num = str(proforma_number or "").strip()
         customer_id = self._batch_optional_id(customer_id, "مشتری")
         seller_employee_id = self._batch_optional_id(seller_employee_id, "فروشنده")
         c_name = str(customer_name or "").strip()
         c_phone = str(customer_phone or "").strip()
-        dt_str = str(proforma_datetime or "").strip()
-        v_until = str(valid_until or "").strip()
+        dt_str = self._canon_utc(proforma_datetime) if str(proforma_datetime or "").strip() else datetime_format.now_utc_iso()
+        v_until = self._canon_greg(valid_until)
         clean_st = str(status or "open").strip().lower()
         if clean_st not in ("open", "cancelled"):
             clean_st = "open"
@@ -9203,10 +13318,19 @@ class DatabaseManager:
         resolved_extra_mode = normalize_extra_cost_mode(extra_cost_mode)
         hdr_extra = self._batch_integer(extra_cost_total, "هزینه جانبی کل")
         prepared, items_total = self._prepare_proforma_items(items, clean_notes)
-        pf_shares = allocate_extra_cost(hdr_extra, [it["line_total"] for it in prepared], resolved_extra_mode)
+        pf_shares = allocate_extra_cost(
+            hdr_extra,
+            [it["line_total"] for it in prepared],
+            resolved_extra_mode,
+            quantities=[int(it["qty"] or 1) for it in prepared],
+        )
+        total_item_extra = 0
         for it, eshare in zip(prepared, pf_shares):
-            it["extra_cost_share"] = eshare
-        total_amount = self._sqlite_integer(items_total + hdr_extra, "جمع کل پیش‌فاکتور با هزینه جانبی")
+            i_ext = int(it.get("item_extra_cost") or 0) if hdr_extra == 0 else 0
+            it["extra_cost_share"] = i_ext + eshare
+            total_item_extra += i_ext
+        effective_hdr_extra = hdr_extra if hdr_extra > 0 else total_item_extra
+        total_amount = self._sqlite_integer(items_total + effective_hdr_extra, "جمع کل پیش‌فاکتور با هزینه جانبی")
         pmeta = self._normalize_proforma_payment_meta(
             total_amount,
             dt_str,
@@ -9218,8 +13342,23 @@ class DatabaseManager:
             check_status=check_status,
             installment_plan=installment_plan,
         )
+        pf_norm_comps = None
+        if settlement_components is not None:
+            pf_norm_comps, _ = settlement_domain.normalize_component_payload(
+                total_amount,
+                settlement_components,
+                direction=settlement_domain.DIRECTION_RECEIVABLE,
+                counterparty=c_name,
+                allow_excess_credit=True,
+                allow_under_allocation=True,
+                operator_name=operator_name,
+            )
+            pf_eval = settlement_domain.evaluate_settlement(total_amount, pf_norm_comps, direction=settlement_domain.DIRECTION_RECEIVABLE)
+            pmeta["settlement_status"] = pf_eval.progress_state
+            pmeta["paid_amount"] = min(total_amount, pf_eval.settled_paid)
+            pmeta["settlement_subtype"] = resolve_detailed_settlement_subtype(pf_eval.payment_method_label, pf_eval.progress_state)
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.now_utc_iso()
 
         def _tx(conn):
             old = self._check_row_version(conn, "proforma_invoices", pf_id, expected_row_version, "پیش‌فاکتور")
@@ -9244,7 +13383,7 @@ class DatabaseManager:
                 (
                     final_num, customer_id, c_name, c_phone, seller_employee_id,
                     dt_str or old["proforma_datetime"], v_until, clean_st,
-                    total_amount, hdr_extra, resolved_extra_mode,
+                    total_amount, effective_hdr_extra, resolved_extra_mode,
                     pmeta["payment_type"], pmeta["settlement_status"], pmeta["settlement_subtype"],
                     pmeta["paid_amount"], pmeta["check_due_date"], pmeta["check_status"],
                     pmeta["first_installment_paid"], pmeta["installment_count"],
@@ -9277,6 +13416,20 @@ class DatabaseManager:
                         item["payment_type"], item["check_due_date"], item["check_status"],
                     ),
                 )
+            if pf_norm_comps is not None:
+                self._sync_settlement_bundle_tx(
+                    conn,
+                    ref_type="proforma",
+                    invoice_number=final_num,
+                    direction=settlement_domain.DIRECTION_RECEIVABLE,
+                    total_amount=total_amount,
+                    components=pf_norm_comps,
+                    extra_events=None,
+                    operator_name=mod_by,
+                    settled_paid_override=pmeta["paid_amount"],
+                    party_id=customer_id,
+                    primary_ref_id=pf_id,
+                )
             self.log_audit(conn, "ویرایش پیش‌فاکتور", f"شماره: {final_num} | مبلغ کل: {total_amount:,}")
             return final_num
 
@@ -9294,21 +13447,30 @@ class DatabaseManager:
         seller_employee_id: Optional[int] = None,
         proforma_datetime: str = "",
         extra_cost_total: int = 0,
+        extra_cost_mode: str = "proportional",
         notes: str = "",
         operator_name: str = "",
     ) -> dict:
         """Append service items to an existing open proforma or create a new PI- proforma."""
+        resolved_extra_mode = normalize_extra_cost_mode(extra_cost_mode)
         norm_srv = []
         for raw in (service_items or []):
+            q_srv = max(1, int(raw.get("qty") or 1))
+            unit_u = int(
+                raw.get("unit_service_fee", raw.get("actual_unit_price", 0))
+                if (raw.get("unit_service_fee") is not None or raw.get("actual_unit_price") is not None)
+                else (int(raw.get("service_fee") or 0) // q_srv if q_srv > 1 else int(raw.get("service_fee") or 0))
+            )
             norm_srv.append({
                 "item_kind": "service",
                 "service_id": raw.get("service_id"),
                 "service_type": str(raw.get("service_type") or "").strip(),
                 "service_name": str(raw.get("service_name") or raw.get("description") or "").strip(),
-                "qty": int(raw.get("qty") or 1),
-                "actual_unit_price": int(raw.get("service_fee", raw.get("actual_unit_price", 0)) or 0),
-                "suggested_unit_price": int(raw.get("suggested_unit_price", raw.get("service_fee", 0)) or 0),
-                "side_cost": int(raw.get("side_cost", 0) or 0),
+                "qty": q_srv,
+                "actual_unit_price": unit_u,
+                "suggested_unit_price": int(raw.get("suggested_unit_price", unit_u) or 0),
+                "item_extra_cost": int(raw.get("item_extra_cost", raw.get("extra_cost_share", raw.get("side_cost", 0))) or 0),
+                "side_cost": 0,
                 "notes": str(raw.get("description") or raw.get("notes") or notes or "").strip(),
             })
         if proforma_id is None:
@@ -9321,6 +13483,7 @@ class DatabaseManager:
                 seller_employee_id=seller_employee_id,
                 proforma_datetime=proforma_datetime,
                 extra_cost_total=extra_cost_total,
+                extra_cost_mode=resolved_extra_mode,
                 notes=notes,
                 operator_name=operator_name,
             )
@@ -9328,11 +13491,12 @@ class DatabaseManager:
                 r = conn.execute("SELECT id FROM proforma_invoices WHERE proforma_number=?", (new_num,)).fetchone()
                 return {"proforma_id": int(r["id"]) if r else 0, "proforma_number": new_num, "created": True}
 
+        self._require_perm_if_acting("proforma.edit", "افزودن خدمت به پیش‌فاکتور")
         pf_id = self._batch_integer(proforma_id, "شناسه پیش‌فاکتور", minimum=1)
         prepared, added_total = self._prepare_proforma_items(norm_srv, notes)
         hdr_extra_add = self._batch_integer(extra_cost_total, "هزینه جانبی کل")
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.now_utc_iso()
 
         def _tx(conn):
             pf = conn.execute("SELECT * FROM proforma_invoices WHERE id=?", (pf_id,)).fetchone()
@@ -9353,39 +13517,103 @@ class DatabaseManager:
                         suggested_unit_price, actual_unit_price, line_total,
                         serial_number, warranty_company, warranty_start, warranty_months,
                         warranty_days, warranty_end, specifications, colors_json, notes,
-                        item_kind, service_id, service_type, service_name, side_cost,
+                        item_kind, service_id, service_type, service_name, side_cost, extra_cost_share,
                         settlement_status, settlement_subtype, paid_amount, payment_type, check_due_date, check_status
-                    ) VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, '', '', '', 0, 0, '', '', '[]', ?, 'service', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, '', '', '', 0, 0, '', '', '[]', ?, 'service', ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         pf_id, next_ln + offset_ln, item["qty"],
                         item["suggested_unit_price"], item["actual_unit_price"], item["line_total"],
                         item["notes"], item["service_id"], item["service_type"],
-                        item["service_name"], item["side_cost"],
+                        item["service_name"], int(item.get("item_extra_cost") or 0),
                         item["settlement_status"], item["settlement_subtype"], int(item["paid_amount"]),
                         item["payment_type"], item["check_due_date"], item["check_status"],
                     ),
                 )
-            new_tot = self._sqlite_integer(int(pf["total_amount"]) + added_total + hdr_extra_add, "جمع کل پیش‌فاکتور")
-            new_extra = self._sqlite_integer(int(pf["extra_cost_total"] or 0) + hdr_extra_add, "هزینه جانبی پیش‌فاکتور")
+            added_item_extra = sum(int(it.get("item_extra_cost") or 0) for it in prepared)
+            prev_extra = int(pf["extra_cost_total"] or 0)
+            prev_item_extra_sum = int(
+                conn.execute("SELECT COALESCE(SUM(extra_cost_share), 0) FROM proforma_items WHERE proforma_id=?", (pf_id,)).fetchone()[0] or 0
+            ) - added_item_extra
+            if hdr_extra_add > 0:
+                new_extra = self._sqlite_integer(prev_extra + hdr_extra_add, "هزینه جانبی پیش‌فاکتور")
+                new_tot = self._sqlite_integer(int(pf["total_amount"]) + added_total + hdr_extra_add, "جمع کل پیش‌فاکتور")
+            elif prev_extra == 0:
+                new_extra = self._sqlite_integer(prev_item_extra_sum + added_item_extra, "هزینه جانبی پیش‌فاکتور")
+                new_tot = self._sqlite_integer(int(pf["total_amount"]) + added_total + added_item_extra, "جمع کل پیش‌فاکتور")
+            elif prev_item_extra_sum > 0:
+                new_extra = self._sqlite_integer(prev_extra + added_item_extra, "هزینه جانبی پیش‌فاکتور")
+                new_tot = self._sqlite_integer(int(pf["total_amount"]) + added_total + added_item_extra, "جمع کل پیش‌فاکتور")
+            else:
+                new_extra = prev_extra
+                new_tot = self._sqlite_integer(int(pf["total_amount"]) + added_total + added_item_extra, "جمع کل پیش‌فاکتور")
+            existing_pf_mode = str(pf["extra_cost_mode"] if "extra_cost_mode" in pf.keys() else "").strip()
+            if hdr_extra_add > 0 or not existing_pf_mode or int(pf["extra_cost_total"] or 0) == 0:
+                pf_mode = normalize_extra_cost_mode(extra_cost_mode or existing_pf_mode or "proportional")
+            else:
+                pf_mode = normalize_extra_cost_mode(existing_pf_mode)
+            new_pf_status = settlement_domain.normalize_settlement_status_label(
+                "", paid_amount=int(pf["paid_amount"] or 0), total_amount=new_tot
+            )
+            new_pf_subtype = resolve_detailed_settlement_subtype(
+                str(pf["payment_type"] or ""), new_pf_status, str(pf["settlement_subtype"] or ""), is_purchase=False
+            )
+            upd_cid = pf["customer_id"]
+            upd_cname = str(pf["customer_name"] or "")
+            upd_cphone = str(pf["customer_phone"] or "")
+            upd_seller = pf["seller_employee_id"]
+            if (not upd_cname or upd_cname == "مشتری حضوری") and customer_name and customer_name != "مشتری حضوری":
+                upd_cname = str(customer_name).strip()
+                if customer_id is not None:
+                    upd_cid = customer_id
+                if customer_phone:
+                    upd_cphone = str(customer_phone).strip()
+            if upd_seller is None and seller_employee_id is not None:
+                upd_seller = seller_employee_id
             conn.execute(
                 """
                 UPDATE proforma_invoices
-                SET total_amount=?, extra_cost_total=?, last_modified_by=?, last_modified_at=?
+                SET customer_id=?, customer_name=?, customer_phone=?, seller_employee_id=?,
+                    total_amount=?, extra_cost_total=?, extra_cost_mode=?, settlement_status=?,
+                    settlement_subtype=?, last_modified_by=?, last_modified_at=?
                 WHERE id=?
                 """,
-                (new_tot, new_extra, mod_by, mod_at, pf_id),
+                (upd_cid, upd_cname, upd_cphone, upd_seller, new_tot, new_extra, pf_mode, new_pf_status, new_pf_subtype, mod_by, mod_at, pf_id),
             )
-            pf_mode = normalize_extra_cost_mode(
-                pf["extra_cost_mode"] if "extra_cost_mode" in pf.keys() else "proportional"
-            )
-            all_pi = conn.execute(
-                "SELECT id, line_total FROM proforma_items WHERE proforma_id=? ORDER BY line_no ASC, id ASC",
-                (pf_id,),
-            ).fetchall()
-            re_shares = allocate_extra_cost(new_extra, [int(r["line_total"]) for r in all_pi], pf_mode)
-            for pi_row, sh in zip(all_pi, re_shares):
-                conn.execute("UPDATE proforma_items SET extra_cost_share=? WHERE id=?", (sh, int(pi_row["id"])))
+            pf_bundle = conn.execute(
+                "SELECT components_json, settled_paid FROM settlement_bundles WHERE ref_type='proforma' AND invoice_number=?",
+                (str(pf["proforma_number"] or ""),),
+            ).fetchone()
+            if pf_bundle:
+                try:
+                    pf_comps = json.loads(pf_bundle["components_json"] or "[]")
+                except Exception:
+                    pf_comps = []
+                self._sync_settlement_bundle_tx(
+                    conn,
+                    ref_type="proforma",
+                    invoice_number=str(pf["proforma_number"] or ""),
+                    direction=settlement_domain.DIRECTION_RECEIVABLE,
+                    total_amount=new_tot,
+                    components=pf_comps,
+                    settled_paid_override=int(pf_bundle["settled_paid"] or pf["paid_amount"] or 0),
+                    operator_name=mod_by,
+                    party_id=upd_cid,
+                    primary_ref_id=pf_id,
+                )
+            if new_extra > 0:
+                all_pi = conn.execute(
+                    "SELECT id, qty, line_total FROM proforma_items WHERE proforma_id=? ORDER BY line_no ASC, id ASC",
+                    (pf_id,),
+                ).fetchall()
+                re_shares = allocate_extra_cost(
+                    new_extra,
+                    [int(r["line_total"]) for r in all_pi],
+                    pf_mode,
+                    quantities=[max(1, int(r["qty"] or 1)) for r in all_pi],
+                )
+                for pi_row, sh in zip(all_pi, re_shares):
+                    conn.execute("UPDATE proforma_items SET extra_cost_share=? WHERE id=?", (sh, int(pi_row["id"])))
             self.log_audit(
                 conn,
                 "افزودن خدمت به پیش‌فاکتور",
@@ -9408,20 +13636,23 @@ class DatabaseManager:
         offset: int = 0,
     ) -> list[dict]:
         clauses = ["1=1"]
+        self._require_perm_if_acting(("proforma.view", "reports.view"), "مشاهده پیش‌فاکتورها")
+        acting_vis = self.get_visible_employee_ids() if getattr(self, "_acting_employee", None) is not None else None
+        if acting_vis is not None:
+            visible_employee_ids = acting_vis if visible_employee_ids is None else (set(visible_employee_ids) & set(acting_vis))
         params: list = []
         if status in ("open", "converted", "cancelled"):
             clauses.append("pf.status = ?")
             params.append(status)
         elif not include_converted:
             clauses.append("pf.status <> 'converted'")
-        d_from = str(date_from or "").strip()[:10]
-        d_to = str(date_to or "").strip()[:10]
-        if d_from:
-            clauses.append("substr(pf.proforma_datetime, 1, 10) >= ?")
-            params.append(d_from)
-        if d_to:
-            clauses.append("substr(pf.proforma_datetime, 1, 10) <= ?")
-            params.append(d_to)
+        u_from, u_to = self._local_date_range_to_utc(date_from, date_to)
+        if u_from:
+            clauses.append("pf.proforma_datetime >= ?")
+            params.append(u_from)
+        if u_to:
+            clauses.append("pf.proforma_datetime <= ?")
+            params.append(u_to)
         if visible_employee_ids is not None:
             if not visible_employee_ids:
                 return []
@@ -9506,9 +13737,11 @@ class DatabaseManager:
             ).fetchall()
             res = dict(hdr)
             res["items"] = [dict(r) for r in items]
+            res["settlement_bundle"] = self._get_settlement_bundle_tx(conn, "proforma", str(hdr["proforma_number"] or ""))
             return res
 
     def delete_proformas_batch(self, proforma_ids: list[int], operator_name: str = "") -> int:
+        self._require_perm_if_acting("proforma.delete", "حذف گروهی پیش‌فاکتور")
         ids = list(dict.fromkeys(self._batch_integer(x, "شناسه پیش‌فاکتور", minimum=1) for x in (proforma_ids or [])))
         if not ids:
             return 0
@@ -9521,6 +13754,9 @@ class DatabaseManager:
             ]
             if not nums:
                 return 0
+            n_marks = ",".join("?" for _ in nums)
+            conn.execute(f"DELETE FROM payment_events WHERE ref_type='proforma' AND invoice_number IN ({n_marks})", nums)
+            conn.execute(f"DELETE FROM settlement_bundles WHERE ref_type='proforma' AND invoice_number IN ({n_marks})", nums)
             conn.execute(f"DELETE FROM proforma_items WHERE proforma_id IN ({marks})", ids)
             conn.execute(f"DELETE FROM proforma_invoices WHERE id IN ({marks})", ids)
             self.log_audit(
@@ -9553,15 +13789,13 @@ class DatabaseManager:
         expected_existing_version: Optional[int] = None,
     ) -> str:
         """Atomically convert an open proforma (products, services, or mixed) into INV-/SINV- invoices."""
+        self._require_perm_if_acting("proforma.edit", "تبدیل پیش‌فاکتور به فاکتور")
         pf_id = self._batch_integer(proforma_id, "شناسه پیش‌فاکتور", minimum=1)
         clean_sale_inv = str(sale_invoice_number or "").strip()
         clean_srv_inv = str(service_invoice_number or "").strip()
-        clean_dt = str(sale_datetime or "").strip()
-        if not clean_dt:
-            cal, tf = self._active_datetime_prefs()
-            clean_dt = datetime_format.get_now_datetime(cal, tf)
+        clean_dt = self._canon_utc(sale_datetime)
         mod_by = str(operator_name or "").strip()
-        mod_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        mod_at = datetime_format.now_utc_iso()
 
         def _tx(conn):
             pf = self._check_row_version(conn, "proforma_invoices", pf_id, expected_row_version, "پیش‌فاکتور")
@@ -9580,7 +13814,11 @@ class DatabaseManager:
             if not pf_items:
                 raise ValueError("این پیش‌فاکتور هیچ قلم کالایی یا خدمتی ندارد.")
 
-            eff_settlement = settlement_status if settlement_status is not None else (str(pf["settlement_status"] or "تسویه‌شده"))
+            eff_settlement = (
+                settlement_domain.normalize_settlement_status_label(settlement_status)
+                if settlement_status is not None
+                else settlement_domain.normalize_settlement_status_label(str(pf["settlement_status"] or settlement_domain.PROGRESS_SETTLED))
+            )
             eff_subtype = settlement_subtype if settlement_subtype is not None else (str(pf["settlement_subtype"] or ""))
             eff_ptype = (payment_type if payment_type is not None else str(pf["payment_type"] or "cash")).strip().lower()
             eff_chk_due = check_due_date if check_due_date is not None else str(pf["check_due_date"] or "")
@@ -9591,7 +13829,7 @@ class DatabaseManager:
                     "down_payment": int(pf["paid_amount"] or 0),
                     "count": max(1, int(pf["installment_count"] or 4)),
                     "interval_days": max(1, int(pf["installment_interval_days"] or 30)),
-                    "start_due_date": str(pf["installment_start_due"] or clean_dt.split(" ")[0]).strip(),
+                    "start_due_date": self._canon_greg(pf["installment_start_due"], conn=conn) or self._canon_greg(clean_dt, conn=conn, default_today=True),
                     "first_installment_paid": bool(int(pf["first_installment_paid"] or 0)),
                 }
 
@@ -9601,7 +13839,7 @@ class DatabaseManager:
                 eff_ptype = "check"
             elif eff_ptype not in ("cash", "check", "installment", "partial"):
                 eff_ptype = "cash"
-            clean_chk_due = str(eff_chk_due or "").strip() if eff_ptype == "check" else ""
+            clean_chk_due = self._canon_greg(eff_chk_due, conn=conn) if eff_ptype == "check" else ""
             clean_chk_status = (
                 ("cleared" if str(eff_chk_st or "").strip().lower() in ("cleared", "وصول شده", "وصول‌شده")
                  else ("bounced" if str(eff_chk_st or "").strip().lower() in ("bounced", "برگشتی", "برگشت خورده") else "pending"))
@@ -9621,26 +13859,52 @@ class DatabaseManager:
                 )
                 inst_count = self._batch_integer(eff_inst.get("count", 1), "تعداد اقساط", minimum=1)
                 inst_interval = self._batch_integer(eff_inst.get("interval_days", 30), "فاصله اقساط (روز)", minimum=1)
-                inst_start_due = str(eff_inst.get("start_due_date") or clean_dt.split(" ")[0]).strip()
+                inst_start_due = self._canon_greg(eff_inst.get("start_due_date"), conn=conn) or self._canon_greg(clean_dt, conn=conn, default_today=True)
                 if not inst_start_due:
                     raise ValueError("تاریخ سررسید قسط اول مشخص نشده است.")
                 first_inst_paid = bool(eff_inst.get("first_installment_paid", False))
             else:
                 resolved_paid = paid_amount if paid_amount is not None else (
-                    int(pf["paid_amount"]) if pf["settlement_status"] != "تسویه‌شده" or pf["paid_amount"] > 0 else None
+                    int(pf["paid_amount"])
+                    if (
+                        settlement_domain.normalize_settlement_status_label(pf["settlement_status"]) != settlement_domain.PROGRESS_SETTLED
+                        or int(pf["paid_amount"] or 0) > 0
+                    )
+                    else None
                 )
 
             hdr_extra = int(pf["extra_cost_total"] or 0)
             hdr_extra_mode = normalize_extra_cost_mode(
                 pf["extra_cost_mode"] if "extra_cost_mode" in pf.keys() else "proportional"
             )
+            pf_bundle_comps = None
+            pf_bundle_row = conn.execute(
+                "SELECT components_json FROM settlement_bundles WHERE ref_type='proforma' AND invoice_number=?",
+                (str(pf["proforma_number"] or ""),),
+            ).fetchone()
+            if pf_bundle_row and not eff_inst and payment_type is None:
+                try:
+                    loaded_pf_comps = json.loads(pf_bundle_row["components_json"] or "[]")
+                    if loaded_pf_comps:
+                        pf_bundle_comps = loaded_pf_comps
+                except Exception:
+                    pf_bundle_comps = None
             use_per_item_settlement = (
                 settlement_status is None
                 and paid_amount is None
                 and payment_type is None
                 and installment_plan is None
                 and not eff_inst
-                and any("settlement_status" in pi.keys() for pi in pf_items)
+                and not pf_bundle_comps
+                and len(pf_items) > 1
+                and len({
+                    (
+                        str(pi["settlement_status"] or ""),
+                        str(pi["payment_type"] or ""),
+                        int(pi["paid_amount"] if pi["paid_amount"] is not None else pi["line_total"] or 0),
+                    )
+                    for pi in pf_items
+                }) > 1
             )
             product_lines = []
             service_lines = []
@@ -9669,8 +13933,12 @@ class DatabaseManager:
                         "service_id": pi["service_id"],
                         "service_type": str(pi["service_type"] or "خدمات عمومی"),
                         "service_name": str(pi["service_name"] or "خدمت فنی"),
+                        "qty": max(1, int(pi["qty"] or 1)),
+                        "unit_service_fee": int(pi["actual_unit_price"] or 0),
+                        "historical_tariff": int(pi["suggested_unit_price"] or pi["actual_unit_price"] or 0),
                         "service_fee": line_tot,
-                        "side_cost": int(pi["side_cost"] or 0),
+                        "extra_cost_share": int(pi["extra_cost_share"] if "extra_cost_share" in pi_keys and pi["extra_cost_share"] else (pi["side_cost"] or 0)),
+                        "side_cost": 0,
                         "description": str(pi["notes"] or pf["notes"] or "").strip(),
                         **per_item_meta,
                     })
@@ -9695,6 +13963,8 @@ class DatabaseManager:
                         "warranty_months": int(pi["warranty_months"] or 0),
                         "warranty_days": int(pi["warranty_days"] or 0),
                         "warranty_end": str(pi["warranty_end"] or "").strip(),
+                        "item_extra_cost": int(pi["extra_cost_share"] if "extra_cost_share" in pi_keys and pi["extra_cost_share"] else 0),
+                        "extra_cost_share": int(pi["extra_cost_share"] if "extra_cost_share" in pi_keys and pi["extra_cost_share"] else 0),
                         "expected_batch_row_version": None,
                         "notes": str(pi["notes"] or pf["notes"] or "").strip(),
                         **per_item_meta,
@@ -9702,11 +13972,13 @@ class DatabaseManager:
 
             converted_sale_inv = ""
             converted_srv_inv = ""
-            grand_total = product_subtotal + service_subtotal + hdr_extra
+            item_prod_extras = sum(int(pl.get("item_extra_cost") or 0) for pl in product_lines) if hdr_extra == 0 else 0
+            item_srv_extras = sum(int(sl.get("extra_cost_share") or 0) for sl in service_lines) if hdr_extra == 0 else 0
+            grand_total = product_subtotal + service_subtotal + hdr_extra + item_prod_extras + item_srv_extras
             eff_paid_total = grand_total if resolved_paid is None else self._batch_integer(resolved_paid, "مبلغ دریافتی")
 
             if product_lines and not service_lines:
-                total_sale_bill = product_subtotal + hdr_extra
+                total_sale_bill = product_subtotal + hdr_extra + item_prod_extras
                 converted_sale_inv = self._insert_sale_invoice_tx(
                     conn,
                     invoice_number=clean_sale_inv,
@@ -9728,6 +14000,7 @@ class DatabaseManager:
                     inst_interval=inst_interval,
                     inst_start_due=inst_start_due,
                     first_inst_paid=first_inst_paid,
+                    settlement_components=pf_bundle_comps if (pf_bundle_comps and not use_per_item_settlement) else None,
                     extra_cost_total=hdr_extra,
                     extra_cost_mode=hdr_extra_mode,
                     notes=str(pf["notes"] or "").strip(),
@@ -9737,7 +14010,7 @@ class DatabaseManager:
                     enforce_unique_invoice=True,
                 )
             elif service_lines and not product_lines:
-                total_srv_bill = service_subtotal + hdr_extra
+                total_srv_bill = service_subtotal + hdr_extra + item_srv_extras
                 converted_srv_inv = self._insert_service_invoice_tx(
                     conn,
                     invoice_number=clean_srv_inv,
@@ -9759,6 +14032,7 @@ class DatabaseManager:
                     inst_interval=inst_interval,
                     inst_start_due=inst_start_due,
                     first_inst_paid=first_inst_paid,
+                    settlement_components=pf_bundle_comps if (pf_bundle_comps and not use_per_item_settlement) else None,
                     extra_cost_total=hdr_extra,
                     extra_cost_mode=hdr_extra_mode,
                     operator_name=operator_name,
@@ -9768,15 +14042,26 @@ class DatabaseManager:
                 )
             else:
                 # Mixed product + service conversion in one atomic transaction; extra_cost_total assigned once to INV-
-                sale_bill = product_subtotal + hdr_extra
-                srv_bill = service_subtotal
+                sale_bill = product_subtotal + hdr_extra + item_prod_extras
+                eff_srv_lines = (
+                    [{**sl, "extra_cost_share": 0} for sl in service_lines]
+                    if hdr_extra > 0
+                    else service_lines
+                )
+                srv_item_extra = sum(int(sl.get("extra_cost_share") or 0) for sl in eff_srv_lines)
+                srv_bill = service_subtotal + srv_item_extra
                 sale_paid = min(sale_bill, eff_paid_total)
                 srv_paid = min(srv_bill, max(0, eff_paid_total - sale_paid))
                 sale_st = (
-                    "تسویه‌شده" if sale_paid >= sale_bill
-                    else ("فروش اقساطی" if eff_inst else ("تسویه‌نشده" if sale_paid == 0 else "تسویه جزئی"))
+                    settlement_domain.PROGRESS_SETTLED
+                    if sale_paid >= sale_bill
+                    else (settlement_domain.PROGRESS_UNSETTLED if sale_paid == 0 else settlement_domain.PROGRESS_PARTIAL)
                 )
-                srv_st = "تسویه‌شده" if srv_paid >= srv_bill else ("تسویه‌نشده" if srv_paid == 0 else "تسویه جزئی")
+                srv_st = (
+                    settlement_domain.PROGRESS_SETTLED
+                    if srv_paid >= srv_bill
+                    else (settlement_domain.PROGRESS_UNSETTLED if srv_paid == 0 else settlement_domain.PROGRESS_PARTIAL)
+                )
                 converted_sale_inv = self._insert_sale_invoice_tx(
                     conn,
                     invoice_number=clean_sale_inv,
@@ -9809,7 +14094,7 @@ class DatabaseManager:
                 converted_srv_inv = self._insert_service_invoice_tx(
                     conn,
                     invoice_number=clean_srv_inv,
-                    items=service_lines,
+                    items=eff_srv_lines,
                     seller_employee_id=pf["seller_employee_id"],
                     technician_employee_id=technician_employee_id or pf["seller_employee_id"],
                     customer_id=pf["customer_id"],
@@ -9856,9 +14141,10 @@ class DatabaseManager:
         return self.run_write_transaction(_tx)
 
     # =========================================================================
-    # حذف گروهی اتمیک رکوردها (Atomic Batch Deletion - Daqiq v5.0.1 - REQ-05)
+    # حذف گروهی اتمیک رکوردها (Atomic Batch Deletion)
     # =========================================================================
     def delete_products_batch(self, prod_ids: list[int]) -> int:
+        self._require_perm_if_acting("products.delete", "حذف گروهی کالاها")
         ids = list(dict.fromkeys(self._batch_integer(x, "شناسه کالا", minimum=1) for x in (prod_ids or [])))
         if not ids:
             return 0
@@ -9866,10 +14152,22 @@ class DatabaseManager:
         def _tx(conn):
             marks = ",".join("?" for _ in ids)
             batch_rows = conn.execute(f"SELECT id FROM batches WHERE product_id IN ({marks})", ids).fetchall()
+            affected_pfs = [
+                int(r["proforma_id"])
+                for r in conn.execute(
+                    f"SELECT DISTINCT proforma_id FROM proforma_items WHERE product_id IN ({marks})",
+                    ids,
+                ).fetchall()
+            ]
             self._hard_delete_batches(conn, [int(r["id"]) for r in batch_rows])
             for pid in ids:
                 self._delete_linked_sales(conn, product_id=pid)
             conn.execute(f"DELETE FROM proforma_items WHERE product_id IN ({marks})", ids)
+            for pf_id in affected_pfs:
+                rem_sum = int(conn.execute("SELECT COALESCE(SUM(line_total), 0) FROM proforma_items WHERE proforma_id=?", (pf_id,)).fetchone()[0] or 0)
+                pf_row = conn.execute("SELECT extra_cost_total FROM proforma_invoices WHERE id=?", (pf_id,)).fetchone()
+                extra_pf = int(pf_row["extra_cost_total"] or 0) if pf_row else 0
+                conn.execute("UPDATE proforma_invoices SET total_amount=? WHERE id=?", (rem_sum + extra_pf, pf_id))
             cur = conn.execute(f"DELETE FROM products WHERE id IN ({marks})", ids)
             self.log_audit(conn, "حذف گروهی کالاها", f"تعداد: {cur.rowcount} | شناسه‌ها: {ids}")
             return int(cur.rowcount or 0)
@@ -9877,6 +14175,7 @@ class DatabaseManager:
         return self.run_write_transaction(_tx)
 
     def delete_batches_batch(self, batch_ids: list[int]) -> int:
+        self._require_perm_if_acting("batches.delete", "حذف گروهی محموله‌ها")
         ids = list(dict.fromkeys(self._batch_integer(x, "شناسه محموله", minimum=1) for x in (batch_ids or [])))
         if not ids:
             return 0
@@ -9895,6 +14194,7 @@ class DatabaseManager:
         return self.run_write_transaction(_tx)
 
     def delete_sales_batch(self, sale_ids: list[int]) -> int:
+        self._require_perm_if_acting("sales.delete", "حذف گروهی فروش")
         ids = list(dict.fromkeys(self._batch_integer(x, "شناسه فروش", minimum=1) for x in (sale_ids or [])))
         if not ids:
             return 0
@@ -9933,6 +14233,7 @@ class DatabaseManager:
         return self.run_write_transaction(_tx)
 
     def delete_service_records_batch(self, record_ids: list[int]) -> int:
+        self._require_perm_if_acting("services.delete", "حذف گروهی خدمات")
         ids = list(dict.fromkeys(self._batch_integer(x, "شناسه خدمت", minimum=1) for x in (record_ids or [])))
         if not ids:
             return 0
@@ -9963,6 +14264,7 @@ class DatabaseManager:
         return self.run_write_transaction(_tx)
 
     def revert_upgrades_batch(self, upgrade_ids: list[int]) -> int:
+        self._require_perm_if_acting("upgrades.delete", "حذف گروهی ارتقای کالا")
         ids = list(dict.fromkeys(self._batch_integer(x, "شناسه ارتقا", minimum=1) for x in (upgrade_ids or [])))
         if not ids:
             return 0
@@ -10009,6 +14311,7 @@ class DatabaseManager:
         return self.run_write_transaction(_tx)
 
     def delete_suppliers_batch(self, sup_ids: list[int], delete_related_data: bool = False) -> int:
+        self._require_perm_if_acting("suppliers.delete", "حذف گروهی تأمین‌کنندگان")
         ids = list(dict.fromkeys(self._batch_integer(x, "شناسه تأمین‌کننده", minimum=1) for x in (sup_ids or [])))
         if not ids:
             return 0
@@ -10032,6 +14335,7 @@ class DatabaseManager:
                         "UPDATE batches SET supplier_name_snapshot=?, supplier_id=NULL WHERE supplier_id=?",
                         (sup["name"], int(sup["id"])),
                     )
+                conn.execute(f"UPDATE supplier_installment_plans SET supplier_id=NULL WHERE supplier_id IN ({marks})", ids)
             else:
                 batch_rows = conn.execute(f"SELECT id FROM batches WHERE supplier_id IN ({marks})", ids).fetchall()
                 self._hard_delete_batches(conn, [int(r["id"]) for r in batch_rows])
@@ -10043,6 +14347,7 @@ class DatabaseManager:
         return self.run_write_transaction(_tx)
 
     def delete_customers_batch(self, customer_ids: list[int], delete_related_data: bool = False) -> int:
+        self._require_perm_if_acting("customers.delete", "حذف گروهی مشتریان")
         ids = list(dict.fromkeys(self._batch_integer(x, "شناسه مشتری", minimum=1) for x in (customer_ids or [])))
         if not ids:
             return 0
@@ -10055,11 +14360,13 @@ class DatabaseManager:
         return self.run_write_transaction(_tx)
 
     def delete_employees_batch(self, emp_ids: list[int], delete_related_data: bool = False) -> int:
+        self._require_perm_if_acting("employees.delete", "حذف گروهی کاربران")
         ids = list(dict.fromkeys(self._batch_integer(x, "شناسه کاربر", minimum=1) for x in (emp_ids or [])))
         if not ids:
             return 0
 
         def _tx(conn):
+            self._ensure_last_admin_safety(conn, excluding_emp_ids=tuple(ids))
             marks = ",".join("?" for _ in ids)
             emps = conn.execute(f"SELECT id FROM employees WHERE id IN ({marks})", ids).fetchall()
             if not emps:
@@ -10069,25 +14376,55 @@ class DatabaseManager:
                 self._hard_delete_batches(conn, [int(r["id"]) for r in batch_rows])
                 for eid in ids:
                     self._delete_linked_sales(conn, seller_id=eid)
-                conn.execute(
-                    f"DELETE FROM installment_payments WHERE plan_id IN (SELECT id FROM installment_plans WHERE service_record_id IN (SELECT id FROM service_records WHERE seller_employee_id IN ({marks}) OR technician_employee_id IN ({marks})))",
+                srv_rows = conn.execute(
+                    f"SELECT id, invoice_number FROM service_records WHERE seller_employee_id IN ({marks}) OR technician_employee_id IN ({marks})",
                     (*ids, *ids),
-                )
-                conn.execute(
-                    f"DELETE FROM installment_plans WHERE service_record_id IN (SELECT id FROM service_records WHERE seller_employee_id IN ({marks}) OR technician_employee_id IN ({marks}))",
-                    (*ids, *ids),
-                )
-                conn.execute(
-                    f"DELETE FROM service_records WHERE seller_employee_id IN ({marks}) OR technician_employee_id IN ({marks})",
-                    (*ids, *ids),
-                )
-                conn.execute(f"DELETE FROM upgrades WHERE technician_id IN ({marks})", ids)
+                ).fetchall()
+                srv_ids = [int(r["id"]) for r in srv_rows]
+                srv_invs = {str(r["invoice_number"] or "").strip() for r in srv_rows if str(r["invoice_number"] or "").strip()}
+                if srv_ids:
+                    v_marks = ",".join("?" for _ in srv_ids)
+                    self._reanchor_before_delete_tx(conn, "service", srv_ids, list(srv_invs))
+                    conn.execute(f"DELETE FROM installment_payments WHERE plan_id IN (SELECT id FROM installment_plans WHERE service_record_id IN ({v_marks}))", srv_ids)
+                    conn.execute(f"DELETE FROM installment_plans WHERE service_record_id IN ({v_marks})", srv_ids)
+                    conn.execute(f"DELETE FROM payments WHERE ref_type='service' AND ref_id IN ({v_marks})", srv_ids)
+                    conn.execute(f"DELETE FROM checks WHERE ref_type='service' AND ref_id IN ({v_marks})", srv_ids)
+                    conn.execute(f"DELETE FROM service_records WHERE id IN ({v_marks})", srv_ids)
+                    for inv_no in srv_invs:
+                        self._sync_invoice_header_after_delete_tx(conn, "service", inv_no)
+                upg_rows = conn.execute(
+                    f"SELECT * FROM upgrades WHERE technician_id IN ({marks}) ORDER BY updated_at DESC, id DESC",
+                    ids,
+                ).fetchall()
+                if upg_rows:
+                    upg_set = {int(ur["id"]) for ur in upg_rows}
+                    for tb_id in {int(ur["target_batch_id"]) for ur in upg_rows}:
+                        chain = conn.execute(
+                            "SELECT id FROM upgrades WHERE target_batch_id=? ORDER BY updated_at DESC, id DESC",
+                            (tb_id,),
+                        ).fetchall()
+                        seen_surviving = False
+                        for crow in chain:
+                            cid = int(crow["id"])
+                            if cid in upg_set:
+                                if seen_surviving:
+                                    raise ValueError(
+                                        "به دلیل وجود ارتقای جدیدتر روی همان محموله هدف، امکان حذف مستقیم ارتقاهای قدیمی‌تر این کاربر وجود ندارد."
+                                    )
+                            else:
+                                seen_surviving = True
+                    for ur in upg_rows:
+                        self._reverse_upgrade_effects(conn, ur)
+                    conn.execute(f"DELETE FROM upgrades WHERE technician_id IN ({marks})", ids)
             else:
                 conn.execute(f"UPDATE batches SET buyer_employee_id=NULL WHERE buyer_employee_id IN ({marks})", ids)
                 conn.execute(f"UPDATE sales SET seller_employee_id=NULL WHERE seller_employee_id IN ({marks})", ids)
                 conn.execute(
-                    f"UPDATE service_records SET seller_employee_id=NULL, technician_employee_id=NULL WHERE seller_employee_id IN ({marks}) OR technician_employee_id IN ({marks})",
-                    (*ids, *ids),
+                    f"""UPDATE service_records
+                        SET seller_employee_id = CASE WHEN seller_employee_id IN ({marks}) THEN NULL ELSE seller_employee_id END,
+                            technician_employee_id = CASE WHEN technician_employee_id IN ({marks}) THEN NULL ELSE technician_employee_id END
+                        WHERE seller_employee_id IN ({marks}) OR technician_employee_id IN ({marks})""",
+                    (*ids, *ids, *ids, *ids),
                 )
                 conn.execute(f"UPDATE upgrades SET technician_id=NULL WHERE technician_id IN ({marks})", ids)
             conn.execute(f"UPDATE proforma_invoices SET seller_employee_id=NULL WHERE seller_employee_id IN ({marks})", ids)

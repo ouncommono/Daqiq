@@ -33,26 +33,26 @@ def _ensure_qapp() -> QApplication:
 
 
 def test_v513_version_consistency():
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.1.3", "5.1.4")
-    assert db_mod.get_live_app_version() in ("5.1.3", "5.1.4")
-    assert main_mod.APP_VERSION in ("5.1.3", "5.1.4")
-    assert create_device_request_dict(store_name="دقیق")["app_version"] in ("5.1.3", "5.1.4")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() == "5.1.6"
+    assert db_mod.get_live_app_version() == "5.1.6"
+    assert main_mod.APP_VERSION == "5.1.6"
+    assert create_device_request_dict(store_name="دقیق")["app_version"] == "5.1.6"
     cfg_disk = json.loads(Path("app_config.json").read_text(encoding="utf-8"))
-    assert cfg_disk["app_version"] in ("5.1.3", "5.1.4")
+    assert cfg_disk["app_version"] in ("5.1.3", "5.1.4", "5.1.6")
 
 
 def test_req01_unified_settlement_3x3_hierarchy(tmp_path):
-    assert db_mod.normalize_settlement_status_label("فروش اقساطی", "installment", 100, 1000) == "تسویه جزئی"
-    assert db_mod.normalize_settlement_status_label("خرید اقساطی", "installment", 1000, 1000) == "تسویه‌شده"
-    assert db_mod.normalize_settlement_status_label("تسویه‌نشده", "partial", 0, 1000) == "تسویه‌نشده"
+    assert db_mod.normalize_settlement_status_label("فروش اقساطی", "installment", 100, 1000) == "تسویه ناقص"
+    assert db_mod.normalize_settlement_status_label("خرید اقساطی", "installment", 1000, 1000) == "تسویه شده"
+    assert db_mod.normalize_settlement_status_label("تسویه‌نشده", "partial", 0, 1000) == "تسویه نشده"
 
-    assert db_mod.resolve_detailed_settlement_subtype("cash", "تسویه‌شده", "تسویه نقدی") == "تسویه نقدی"
-    assert db_mod.resolve_detailed_settlement_subtype("check", "تسویه‌شده", "تسویه چکی") == "تسویه چکی"
-    assert db_mod.resolve_detailed_settlement_subtype("installment", "تسویه‌شده", "تسویه اقساطی") == "تسویه اقساطی"
-    assert db_mod.resolve_detailed_settlement_subtype("cash", "تسویه جزئی", "تسویه نقدی") == "تسویه جزئی (نقدی)"
-    assert db_mod.resolve_detailed_settlement_subtype("check", "تسویه جزئی", "تسویه چکی") == "تسویه جزئی (چکی)"
-    assert db_mod.resolve_detailed_settlement_subtype("installment", "تسویه جزئی", "تسویه اقساطی") == "تسویه جزئی (اقساطی)"
-    assert db_mod.resolve_detailed_settlement_subtype("partial", "تسویه‌نشده", "") == "تسویه‌نشده"
+    assert db_mod.resolve_detailed_settlement_subtype("cash", "تسویه شده", "تسویه نقدی") == "تسویه نقدی"
+    assert db_mod.resolve_detailed_settlement_subtype("check", "تسویه شده", "تسویه چکی") == "تسویه چکی"
+    assert db_mod.resolve_detailed_settlement_subtype("installment", "تسویه شده", "تسویه اقساطی") == "تسویه اقساطی"
+    assert db_mod.resolve_detailed_settlement_subtype("cash", "تسویه ناقص", "تسویه نقدی") == "تسویه ناقص (نقدی)"
+    assert db_mod.resolve_detailed_settlement_subtype("check", "تسویه ناقص", "تسویه چکی") == "تسویه ناقص (چکی)"
+    assert db_mod.resolve_detailed_settlement_subtype("installment", "تسویه ناقص", "تسویه اقساطی") == "تسویه ناقص (اقساطی)"
+    assert db_mod.resolve_detailed_settlement_subtype("partial", "تسویه‌نشده", "") == "تسویه نشده"
 
 
 def _add_prod(db: db_mod.DatabaseManager, code: str, brand: str, model: str) -> int:

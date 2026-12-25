@@ -1,6 +1,6 @@
 # Daqiq Third-Party Licenses & Compliance Audit
 
-This document outlines the licenses and compliance notices for third-party tools, compilers, and libraries used to build and package **Daqiq Desktop v4.9.0**.
+This document outlines the licenses and compliance notices for third-party tools, compilers, and libraries used to build and package **Daqiq Desktop v5.1.6**.
 
 ---
 

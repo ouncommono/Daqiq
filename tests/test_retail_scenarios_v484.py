@@ -178,7 +178,7 @@ def test_scenario1_scoped_and_comprehensive_json_export_suite(qapp, tmp_path):
         with open(full_export_path, "r", encoding="utf-8") as f:
             full_data = json.load(f)
 
-        expected_keys = {"categories", "subcategories", "attributes", "colors", "service_types"}
+        expected_keys = {"categories", "subcategories", "attributes", "colors", "service_types", "color_field_title", "color_button_text"}
         assert set(full_data.keys()) == expected_keys, f"Comprehensive export keys mismatch: {set(full_data.keys())}"
         assert custom_category in full_data["categories"]
         assert custom_service in full_data["service_types"]
@@ -353,8 +353,8 @@ def test_scenario4_schema_v484_and_store_workflow_sweep(qapp, tmp_path):
     Clean-slate schema v484 creation, canonical physical column order,
     and end-to-end multi-stage retail store workflow.
     """
-    assert APP_VERSION == "4.8.4"
-    assert SCHEMA_VERSION == 484
+    assert APP_VERSION == "5.1.6"
+    assert SCHEMA_VERSION == 516
 
     db_path = str(tmp_path / "Daqiq.db")
     db = create_and_initialize_database(db_path)

@@ -63,7 +63,7 @@ def test_scenario1_sequential_db_and_isolated_backups(qapp, tmp_path, monkeypatc
     db1 = create_and_initialize_database(path1)
     with db1.get_connection() as conn:
         validate_schema_column_order(conn)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 484
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 516
 
     # 2. Sequential resolution: Daqiq_2.db and Daqiq_3.db
     path2 = resolve_new_database_filename(base_dir)
@@ -299,7 +299,8 @@ def test_scenario3_transactional_taxonomy_clear_and_import(qapp, tmp_path, monke
     db = create_and_initialize_database(db_path)
     monkeypatch.setattr("database.CONFIG_FILE", str(tmp_path / "app_config.json"))
 
-    window = MainWindow(db, {"id": 1, "name": "مدیر", "role": "مدیر کل", "permissions": "all"})
+    admin_id = db.add_employee("مدیر", "مدیر کل", "", "", "دسترسی کامل (مدیر کل)")
+    window = MainWindow(db, {"id": admin_id, "name": "مدیر", "role": "مدیر کل", "permissions": "دسترسی کامل (مدیر کل)"})
     orig_tax = db.get_product_catalog_config()
     orig_serv_count = len(orig_tax.get("service_types", []))
     orig_cat_count = len(orig_tax.get("categories", []))
@@ -408,7 +409,8 @@ def test_scenario4_transactional_password_removal(qapp, tmp_path, monkeypatch):
     assert db.is_password_protected()
     assert SecureCredentialStore.retrieve_database_credential(db_path) == "pass123"
 
-    window = MainWindow(db, {"id": 1, "name": "مدیر", "role": "مدیر کل", "permissions": "all"})
+    admin_id = db.add_employee("مدیر", "مدیر کل", "", "", "دسترسی کامل (مدیر کل)")
+    window = MainWindow(db, {"id": admin_id, "name": "مدیر", "role": "مدیر کل", "permissions": "دسترسی کامل (مدیر کل)"})
 
     # Mock dialog inputs
     monkeypatch.setattr("main._ask_yes_no", lambda *args, **kwargs: True)
@@ -558,17 +560,17 @@ def test_scenario6_end_to_end_store_operations_sweep(qapp, tmp_path, monkeypatch
         customer_name="علی رضایی",
         service_fee=2_500_000,
         side_cost=500_000,
-        paid_amount=2_500_000,
+        paid_amount=3_000_000,
         service_datetime="1403/05/10 14:30:00",
         description="صفحه اصلی تعویض شد",
-        settlement_status="تسویه‌شده",
+        settlement_status="تسویه شده",
     )
     assert inv_num == "SINV-1001"
 
     with db.get_connection() as conn:
         rec = conn.execute("SELECT * FROM service_records WHERE invoice_number=?", (inv_num,)).fetchone()
         assert rec["net_profit"] == 2_000_000
-        assert rec["settlement_status"] == "تسویه‌شده"
+        assert rec["settlement_status"] == "تسویه شده"
         assert rec["service_name"] == "تعویض نمایشگر OLED"
 
     # Test manual backup creation

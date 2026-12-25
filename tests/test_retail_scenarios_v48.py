@@ -56,11 +56,11 @@ def test_scenario1_smart_naming_and_immediate_creation(tmp_path):
     assert os.path.isfile(path1)
     with db1.get_connection() as conn:
         ver = conn.execute("PRAGMA user_version").fetchone()[0]
-        assert ver == 484
+        assert ver == 516
 
         # Check default settings
         app_ver = conn.execute("SELECT value FROM settings WHERE key='app_version'").fetchone()[0]
-        assert app_ver == "4.8.4"
+        assert app_ver == "5.1.6"
 
     # Check taxonomy seeded
     tax = db1.get_product_catalog_config()
@@ -89,7 +89,7 @@ def test_scenario1_taxonomy_missing_fallback(tmp_path, monkeypatch):
     db = create_and_initialize_database(db_path)
     with db.get_connection() as conn:
         ver = conn.execute("PRAGMA user_version").fetchone()[0]
-        assert ver == 484
+        assert ver == 516
     tax = db.get_product_catalog_config()
     assert len(tax.get("categories", [])) == 0
     assert len(tax.get("service_types", [])) == 0
@@ -336,7 +336,8 @@ def test_scenario6_remove_password_dialog_single_exec(qapp, tmp_path, monkeypatc
     db = create_and_initialize_database(db_path)
     db.set_database_password("MySecretPass123", require_startup_prompt=True)
 
-    win = MainWindow(db, {"id": 1, "name": "مدیر سیستم", "role": "admin"})
+    admin_id = db.add_employee("مدیر سیستم", "admin", "", "", "دسترسی کامل (مدیر کل)")
+    win = MainWindow(db, {"id": admin_id, "name": "مدیر سیستم", "role": "admin", "permissions": "دسترسی کامل (مدیر کل)"})
 
     exec_count = 0
 

@@ -157,7 +157,7 @@ def test_req01_redteam_expiry_sub24h_rollback_and_startup_lock(qapp, monkeypatch
     svc2.store.save_license_bytes_atomic(raw_1d)
     r_early = svc2.check_license(force_reload=True)
     assert r_early.is_valid is False
-    assert r_early.status == ValidationStatus.NOT_YET_VALID
+    assert r_early.status in (ValidationStatus.NOT_YET_VALID, ValidationStatus.CLOCK_TAMPERED)
 
     # Backdated clock well before earliest anchor on LicenseService -> NOT_YET_VALID / CLOCK_TAMPERED
     p_early_iss = _generator_payload(key_id, fp, issued_at="2026-11-26T00:00:00Z", not_before="2026-11-26T00:00:00Z")

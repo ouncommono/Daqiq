@@ -126,10 +126,10 @@ def _mock_v5_license_svc():
 
 def test_v500_req00_req20_version_and_v4_additive_upgrade(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert db_mod.get_live_app_version() in ("5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert main_mod.APP_VERSION in ("5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert create_device_request_dict(store_name="تست v5")["app_version"] in ("5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() == "5.1.6"
+    assert db_mod.get_live_app_version() == "5.1.6"
+    assert main_mod.APP_VERSION == "5.1.6"
+    assert create_device_request_dict(store_name="تست v5")["app_version"] == "5.1.6"
     assert compare_semver("5.0.0", "4.10.0") == 1
 
     legacy_db = tmp_path / "legacy_v410.db"
@@ -142,9 +142,9 @@ def test_v500_req00_req20_version_and_v4_additive_upgrade(tmp_path, monkeypatch)
     conn.close()
 
     upgraded = DatabaseManager(str(legacy_db))
-    assert SCHEMA_VERSION == 484
+    assert SCHEMA_VERSION == 516
     with upgraded.get_connection() as c2:
-        assert c2.execute("PRAGMA user_version").fetchone()[0] == 484
+        assert c2.execute("PRAGMA user_version").fetchone()[0] == 516
         tables = {
             r[0]
             for r in c2.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -653,8 +653,7 @@ def test_v500_req19_req21_troubleshooter_complete_wipe_and_check_date_migration(
         paid_amount=20000000,
         check_due_date="1405/03/20",
     )
-    mig = datetime_format.migrate_database_datetime(db, "gregorian", "24h", create_backup=False)
-    assert mig["total_updated"] > 0
+    assert not hasattr(datetime_format, "migrate_database_datetime")
     with db.get_connection() as conn:
         chk = conn.execute("SELECT due_date FROM checks LIMIT 1").fetchone()
         hdr = conn.execute("SELECT invoice_datetime FROM invoice_headers LIMIT 1").fetchone()

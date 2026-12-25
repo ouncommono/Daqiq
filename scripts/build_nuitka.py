@@ -16,7 +16,7 @@ from pathlib import Path
 
 
 def _to_pe_version_4part(version: str) -> str:
-    """Normalize SemVer (e.g. '5.1.4' or '5.1.4.0') into a Windows 4-part PE version."""
+    """Normalize SemVer (e.g. '5.1.6' or '5.1.6.0') into a Windows 4-part PE version."""
     import re
     nums = [int(x) for x in re.findall(r"\d+", str(version or ""))[:4]]
     while len(nums) < 4:
@@ -29,7 +29,7 @@ def get_version(repo_root: Path) -> str:
     v_path = repo_root / "VERSION"
     if v_path.is_file():
         return v_path.read_text(encoding="utf-8").strip()
-    return "5.1.4"
+    return "5.1.6"
 
 
 def compute_sha256(file_path: Path) -> str:
@@ -79,6 +79,8 @@ def build(mode: str, repo_root: Path, skip_shards: bool = False) -> int:
         "--include-module=PySide6.QtPrintSupport",
         "--include-package=docx",
         "--include-package=lxml",
+        "--include-package=tzdata",
+        "--include-package-data=tzdata",
         "--noinclude-qt-translations",
         # Prune test and dev packages from payload
         "--noinclude-pytest-mode=nofollow",
@@ -165,8 +167,10 @@ def build(mode: str, repo_root: Path, skip_shards: bool = False) -> int:
             f"{tax_sha}  {target_tax.name}",
         ]
         target_ts = dist_dir / "Daqiq-Troubleshooter.exe"
-        if target_ts.is_file():
-            lines.append(f"{compute_sha256(target_ts)}  {target_ts.name}")
+        if not target_ts.is_file():
+            print(f"[ERROR] Expected Troubleshooter binary not found: {target_ts}", file=sys.stderr)
+            return 1
+        lines.append(f"{compute_sha256(target_ts)}  {target_ts.name}")
 
         sums_content = "\n".join(lines) + "\n"
         sums_file.write_text(sums_content, encoding="utf-8")

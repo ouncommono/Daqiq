@@ -155,7 +155,7 @@ def _mock_license_svc(features: dict | None = None, in_grace: bool = False, grac
 
 def test_req00_semver_and_additive_upgrade_compatibility(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("4.10.0", "5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() == "5.1.6"
     assert db_mod.get_live_app_version() == Path("VERSION").read_text(encoding="utf-8").strip()
     assert main_mod.APP_VERSION == Path("VERSION").read_text(encoding="utf-8").strip()
 
@@ -571,11 +571,11 @@ def test_req07_granular_entitlements_and_calendar_installment_migration(tmp_path
         "1405/01/15 10:00:00", customer_id=cid, payment_type="installment",
         installment_plan={"down_payment": 2_000_000, "count": 2, "interval_days": 30, "start_due_date": "1405/02/15", "cal_type": "jalali"},
     )
-    mig = datetime_format.migrate_database_datetime(db, "gregorian", "24h", create_backup=False)
-    assert mig["total_updated"] > 0
+    assert not hasattr(datetime_format, "migrate_database_datetime")
+    assert datetime_format.to_canonical_gregorian_date("1405/02/15") == "2026-05-05"
     with db.get_connection() as conn:
         due_row = conn.execute("SELECT due_date FROM installment_payments ORDER BY installment_no ASC LIMIT 1").fetchone()
-        assert due_row["due_date"].startswith("2026-") or due_row["due_date"].startswith("2026/")
+        assert due_row["due_date"].startswith("2026-")
 
 
 def test_req10_zero_qt_win32_rtl_troubleshooter_contract():

@@ -18,6 +18,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QSizePolicy, QToolTip, QWidget
 
+from utils import i18n as i18n_catalog
+from utils import settlement as settlement_domain
 from utils.printing import to_persian_digits
 
 _PALETTE_LIGHT = (
@@ -47,32 +49,43 @@ _PALETTE_DARK = (
 )
 
 
-def format_persian_compact_number(val: float, is_currency: bool = True) -> str:
-    """Smart Persian axis scaling without cramped decimals (هزار / میلیون / میلیارد)."""
+def format_persian_compact_number(val: float, is_currency: bool = True, *, lang: str = "fa") -> str:
+    """Smart compact axis scaling without cramped decimals (هزار / میلیون / میلیارد or K / M / B)."""
+    eff_lang = "en" if str(lang or "fa").strip().lower() == "en" else "fa"
     sign = "-" if val < 0 else ""
     abs_v = abs(float(val))
     if abs_v >= 1_000_000_000:
         num = abs_v / 1_000_000_000.0
-        txt = f"{num:.1f}".rstrip("0").rstrip(".") + " میلیارد"
+        unit = "B" if eff_lang == "en" else " میلیارد"
+        txt = f"{num:.1f}".rstrip("0").rstrip(".") + unit
     elif abs_v >= 1_000_000:
         num = abs_v / 1_000_000.0
-        txt = f"{num:.1f}".rstrip("0").rstrip(".") + " میلیون"
+        unit = "M" if eff_lang == "en" else " میلیون"
+        txt = f"{num:.1f}".rstrip("0").rstrip(".") + unit
     elif abs_v >= 1_000:
         num = abs_v / 1_000.0
-        txt = f"{num:.1f}".rstrip("0").rstrip(".") + " هزار"
+        unit = "K" if eff_lang == "en" else " هزار"
+        txt = f"{num:.1f}".rstrip("0").rstrip(".") + unit
     else:
         txt = f"{int(round(abs_v)):,}"
-    return to_persian_digits(f"{sign}{txt}")
+    res = f"{sign}{txt}"
+    return res if eff_lang == "en" else to_persian_digits(res)
 
 
-def format_exact_value_fa(val: float, unit_label: str = "تومان") -> str:
+def format_exact_value_fa(val: float, unit_label: str = "تومان", *, lang: str = "fa") -> str:
+    eff_lang = "en" if str(lang or "fa").strip().lower() == "en" else "fa"
     num = int(round(val))
-    suffix = f" {unit_label}" if unit_label else ""
+    u = str(unit_label or "").strip()
+    if eff_lang == "en":
+        u = i18n_catalog.translate_ui_text(u, "en") if u else ""
+        suffix = f" {u}" if u else ""
+        return f"{num:,}{suffix}"
+    suffix = f" {u}" if u else ""
     return to_persian_digits(f"{num:,}{suffix}")
 
 
 class NativeChartWidget(QWidget):
-    """High-DPI RTL native QPainter chart canvas supporting Bar, HBar, Line/Area, and Donut."""
+    """High-DPI RTL/LTR native QPainter chart canvas supporting Bar, HBar, Line/Area, and Donut."""
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -81,6 +94,7 @@ class NativeChartWidget(QWidget):
         self.setMinimumHeight(340)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
+        self._lang: str = "fa"
         self._title: str = "نمودار تحلیلی"
         self._subtitle: str = ""
         self._chart_type: str = "bar"  # bar | hbar | line | donut
@@ -89,7 +103,18 @@ class NativeChartWidget(QWidget):
         self._dark: bool = False
         self._hovered_index: int = -1
         self._hit_regions: List[Tuple[int, QRectF, str]] = []
-        self._wedge_centers: List[Tuple[int, QPointF, float, float, float, str]] = []
+        self._wedge_centers: List[Tuple[int, QPointF, float, float, float, float, str]] = []
+
+    def set_language(self, lang: str) -> None:
+        self._lang = "en" if str(lang or "fa").strip().lower() == "en" else "fa"
+        self.setLayoutDirection(Qt.LeftToRight if self._lang == "en" else Qt.RightToLeft)
+        self.update()
+
+    def _tr(self, text: str) -> str:
+        s = str(text or "")
+        if self._lang == "en":
+            return i18n_catalog.translate_ui_text(s, "en")
+        return to_persian_digits(s)
 
     def set_dark_theme(self, dark: bool) -> None:
         self._dark = bool(dark)
@@ -103,17 +128,28 @@ class NativeChartWidget(QWidget):
         chart_type: str = "bar",
         items: Sequence[Dict[str, Any]],
         unit_label: str = "تومان",
+        lang: Optional[str] = None,
     ) -> None:
         """Update chart series items: [{'label': str, 'value': float, 'extra': str?}]."""
+        if lang is not None:
+            self._lang = "en" if str(lang or "fa").strip().lower() == "en" else "fa"
+            self.setLayoutDirection(Qt.LeftToRight if self._lang == "en" else Qt.RightToLeft)
         self._title = str(title or "").strip()
         self._subtitle = str(subtitle or "").strip()
         self._chart_type = str(chart_type or "bar").strip().lower()
         self._unit_label = str(unit_label or "").strip()
         clean_items: List[Dict[str, Any]] = []
+        fallback_prefix = "Item" if self._lang == "en" else "مورد"
         for idx, item in enumerate(items or []):
+            try:
+                val = float(item.get("value") or 0)
+            except (TypeError, ValueError):
+                val = 0.0
+            if not math.isfinite(val):
+                val = 0.0
             clean_items.append({
-                "label": str(item.get("label") or f"مورد {idx + 1}").strip(),
-                "value": float(item.get("value") or 0),
+                "label": str(item.get("label") or f"{fallback_prefix} {idx + 1}").strip(),
+                "value": val,
                 "extra": str(item.get("extra") or "").strip(),
             })
         self._series = clean_items
@@ -122,6 +158,19 @@ class NativeChartWidget(QWidget):
 
     def _palette(self) -> Tuple[str, ...]:
         return _PALETTE_DARK if self._dark else _PALETTE_LIGHT
+
+    def _resolve_item_color(self, item: Dict[str, Any], idx: int, palette: Tuple[str, ...], *, print_bw: bool = False) -> QColor:
+        """Use canonical settlement status color tokens for status series when color is enabled."""
+        if not print_bw:
+            raw_lbl = str(item.get("label", "") or "")
+            spec = settlement_domain.get_status_color_spec(raw_lbl, dark_mode=self._dark)
+            if spec is None and self._lang == "en":
+                fa_lbl = i18n_catalog.translate_ui_text(raw_lbl, "fa")
+                if fa_lbl != raw_lbl:
+                    spec = settlement_domain.get_status_color_spec(fa_lbl, dark_mode=self._dark)
+            if spec and spec.get("fg"):
+                return QColor(spec["fg"])
+        return QColor(palette[idx % len(palette)])
 
     def _theme_tokens(self) -> Dict[str, QColor]:
         if self._dark:
@@ -179,12 +228,13 @@ class NativeChartWidget(QWidget):
 
         # Header area
         pad = 16.0
-        title_font = QFont("B Titr" if print_bw else "Tahoma", 12, QFont.Bold)
+        title_font = QFont("B Titr" if (print_bw and self._lang != "en") else "Tahoma", 12, QFont.Bold)
         sub_font = QFont("Tahoma", 9)
         p.setFont(title_font)
         p.setPen(tokens["text"])
+        title_align = (Qt.AlignLeft | Qt.AlignVCenter) if self._lang == "en" else (Qt.AlignRight | Qt.AlignVCenter)
         title_rect = QRectF(pad, 10, width - 2 * pad, 24)
-        p.drawText(title_rect, Qt.AlignRight | Qt.AlignVCenter, to_persian_digits(self._title))
+        p.drawText(title_rect, title_align, self._tr(self._title))
 
         top_offset = 40.0
         if self._subtitle:
@@ -192,21 +242,29 @@ class NativeChartWidget(QWidget):
             p.setPen(tokens["muted"])
             p.drawText(
                 QRectF(pad, 34, width - 2 * pad, 18),
-                Qt.AlignRight | Qt.AlignVCenter,
-                to_persian_digits(self._subtitle),
+                title_align,
+                self._tr(self._subtitle),
             )
             top_offset = 56.0
 
-        # Empty state check
-        has_nonzero = bool(self._series) and any(abs(float(x["value"])) > 0 for x in self._series)
+        # Empty state check (treat all-non-positive donut series as empty cleanly)
+        if self._chart_type == "donut":
+            has_nonzero = bool(self._series) and any(max(0.0, float(x["value"])) > 0 for x in self._series)
+        else:
+            has_nonzero = bool(self._series) and any(abs(float(x["value"])) > 0 for x in self._series)
         if not self._series or not has_nonzero:
             empty_rect = QRectF(pad, top_offset, width - 2 * pad, height - top_offset - pad)
             p.setFont(QFont("Tahoma", 11, QFont.Bold))
             p.setPen(tokens["muted"])
+            empty_msg = (
+                "No data available for the selected range or filters."
+                if self._lang == "en"
+                else "داده‌ای برای نمایش در بازه یا فیلتر انتخاب‌شده وجود ندارد."
+            )
             p.drawText(
                 empty_rect,
                 Qt.AlignCenter | Qt.TextWordWrap,
-                "داده‌ای برای نمایش در بازه یا فیلتر انتخاب‌شده وجود ندارد.",
+                empty_msg,
             )
             p.restore()
             return
@@ -265,7 +323,7 @@ class NativeChartWidget(QWidget):
             y = chart.bottom() - frac * chart.height()
             p.setPen(QPen(tokens["axis"] if i == 0 else tokens["grid"], 1.2 if i == 0 else 1.0, Qt.SolidLine if i == 0 else Qt.DashLine))
             p.drawLine(QPointF(chart.left(), y), QPointF(chart.right(), y))
-            lbl = format_persian_compact_number(y_max * frac)
+            lbl = format_persian_compact_number(y_max * frac, lang=self._lang)
             p.setPen(tokens["muted"])
             p.drawText(QRectF(area.left(), y - 10, left_margin - 8, 20), Qt.AlignLeft | Qt.AlignVCenter, lbl)
 
@@ -273,13 +331,12 @@ class NativeChartWidget(QWidget):
         slot_w = chart.width() / max(1, n)
         bar_w = min(56.0, max(10.0, slot_w * 0.58))
         for idx, item in enumerate(self._series):
-            # Under RTL reading order, place index 0 cleanly from RIGHT toward LEFT
-            x_center = chart.right() - (idx + 0.5) * slot_w
+            x_center = (chart.left() + (idx + 0.5) * slot_w) if self._lang == "en" else (chart.right() - (idx + 0.5) * slot_w)
             val = max(0.0, float(item["value"]))
             bar_h = (val / y_max) * chart.height() if y_max > 0 else 0.0
             bar_rect = QRectF(x_center - bar_w / 2.0, chart.bottom() - bar_h, bar_w, max(2.0 if val > 0 else 0.0, bar_h))
 
-            col = QColor(palette[idx % len(palette)])
+            col = self._resolve_item_color(item, idx, palette, print_bw=(palette[0] == "#111111"))
             if idx == self._hovered_index:
                 p.fillRect(QRectF(x_center - slot_w / 2.0, chart.top(), slot_w, chart.height()), tokens["highlight"])
                 col = col.lighter(115)
@@ -296,7 +353,7 @@ class NativeChartWidget(QWidget):
                 p.drawText(
                     QRectF(x_center - slot_w / 2.0, max(area.top(), bar_rect.top() - 18), slot_w, 16),
                     Qt.AlignCenter,
-                    format_persian_compact_number(val),
+                    format_persian_compact_number(val, lang=self._lang),
                 )
 
             # X-axis label
@@ -304,27 +361,37 @@ class NativeChartWidget(QWidget):
             p.setPen(tokens["text"])
             lbl = item["label"]
             fm = p.fontMetrics()
-            elided = fm.elidedText(to_persian_digits(lbl), Qt.ElideRight, int(max(28.0, slot_w - 6)))
+            elided = fm.elidedText(self._tr(lbl), Qt.ElideRight, int(max(28.0, slot_w - 6)))
             p.drawText(
                 QRectF(x_center - slot_w / 2.0 + 2, chart.bottom() + 4, max(24.0, slot_w - 4), bottom_margin - 6),
                 Qt.AlignHCenter | Qt.AlignTop | Qt.TextWordWrap,
                 elided,
             )
 
-            tip = f"{to_persian_digits(lbl)}\nمقدار: {format_exact_value_fa(val, self._unit_label)}"
+            val_lbl = "Value" if self._lang == "en" else "مقدار"
+            tip = f"{self._tr(lbl)}\n{val_lbl}: {format_exact_value_fa(val, self._unit_label, lang=self._lang)}"
             if item.get("extra"):
-                tip += f"\n{to_persian_digits(item['extra'])}"
+                tip += f"\n{self._tr(item['extra'])}"
             self._hit_regions.append((idx, QRectF(x_center - slot_w / 2.0, chart.top(), slot_w, chart.height()), tip))
 
     def _draw_hbar(self, p: QPainter, area: QRectF, tokens: Dict[str, QColor], palette: Tuple[str, ...]) -> None:
         label_col_w = min(190.0, area.width() * 0.34)
         value_col_w = 88.0
-        chart = QRectF(
-            area.left() + value_col_w,
-            area.top() + 8.0,
-            max(60.0, area.width() - label_col_w - value_col_w - 8.0),
-            max(50.0, area.height() - 18.0),
-        )
+        is_en = self._lang == "en"
+        if is_en:
+            chart = QRectF(
+                area.left() + label_col_w + 8.0,
+                area.top() + 8.0,
+                max(60.0, area.width() - label_col_w - value_col_w - 8.0),
+                max(50.0, area.height() - 18.0),
+            )
+        else:
+            chart = QRectF(
+                area.left() + value_col_w,
+                area.top() + 8.0,
+                max(60.0, area.width() - label_col_w - value_col_w - 8.0),
+                max(50.0, area.height() - 18.0),
+            )
         x_max = self._nice_max_value()
         n = len(self._series)
         row_h = chart.height() / max(1, n)
@@ -334,13 +401,17 @@ class NativeChartWidget(QWidget):
             y_center = chart.top() + (idx + 0.5) * row_h
             val = max(0.0, float(item["value"]))
             bar_w = (val / x_max) * chart.width() if x_max > 0 else 0.0
-            # Bars grow leftward from the right axis under RTL
-            bar_rect = QRectF(chart.right() - bar_w, y_center - bar_h / 2.0, max(2.0 if val > 0 else 0.0, bar_w), bar_h)
+            draw_w = max(2.0 if val > 0 else 0.0, bar_w)
+            if is_en:
+                bar_rect = QRectF(chart.left(), y_center - bar_h / 2.0, draw_w, bar_h)
+            else:
+                # Bars grow leftward from the right axis under RTL
+                bar_rect = QRectF(chart.right() - bar_w, y_center - bar_h / 2.0, draw_w, bar_h)
 
             if idx == self._hovered_index:
                 p.fillRect(QRectF(area.left(), y_center - row_h / 2.0, area.width(), row_h), tokens["highlight"])
 
-            col = QColor(palette[idx % len(palette)])
+            col = self._resolve_item_color(item, idx, palette, print_bw=(palette[0] == "#111111"))
             p.setPen(Qt.NoPen)
             p.setBrush(col)
             p.drawRoundedRect(bar_rect, 4, 4)
@@ -348,23 +419,36 @@ class NativeChartWidget(QWidget):
             p.setFont(QFont("Tahoma", 8))
             p.setPen(tokens["text"])
             fm = p.fontMetrics()
-            elided = fm.elidedText(to_persian_digits(item["label"]), Qt.ElideRight, int(label_col_w - 8))
-            p.drawText(
-                QRectF(chart.right() + 6, y_center - row_h / 2.0, label_col_w - 6, row_h),
-                Qt.AlignRight | Qt.AlignVCenter,
-                elided,
-            )
+            elided = fm.elidedText(self._tr(item["label"]), Qt.ElideRight, int(label_col_w - 8))
+            if is_en:
+                p.drawText(
+                    QRectF(area.left(), y_center - row_h / 2.0, label_col_w - 6, row_h),
+                    Qt.AlignLeft | Qt.AlignVCenter,
+                    elided,
+                )
+                p.setPen(tokens["muted"])
+                p.drawText(
+                    QRectF(chart.right() + 6, y_center - row_h / 2.0, value_col_w - 6, row_h),
+                    Qt.AlignRight | Qt.AlignVCenter,
+                    format_persian_compact_number(val, lang=self._lang),
+                )
+            else:
+                p.drawText(
+                    QRectF(chart.right() + 6, y_center - row_h / 2.0, label_col_w - 6, row_h),
+                    Qt.AlignRight | Qt.AlignVCenter,
+                    elided,
+                )
+                p.setPen(tokens["muted"])
+                p.drawText(
+                    QRectF(area.left(), y_center - row_h / 2.0, value_col_w - 6, row_h),
+                    Qt.AlignLeft | Qt.AlignVCenter,
+                    format_persian_compact_number(val, lang=self._lang),
+                )
 
-            p.setPen(tokens["muted"])
-            p.drawText(
-                QRectF(area.left(), y_center - row_h / 2.0, value_col_w - 6, row_h),
-                Qt.AlignLeft | Qt.AlignVCenter,
-                format_persian_compact_number(val),
-            )
-
-            tip = f"{to_persian_digits(item['label'])}\nمقدار: {format_exact_value_fa(val, self._unit_label)}"
+            val_lbl = "Value" if is_en else "مقدار"
+            tip = f"{self._tr(item['label'])}\n{val_lbl}: {format_exact_value_fa(val, self._unit_label, lang=self._lang)}"
             if item.get("extra"):
-                tip += f"\n{to_persian_digits(item['extra'])}"
+                tip += f"\n{self._tr(item['extra'])}"
             self._hit_regions.append((idx, QRectF(area.left(), y_center - row_h / 2.0, area.width(), row_h), tip))
 
     def _draw_line(self, p: QPainter, area: QRectF, tokens: Dict[str, QColor], palette: Tuple[str, ...]) -> None:
@@ -389,7 +473,7 @@ class NativeChartWidget(QWidget):
             p.drawText(
                 QRectF(area.left(), y - 10, left_margin - 8, 20),
                 Qt.AlignLeft | Qt.AlignVCenter,
-                format_persian_compact_number(y_max * frac),
+                format_persian_compact_number(y_max * frac, lang=self._lang),
             )
 
         n = len(self._series)
@@ -441,12 +525,13 @@ class NativeChartWidget(QWidget):
                 p.drawText(
                     QRectF(pt.x() - 38, chart.bottom() + 4, 76, 22),
                     Qt.AlignCenter,
-                    to_persian_digits(item["label"]),
+                    self._tr(item["label"]),
                 )
 
-            tip = f"{to_persian_digits(item['label'])}\nمقدار: {format_exact_value_fa(item['value'], self._unit_label)}"
+            val_lbl = "Value" if self._lang == "en" else "مقدار"
+            tip = f"{self._tr(item['label'])}\n{val_lbl}: {format_exact_value_fa(item['value'], self._unit_label, lang=self._lang)}"
             if item.get("extra"):
-                tip += f"\n{to_persian_digits(item['extra'])}"
+                tip += f"\n{self._tr(item['extra'])}"
             self._hit_regions.append((idx, QRectF(pt.x() - max(10.0, slot_w / 2.0), chart.top(), max(20.0, slot_w), chart.height()), tip))
 
     def _draw_donut(self, p: QPainter, area: QRectF, tokens: Dict[str, QColor], palette: Tuple[str, ...]) -> None:
@@ -467,7 +552,7 @@ class NativeChartWidget(QWidget):
         for idx, item in enumerate(self._series):
             val = max(0.0, float(item["value"]))
             span_deg = (val / total) * 360.0
-            col = QColor(palette[idx % len(palette)])
+            col = self._resolve_item_color(item, idx, palette, print_bw=(palette[0] == "#111111"))
             if idx == self._hovered_index:
                 col = col.lighter(115)
 
@@ -476,32 +561,44 @@ class NativeChartWidget(QWidget):
             draw_rect = pie_rect.adjusted(-4, -4, 4, 4) if idx == self._hovered_index else pie_rect
             p.drawPie(draw_rect, int(round(start_deg * 16)), int(round(-span_deg * 16)))
 
+            share_lbl = "Share" if self._lang == "en" else "سهم"
+            amt_lbl = "Amount" if self._lang == "en" else "مبلغ"
+            pct_str_raw = f"{(val / total) * 100:.1f}%"
+            pct_str = pct_str_raw if self._lang == "en" else to_persian_digits(pct_str_raw)
             tip = (
-                f"{to_persian_digits(item['label'])}\n"
-                f"سهم: {to_persian_digits(f'{(val / total) * 100:.1f}%')}\n"
-                f"مبلغ: {format_exact_value_fa(val, self._unit_label)}"
+                f"{self._tr(item['label'])}\n"
+                f"{share_lbl}: {pct_str}\n"
+                f"{amt_lbl}: {format_exact_value_fa(val, self._unit_label, lang=self._lang)}"
             )
             if item.get("extra"):
-                tip += f"\n{to_persian_digits(item['extra'])}"
+                tip += f"\n{self._tr(item['extra'])}"
             self._wedge_centers.append((idx, center, side * 0.24, side * 0.52, start_deg, span_deg, tip))
             start_deg -= span_deg
 
-            # Legend row on right
+            # Legend row (LTR in English, RTL in Persian)
             ly = legend_top + idx * row_h
-            swatch = QRectF(legend_x + legend_w - 18, ly + (row_h - 12) / 2.0, 12, 12)
-            p.setPen(Qt.NoPen)
-            p.setBrush(col)
-            p.drawRoundedRect(swatch, 3, 3)
-
-            pct_str = to_persian_digits(f"{(val / total) * 100:.1f}%")
             p.setFont(QFont("Tahoma", 8))
-            p.setPen(tokens["text"])
             fm = p.fontMetrics()
             lbl_max = int(max(40.0, legend_w - 86))
-            elided = fm.elidedText(to_persian_digits(item["label"]), Qt.ElideRight, lbl_max)
-            p.drawText(QRectF(legend_x + 56, ly, legend_w - 80, row_h), Qt.AlignRight | Qt.AlignVCenter, elided)
-            p.setPen(tokens["muted"])
-            p.drawText(QRectF(legend_x, ly, 54, row_h), Qt.AlignLeft | Qt.AlignVCenter, pct_str)
+            elided = fm.elidedText(self._tr(item["label"]), Qt.ElideRight, lbl_max)
+            if self._lang == "en":
+                swatch = QRectF(legend_x + 6, ly + (row_h - 12) / 2.0, 12, 12)
+                p.setPen(Qt.NoPen)
+                p.setBrush(col)
+                p.drawRoundedRect(swatch, 3, 3)
+                p.setPen(tokens["text"])
+                p.drawText(QRectF(legend_x + 24, ly, legend_w - 80, row_h), Qt.AlignLeft | Qt.AlignVCenter, elided)
+                p.setPen(tokens["muted"])
+                p.drawText(QRectF(legend_x + legend_w - 54, ly, 54, row_h), Qt.AlignRight | Qt.AlignVCenter, pct_str)
+            else:
+                swatch = QRectF(legend_x + legend_w - 18, ly + (row_h - 12) / 2.0, 12, 12)
+                p.setPen(Qt.NoPen)
+                p.setBrush(col)
+                p.drawRoundedRect(swatch, 3, 3)
+                p.setPen(tokens["text"])
+                p.drawText(QRectF(legend_x + 56, ly, legend_w - 80, row_h), Qt.AlignRight | Qt.AlignVCenter, elided)
+                p.setPen(tokens["muted"])
+                p.drawText(QRectF(legend_x, ly, 54, row_h), Qt.AlignLeft | Qt.AlignVCenter, pct_str)
             self._hit_regions.append((idx, QRectF(legend_x, ly, legend_w, row_h), tip))
 
         # Inner hole for Donut crispness + total label
@@ -512,12 +609,15 @@ class NativeChartWidget(QWidget):
         p.drawEllipse(hole_rect)
         p.setFont(QFont("Tahoma", 8, QFont.Bold))
         p.setPen(tokens["text"])
-        p.drawText(hole_rect, Qt.AlignCenter, f"کل\n{format_persian_compact_number(total)}")
+        tot_lbl = "Total" if self._lang == "en" else "کل"
+        p.drawText(hole_rect, Qt.AlignCenter, f"{tot_lbl}\n{format_persian_compact_number(total, lang=self._lang)}")
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        self.render_to_painter(painter, self.width(), self.height(), print_bw=False)
-        painter.end()
+        try:
+            self.render_to_painter(painter, self.width(), self.height(), print_bw=False)
+        finally:
+            painter.end()
 
     def mouseMoveEvent(self, event) -> None:
         pos = event.position()
@@ -568,14 +668,23 @@ class NativeChartWidget(QWidget):
         logical_h = max(480, int(round(logical_w * (out_h / out_w))))
         pm = QPixmap(out_w, out_h)
         pm.fill(Qt.white if print_bw else self._theme_tokens()["card"])
+        saved_hits = list(self._hit_regions)
+        saved_wedges = list(self._wedge_centers)
         p = QPainter(pm)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.setRenderHint(QPainter.TextAntialiasing, True)
-        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        p.scale(out_w / float(logical_w), out_h / float(logical_h))
-        self.render_to_painter(p, logical_w, logical_h, print_bw=print_bw)
-        p.end()
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            p.setRenderHint(QPainter.TextAntialiasing, True)
+            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            p.scale(out_w / float(logical_w), out_h / float(logical_h))
+            self.render_to_painter(p, logical_w, logical_h, print_bw=print_bw)
+        finally:
+            p.end()
+            self._hit_regions = saved_hits
+            self._wedge_centers = saved_wedges
         buf = QBuffer()
         buf.open(QIODevice.WriteOnly)
-        pm.save(buf, "PNG")
-        return bytes(buf.data())
+        try:
+            pm.save(buf, "PNG")
+            return bytes(buf.data())
+        finally:
+            buf.close()

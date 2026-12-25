@@ -56,14 +56,13 @@ def test_main_window_builds_with_empty_database(tmp_path, monkeypatch, qapp):
             "📑 تنظیمات خروجی اکسل گزارش‌ها",
             "🔐 مدیریت سطوح دسترسی",
         ]
-        assert len(window.inventory_export_column_checks) == 34
+        assert len(window.inventory_export_column_checks) == 14
         for key in ("code", "batch_code", "category", "subcategory", "brand_model", "specs"):
             assert window.inventory_export_column_checks[key].isChecked()
         assert not window.inventory_export_column_checks["suggested_price"].isChecked()
         assert not window.inventory_export_column_checks["stock"].isChecked()
-        assert not window.inventory_export_column_checks["purchase_unit_price"].isChecked()
-        assert not window.inventory_export_column_checks["unit_cost_price"].isChecked()
-        assert not window.inventory_export_column_checks["profit_pct"].isChecked()
+        for restricted in ("purchase_unit_price", "unit_cost_price", "profit_pct"):
+            assert restricted not in window.inventory_export_column_checks
         assert window.lbl_store_name.text().strip("\u2067\u2069") == "دقیق | فروشگاه من"
         assert "مدیریت فروش" not in window.lbl_store_name.text()
         assert window.lbl_active_user.text().startswith("👤 کاربر:")
@@ -298,7 +297,13 @@ def test_database_refresh_keeps_services_suppliers_and_password_status_visible(
         assert window.tbl_srv_catalog.item(0, 3).text() == "نصب ویندوز آزمون"
 
         # The password indicator must reflect the committed password immediately.
+        # Seed an active admin so last-admin safety guard allows editing the non-admin user.
         with manager.get_connection() as conn:
+            conn.execute(
+                "INSERT INTO employees (name, role, phone, permissions, is_active) "
+                "VALUES (?, ?, ?, ?, 1)",
+                ("مدیر آزمون", "مدیر", "", "دسترسی کامل (مدیر کل)"),
+            )
             cursor = conn.execute(
                 "INSERT INTO employees (name, role, phone, permissions, is_active) "
                 "VALUES (?, ?, ?, ?, 1)",
@@ -826,9 +831,9 @@ def test_calendar_year_range_and_day_picker_are_consistent(qapp):
     calendar = JalaliCalendarDialog("1405/01/15")
     try:
         years = [calendar.cb_year.itemText(i) for i in range(calendar.cb_year.count())]
-        assert years[0] == "1400"
+        assert years[0] == "1390"
         assert years[-1] == "1600"
-        assert len(years) == 201
+        assert len(years) == 211
         assert calendar.cb_day.count() == 31
 
         calendar.cb_month.setCurrentIndex(calendar.cb_month.findData(3))
@@ -895,15 +900,13 @@ def test_all_remaining_clear_buttons_reset_requested_fields(tmp_path, monkeypatc
         assert window.pr_srv_def_side.get_value() == 0
 
         window.pr_srv_fee.set_value(777)
-        window.pr_srv_side.set_value(888)
         window.pr_srv_paid.set_value(999)
         window.ed_srv_cust.setText("مشتری آزمایش")
         window._clear_service_rec_form()
         assert [
             window.pr_srv_fee.get_value(),
-            window.pr_srv_side.get_value(),
             window.pr_srv_paid.get_value(),
-        ] == [0, 0, 0]
+        ] == [0, 0]
         assert window.ed_srv_cust.text() == ""
         assert window.cb_srv_select.currentIndex() == -1
         assert window.cb_srv_seller.currentIndex() == -1
@@ -1502,9 +1505,9 @@ def test_comprehensive_report_orders_by_last_edit_and_aligns_specification_colum
         )
         first_specs = window.tbl_report.item(edited_sale_row, specs_index).text()
         assert first_specs == "RAM: 16GB DDR5"
-        signed_column = headers.index("تخفیف (-) / تشدید (+)")
-        signed_cell = window.tbl_report.item(edited_sale_row, signed_column)
-        assert signed_cell.text().startswith("\u200e+")
+        markup_column = headers.index("تشدید (تومان)")
+        markup_cell = window.tbl_report.item(edited_sale_row, markup_column)
+        assert markup_cell.text() != "0"
     finally:
         window.close()
         qapp.processEvents()
@@ -1551,11 +1554,11 @@ def test_table_headers_toggle_smart_sort_and_financial_colors(tmp_path, monkeypa
                 ["S-1", "1,200", "40", "800"],
             ],
         )
-        assert table.item(0, 1).foreground().color().name() == "#dc2626"
-        assert table.item(0, 2).foreground().color().name() == "#dc2626"
-        assert table.item(1, 2).foreground().color().name() != "#dc2626"
-        assert table.item(1, 3).foreground().color().name() == "#059669"
-        assert table.item(2, 3).foreground().color().name() == "#059669"
+        assert table.item(0, 1).foreground().color().name() == "#b91c1c"
+        assert table.item(0, 2).foreground().color().name() == "#b91c1c"
+        assert table.item(1, 2).foreground().color().name() != "#b91c1c"
+        assert table.item(1, 3).foreground().color().name() == "#15803d"
+        assert table.item(2, 3).foreground().color().name() == "#15803d"
 
         table.horizontalHeader().sectionClicked.emit(0)
         assert table.item(0, 0).text() == "S-1"
@@ -1811,7 +1814,7 @@ def test_cold_start_first_shipment_quantity_10_edit_1_to_10_to_2_and_delete(
         assert batch is not None
         batch_id = int(batch["id"])
         assert (batch["initial_qty"], batch["remaining_qty"]) == (10, 10)
-        assert batch["settlement_status"] == "تسویه‌شده"
+        assert batch["settlement_status"] == "تسویه شده"
         assert batch["paid_amount"] == 1000
         assert batch["serial_numbers"] == ""
         assert batch["initial_specs"] == "RAM: 16GB"

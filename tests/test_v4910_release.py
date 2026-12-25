@@ -132,11 +132,11 @@ def test_req00_and_req02_schema_version_app_config_and_scale_indexes(tmp_path, m
     cfg_file = tmp_path / "app_config.json"
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(cfg_file))
 
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("4.9.10", "4.10.0", "5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() == "5.1.6"
     assert db_mod.get_live_app_version() == Path("VERSION").read_text(encoding="utf-8").strip()
     assert main_mod.APP_VERSION == Path("VERSION").read_text(encoding="utf-8").strip()
     assert CONFIG_SCHEMA_VERSION == 2
-    assert SCHEMA_VERSION == 484
+    assert SCHEMA_VERSION == 516
 
     cfg_file.write_text('{"app_version": "4.9.9", "schema_version": 484, "theme": "dark"}', encoding="utf-8")
     loaded = db_mod.load_app_config()
@@ -149,7 +149,7 @@ def test_req00_and_req02_schema_version_app_config_and_scale_indexes(tmp_path, m
     db_path = tmp_path / "scale_idx.db"
     db = DatabaseManager(str(db_path))
     with db.get_connection() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 484
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 516
         idx_names = {
             r["name"]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()

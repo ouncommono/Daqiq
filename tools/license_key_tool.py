@@ -297,10 +297,16 @@ def cmd_verify_license(args):
             print(f"  Warning: Could not acquire local hardware fingerprint: {e}")
 
     if target_fp:
+        ver_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "VERSION")
+        try:
+            with open(ver_path, "r", encoding="utf-8") as vf:
+                cur_app_ver = vf.read().strip() or "5.1.6"
+        except Exception:
+            cur_app_ver = "5.1.6"
         res = verifier.validate_license(
             envelope=envelope,
             current_hardware_fingerprint=target_fp,
-            current_app_version="5.0.1",
+            current_app_version=cur_app_ver,
         )
         print("-" * 70)
         print(f"  Evaluation Status:  {res.status.value}")

@@ -616,10 +616,10 @@ def test_v501_req17_troubleshooter_empty_folder_removal(tmp_path, monkeypatch):
 
 def test_v501_req18_req19_req20_version_calendar_scale_and_ci(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert db_mod.get_live_app_version() in ("5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert main_mod.APP_VERSION in ("5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert create_device_request_dict(store_name="دقیق")["app_version"] in ("5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() == "5.1.6"
+    assert db_mod.get_live_app_version() == "5.1.6"
+    assert main_mod.APP_VERSION == "5.1.6"
+    assert create_device_request_dict(store_name="دقیق")["app_version"] == "5.1.6"
 
     ci_txt = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "actions/checkout@v7" in ci_txt
@@ -655,17 +655,12 @@ def test_v501_req18_req19_req20_version_calendar_scale_and_ci(tmp_path, monkeypa
         valid_until="1405/08/20",
     )
 
-    with db.get_connection() as conn:
-        discovered = datetime_format.discover_datetime_columns(conn)
-        assert "proforma_datetime" in discovered.get("proforma_invoices", {}).get("datetime_cols", ())
-        assert "valid_until" in discovered.get("proforma_invoices", {}).get("date_cols", ())
-        assert "due_date" in discovered.get("supplier_installment_payments", {}).get("date_cols", ())
-
-    datetime_format.migrate_database_datetime(db, "gregorian", "24h", create_backup=False)
+    assert not hasattr(datetime_format, "discover_datetime_columns")
+    assert not hasattr(datetime_format, "migrate_database_datetime")
     with db.get_connection() as conn:
         pf_row = conn.execute("SELECT proforma_datetime, valid_until FROM proforma_invoices WHERE proforma_number='PI-1001'").fetchone()
-        assert pf_row["proforma_datetime"].startswith("2026/11/")
-        assert pf_row["valid_until"].startswith("2026/11/")
+        assert pf_row["proforma_datetime"].startswith("2026-")
+        assert pf_row["valid_until"].startswith("2026-")
 
     # 10k indexed scale query benchmark
     with db.get_connection() as conn:

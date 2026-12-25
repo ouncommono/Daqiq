@@ -90,9 +90,9 @@ def _seed_store(tmp_path, monkeypatch, db_name="v510.db"):
 
 def test_v510_req00_version_and_proforma_items_additive_upgrade(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert db_mod.get_live_app_version() in ("5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert main_mod.APP_VERSION in ("5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() == "5.1.6"
+    assert db_mod.get_live_app_version() == "5.1.6"
+    assert main_mod.APP_VERSION == "5.1.6"
 
     # Simulate a v5.0.3 database without the 6 new v5.1.0 proforma_items settlement columns
     db_path = tmp_path / "upgrade_503_to_510.db"
@@ -117,25 +117,20 @@ def test_v510_req00_version_and_proforma_items_additive_upgrade(tmp_path, monkey
     raw.commit()
     raw.close()
 
-    upgraded = DatabaseManager(str(db_path))
-    with upgraded.get_connection() as conn:
-        validate_schema_column_order(conn)
-        cols = {r["name"] for r in conn.execute("PRAGMA table_info(proforma_items)").fetchall()}
-        assert {
-            "settlement_status", "settlement_subtype", "paid_amount",
-            "payment_type", "check_due_date", "check_status",
-        }.issubset(cols)
+    # v5.1.6 intentionally refuses incompatible legacy schemas without mutating them
+    with pytest.raises(db_mod.IncompatibleDatabaseError):
+        DatabaseManager(str(db_path))
     upgraded.close()
 
 
 def test_v510_req01_detailed_settlements_across_db_exporter_and_reports(tmp_path, monkeypatch, qapp):
     db, p1, p2, sup_id, emp_id, cust_id = _seed_store(tmp_path, monkeypatch, "req01.db")
 
-    assert resolve_detailed_settlement_subtype("cash", "تسویه‌شده", "") == "تسویه نقدی"
-    assert resolve_detailed_settlement_subtype("check", "تسویه‌شده", "") == "تسویه چکی"
-    assert resolve_detailed_settlement_subtype("partial", "تسویه جزئی", "") == "تسویه جزئی (نقدی)"
-    assert resolve_detailed_settlement_subtype("installment", "فروش اقساطی", "") == "تسویه جزئی (اقساطی)"
-    assert resolve_detailed_settlement_subtype("installment", "خرید اقساطی", "", is_purchase=True) == "تسویه جزئی (اقساطی)"
+    assert resolve_detailed_settlement_subtype("cash", "تسویه شده", "") == "تسویه نقدی"
+    assert resolve_detailed_settlement_subtype("check", "تسویه شده", "") == "تسویه چکی"
+    assert resolve_detailed_settlement_subtype("partial", "تسویه ناقص", "") == "تسویه ناقص (نقدی)"
+    assert resolve_detailed_settlement_subtype("installment", "فروش اقساطی", "") == "تسویه ناقص (اقساطی)"
+    assert resolve_detailed_settlement_subtype("installment", "خرید اقساطی", "", is_purchase=True) == "تسویه ناقص (اقساطی)"
 
     # Partial purchase & installment purchase
     b_part = db.add_purchase_invoice(
@@ -152,10 +147,10 @@ def test_v510_req01_detailed_settlements_across_db_exporter_and_reports(tmp_path
         installment_plan={"down_payment": 500_000, "count": 4, "interval_days": 30, "start_due_date": "1405/09/01"},
     )
     with db.get_connection() as conn:
-        st_part = conn.execute("SELECT settlement_subtype FROM batches WHERE invoice_number=?", (b_part,)).fetchone()[0]
-        st_inst = conn.execute("SELECT settlement_subtype FROM batches WHERE invoice_number=?", (b_inst,)).fetchone()[0]
-        assert st_part == "تسویه جزئی (نقدی)"
-        assert st_inst == "تسویه جزئی (اقساطی)"
+        st_part = conn.execute("SELECT settlement_subtype FROM batches WHERE purchase_invoice_code=? OR invoice_number=?", (b_part, b_part)).fetchone()[0]
+        st_inst = conn.execute("SELECT settlement_subtype FROM batches WHERE purchase_invoice_code=? OR invoice_number=?", (b_inst, b_inst)).fetchone()[0]
+        assert st_part == "تسویه ناقص (نقدی)"
+        assert st_inst == "تسویه ناقص (اقساطی)"
 
     # Verify exporter maps partial & installment purchase cleanly
     xlsx_path = str(tmp_path / "inv_export.xlsx")
@@ -397,12 +392,12 @@ def test_v510_req12_authentic_expired_license_import_warns_and_locks(tmp_path, m
     verifier = LicenseVerifier(public_key_bytes=pub_bytes)
     svc = LicenseService(store=store, verifier=verifier, app_version="5.1.1")
 
-    # Authentic expired license MUST be accepted into storage and enforce EXPIRED lock
+    # v5.1.6 security hardening: refuse persisting an EXPIRED license over storage
     res = svc.import_license_bytes(lic_bytes)
     assert res.status == ValidationStatus.EXPIRED
     assert res.is_valid is False
     assert svc.is_write_allowed() is False
-    assert store.load_license_bytes() is not None
+    assert store.load_license_bytes() is None
 
     # Forged signature MUST still be rejected and NOT persisted
     forged = json.dumps(
