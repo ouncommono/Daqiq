@@ -548,7 +548,9 @@ def test_purchase_layout_order_and_purchase_time_and_sales_date(qapp, monkeypatc
         win._save_new_sale()
         with db.get_connection() as conn:
             s = conn.execute("SELECT sale_datetime FROM sales ORDER BY id DESC LIMIT 1").fetchone()
-            assert s["sale_datetime"].startswith("2026-06-05T") and s["sale_datetime"].endswith("Z")
-            assert dtf.format_date_for_display(s["sale_datetime"], cal_type="jalali", tz_name="Asia/Tehran").startswith("1405/03/15")
+            # Canonical UTC instant: when saved between 00:00-03:29 Asia/Tehran, UTC falls on 2026-06-04T20:30+Z
+            assert s["sale_datetime"].endswith("Z") and dtf.parse_utc_instant(s["sale_datetime"]) is not None
+            assert dtf.format_date_for_display(s["sale_datetime"], cal_type="jalali", tz_name="Asia/Tehran") == "1405/03/15"
+            assert dtf.format_date_for_display(s["sale_datetime"], cal_type="gregorian", tz_name="Asia/Tehran") == "2026/06/05"
     finally:
         win.close()
