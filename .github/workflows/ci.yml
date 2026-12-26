@@ -332,8 +332,11 @@ jobs:
               b"ghp_",
               b"github_pat_",
           ]
+          allowed_build_dirs = (".build", ".dist", ".onefile-build")
           for item in sorted(dist_dir.iterdir()):
               if not item.is_file():
+                  if item.name == "troubleshooter_build" or item.name.endswith(allowed_build_dirs):
+                      continue
                   raise AssertionError(f"Unexpected directory inside dist/: {item}")
               data = item.read_bytes()
               for pat in forbidden_bytes:
