@@ -1,8 +1,8 @@
-# Daqiq Offline Licensing Protocol Specification (v1.9 — v5.0.1)
+# Daqiq Offline Licensing Protocol Specification (v1.9 — v5.1.6)
 
 **Document Version:** 1.9.0
 **Target Product:** Daqiq Desktop (`daqiq.desktop`)
-**Release:** v5.0.1
+**Release:** v5.1.6
 **Security Boundary:** Asymmetric Ed25519 Signatures, Native Win32 SMBIOS Hardware Fingerprinting (`GetSystemFirmwareTable('RSMB')`), Redundant Filesystem HMAC-SHA256 High-Water-Mark Clock Anchors (Zero Windows Registry), Native C-Compiled XOR-Sharded Public Keys.
 
 ---
@@ -23,7 +23,7 @@ Includes the exact `app_security_id` (`شناسه امنیتی برنامه`) di
   "computer_name": "CASHIER-PC",
   "os_info": "Windows 10 (64bit)",
   "cpu_model": "Intel(R) Core(TM) i5-12400F",
-  "app_version": "4.9.8",
+  "app_version": "5.1.6",
   "generated_at": "2026-11-25T12:00:00Z",
   "generated_at_utc": "2026-11-25T12:00:00Z",
   "checksum_sha256": "<64-char-hex-sha256-of-canonical-json>"
@@ -85,7 +85,7 @@ Granular Sub-Features (24):
 - `incidental_costs` — هزینه جانبی در فاکتورها (پیش‌فرض فعال در صورت نبود کلید در لایسنس‌های قبلی)
 - `service_installments` — فروش اقساطی خدمات (پیش‌فرض فعال در صورت نبود کلید در لایسنس‌های قبلی)
 
-**Backward Compatibility Policy:** Omitted granular sub-feature keys in legacy/full `.daqlic` licenses automatically inherit their parent tab's authorization (`True` when the parent tab is enabled or all 10 core tabs are enabled; `print_invoices`, `backup_export`, `customers`, `installments`, `charts_analytics`, `word_export`, `proforma_invoices`, `supplier_installments`, `incidental_costs`, and `service_installments` default to `True` when omitted so legacy `.daqlic` files issued for v4.9.x/v5.0.0/v5.0.1 retain all capabilities cleanly). Explicit `false` values always take precedence and deny access. Also during `readonly` grace period, database backups (`backup_export`), JSON/Excel exports, and viewing/printing remain active while mutating settings (`report_builder`, catalog structure, and transactions) are locked.
+**Backward Compatibility Policy:** Omitted granular sub-feature keys in legacy/full `.daqlic` licenses automatically inherit their parent tab's authorization (`True` when the parent tab is enabled or all 10 core tabs are enabled; `print_invoices`, `backup_export`, `customers`, `installments`, `charts_analytics`, `word_export`, `proforma_invoices`, `supplier_installments`, `incidental_costs`, and `service_installments` default to `True` when omitted so legacy `.daqlic` files issued for v4.9.x/v5.0.x/v5.1.x retain all capabilities cleanly). Explicit `false` values always take precedence and deny access. Also during `readonly` grace period, database backups (`backup_export`), JSON/Excel exports, and viewing/printing remain active while mutating settings (`report_builder`, catalog structure, and transactions) are locked.
 
 ### 1.4 Zero-Registry Clock-Rollback Guard
 Windows Registry (`winreg`) is completely absent from Daqiq. High-water-mark timestamps are authenticated with HMAC-SHA256 bound to `device_fingerprint` and stored redundantly across:

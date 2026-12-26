@@ -510,7 +510,7 @@ def test_troubleshooter_isolation_backup_protection_and_db_prompt(tmp_path):
         json.dumps(
             {
                 "db_path": str(active_db),
-                "backup_dir": str(db_dir),
+                "backup_dir": str(db_dir / "ManualBackups"),
                 "auto_backup_dir": str(custom_bk_dir),
                 "databases": {str(active_db).lower(): {"auto_backup_dir": str(custom_bk_dir)}},
             }
@@ -544,7 +544,9 @@ def test_troubleshooter_isolation_backup_protection_and_db_prompt(tmp_path):
     res_keep = execute_troubleshooting_reset(plan, delete_databases=False, process_lister=lambda: [])
     assert not res_keep.aborted_reason
     assert not cfg_file.exists()
-    assert not (local_app / "Daqiq" / "4.9.8" / "cache.bin").exists()
+    # Allowlist hardening (v5.1.6): known logs/cache removed, unknown subdirs preserved safely
+    assert not (local_app / "Daqiq" / "logs" / "daqiq_crash.log").exists()
+    assert (local_app / "Daqiq" / "4.9.8" / "cache.bin").is_file()
     assert active_db.is_file()
     assert manual_bk_in_db_dir.is_file()
     assert auto_bk_default.is_file()
@@ -572,7 +574,7 @@ def test_troubleshooter_isolation_backup_protection_and_db_prompt(tmp_path):
 def test_v499_version_ci_and_config_alignment():
     """Verify live version consistency and CI dual-exe + Node 24 pipeline alignment."""
     live_ver = Path("VERSION").read_text(encoding="utf-8").strip()
-    assert live_ver in ("4.9.9", "4.9.10", "4.10.0", "5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert live_ver == "5.1.6"
     assert db_mod.get_live_app_version() == live_ver
 
     ci_yml = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")

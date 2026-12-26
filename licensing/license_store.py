@@ -6,6 +6,9 @@ multi-location HMAC clock-state mirroring (LocalAppData + Registry HKCU + AppDat
 and tamper-evident offline clock-rollback protection.
 """
 
+import base64
+import ctypes
+from ctypes import wintypes
 import datetime
 import hashlib
 import hmac
@@ -25,8 +28,11 @@ DEFAULT_CLOCK_TOLERANCE_SECONDS = 86400  # 24 hours allowable clock skew toleran
 CLOCK_STATE_FILENAME = "clock_state.json"
 PRIMARY_CLOCK_FILE = ".clock_state.dat"
 RUNTIME_ANCHOR_FILE = ".runtime_anchor.dat"
+CLOCK_SECRET_FILENAME = ".clock_seal.dpapi"
 LICENSE_FILENAME = "license.daqlic"
+# Legacy V2/V3 HMAC constant retained read-only to upgrade pre-5.1.6 anchors without invalidation.
 HMAC_SECRET_CONSTANT = b"DAQIQ-CLOCK-GUARD-V2-SECRET-93810482"
+_CLOCK_DPAPI_ENTROPY = b"DAQIQ-CLOCK-SEAL-V4-ENTROPY"
 
 
 def get_per_user_dir() -> str:
@@ -59,10 +65,112 @@ def get_roaming_appdata_dir() -> str:
     return os.path.normpath(path)
 
 
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [
+        ("cbData", wintypes.DWORD),
+        ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
+    ]
+
+
+def _dpapi_protect(raw_secret: bytes, entropy: bytes = _CLOCK_DPAPI_ENTROPY) -> Optional[bytes]:
+    """Protect bytes using Windows DPAPI CryptProtectData (fail closed -> None on failure)."""
+    if sys.platform != "win32" or not hasattr(ctypes, "windll"):
+        return None
+    try:
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+        protect_fn = ctypes.WINFUNCTYPE(
+            wintypes.BOOL,
+            ctypes.c_void_p,
+            wintypes.LPCWSTR,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        )(("CryptProtectData", crypt32))
+        local_free_fn = ctypes.WINFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(("LocalFree", kernel32))
+        in_buf = ctypes.create_string_buffer(raw_secret, len(raw_secret))
+        ent_buf = ctypes.create_string_buffer(entropy, len(entropy))
+        blob_in = _DATA_BLOB(len(raw_secret), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_ubyte)))
+        blob_ent = _DATA_BLOB(len(entropy), ctypes.cast(ent_buf, ctypes.POINTER(ctypes.c_ubyte)))
+        blob_out = _DATA_BLOB()
+        ok = protect_fn(
+            ctypes.byref(blob_in),
+            "DaqiqClockSealV4",
+            ctypes.byref(blob_ent),
+            None,
+            None,
+            0x01,  # CRYPTPROTECT_UI_FORBIDDEN
+            ctypes.byref(blob_out),
+        )
+        if not ok:
+            return None
+        try:
+            return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        finally:
+            if blob_out.pbData:
+                local_free_fn(blob_out.pbData)
+    except Exception:
+        return None
+
+
+def _dpapi_unprotect(cipher_blob: bytes, entropy: bytes = _CLOCK_DPAPI_ENTROPY) -> Optional[bytes]:
+    """Unprotect bytes sealed with Windows DPAPI CryptUnprotectData."""
+    if sys.platform != "win32" or not hasattr(ctypes, "windll") or not cipher_blob:
+        return None
+    try:
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+        unprotect_fn = ctypes.WINFUNCTYPE(
+            wintypes.BOOL,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        )(("CryptUnprotectData", crypt32))
+        local_free_fn = ctypes.WINFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(("LocalFree", kernel32))
+        in_buf = ctypes.create_string_buffer(cipher_blob, len(cipher_blob))
+        ent_buf = ctypes.create_string_buffer(entropy, len(entropy))
+        blob_in = _DATA_BLOB(len(cipher_blob), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_ubyte)))
+        blob_ent = _DATA_BLOB(len(entropy), ctypes.cast(ent_buf, ctypes.POINTER(ctypes.c_ubyte)))
+        blob_out = _DATA_BLOB()
+        ok = unprotect_fn(
+            ctypes.byref(blob_in),
+            None,
+            ctypes.byref(blob_ent),
+            None,
+            None,
+            0x01,
+            ctypes.byref(blob_out),
+        )
+        if not ok:
+            return None
+        try:
+            return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        finally:
+            if blob_out.pbData:
+                local_free_fn(blob_out.pbData)
+    except Exception:
+        return None
+
+
 def _compute_clock_hmac(last_seen_iso: str, device_fingerprint: str) -> str:
-    """Compute HMAC-SHA256 binding the high water mark to the device fingerprint."""
+    """Verify legacy V2/V3 HMAC-SHA256 high-water mark."""
     key = hashlib.sha256(HMAC_SECRET_CONSTANT + device_fingerprint.encode("utf-8")).digest()
     msg = f"CLOCK-V2|{last_seen_iso}|{device_fingerprint}".encode("utf-8")
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def _compute_clock_hmac_v4(last_seen_iso: str, device_fingerprint: str, secret_key: bytes) -> str:
+    """Compute DPAPI-bound V4 HMAC-SHA256 for monotonic clock anchors."""
+    key = hashlib.sha256(
+        b"DAQIQ-CLOCK-V4|" + bytes(secret_key) + b"|" + device_fingerprint.encode("utf-8")
+    ).digest()
+    msg = f"CLOCK-V4|{last_seen_iso}|{device_fingerprint}".encode("utf-8")
     return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
@@ -199,6 +307,60 @@ class LicenseStore:
         except (PermissionError, OSError):
             return False
 
+    def _get_or_create_clock_secret(self, *, create: bool = True) -> Optional[bytes]:
+        """Load DPAPI-sealed local clock HMAC secret (creating it atomically if absent)."""
+        for d in self._get_read_dirs():
+            if not d:
+                continue
+            target = os.path.join(d, CLOCK_SECRET_FILENAME)
+            if not os.path.isfile(target):
+                continue
+            try:
+                with open(target, "r", encoding="utf-8") as sf:
+                    raw_txt = sf.read().strip()
+                if raw_txt.startswith("V4DPAPI:"):
+                    blob = base64.b64decode(raw_txt[len("V4DPAPI:"):].encode("ascii"))
+                    secret = _dpapi_unprotect(blob)
+                    if secret and len(secret) >= 32:
+                        return secret
+                elif sys.platform != "win32" and raw_txt.startswith("V4POSIX:"):
+                    secret = base64.b64decode(raw_txt[len("V4POSIX:"):].encode("ascii"))
+                    if secret and len(secret) >= 32:
+                        return secret
+            except Exception:
+                continue
+
+        if not create:
+            return None
+
+        new_secret = os.urandom(32)
+        if sys.platform == "win32":
+            sealed = _dpapi_protect(new_secret)
+            if not sealed:
+                return None
+            payload_bytes = b"V4DPAPI:" + base64.b64encode(sealed)
+        else:
+            payload_bytes = b"V4POSIX:" + base64.b64encode(new_secret)
+
+        wrote_any = False
+        for d in (self.user_dir, self.roaming_dir, self.machine_dir):
+            if not d:
+                continue
+            # Never clobber an existing unreadable secret on shared machine_dir (e.g. another Windows user).
+            if d == self.machine_dir and os.path.isfile(os.path.join(d, CLOCK_SECRET_FILENAME)):
+                continue
+            try:
+                written_path = self._atomic_write_bytes(d, CLOCK_SECRET_FILENAME, payload_bytes)
+                if sys.platform != "win32":
+                    try:
+                        os.chmod(written_path, 0o600)
+                    except OSError:
+                        pass
+                wrote_any = True
+            except (PermissionError, OSError):
+                continue
+        return new_secret if wrote_any else None
+
     def check_and_update_clock_state(
         self,
         device_fingerprint: str,
@@ -208,15 +370,17 @@ class LicenseStore:
     ) -> datetime.datetime:
         """Verify high-water mark across multi-location redundant filesystem anchors.
 
-        Zero registry calls: uses HMAC-SHA256 authenticated High-Water-Mark anchors across
-        at least two independent user-writable non-DB filesystem locations.
-        Returns the monotonic high-water mark UTC datetime (max of now_utc and verified anchors).
-        Perpetual licenses are immune to clock-rollback errors.
+        Uses DPAPI-sealed HMAC-SHA256 V4 High-Water-Mark anchors across independent locations,
+        seamlessly accepting and upgrading valid legacy V2/V3 anchors without breaking offline licenses.
         """
         if now_utc is None:
             now_utc = datetime.datetime.now(datetime.timezone.utc)
         elif now_utc.tzinfo is None:
             now_utc = now_utc.replace(tzinfo=datetime.timezone.utc)
+        else:
+            now_utc = now_utc.astimezone(datetime.timezone.utc)
+
+        clock_secret = self._get_or_create_clock_secret(create=False)
 
         # 1. Read and authenticate all redundant filesystem anchors
         anchor_files = [PRIMARY_CLOCK_FILE, RUNTIME_ANCHOR_FILE, CLOCK_STATE_FILENAME]
@@ -234,9 +398,17 @@ class LicenseStore:
                         if isinstance(data, dict):
                             s_iso = data.get("last_seen_utc")
                             s_hmac = data.get("hmac_tag")
+                            ver = int(data.get("version") or 2)
                             if s_iso and s_hmac:
-                                expected_hmac = _compute_clock_hmac(s_iso, device_fingerprint)
-                                if hmac.compare_digest(s_hmac, expected_hmac):
+                                tag_ok = False
+                                if ver >= 4:
+                                    if clock_secret is not None:
+                                        expected_v4 = _compute_clock_hmac_v4(s_iso, device_fingerprint, clock_secret)
+                                        tag_ok = hmac.compare_digest(s_hmac, expected_v4)
+                                else:
+                                    expected_v2 = _compute_clock_hmac(s_iso, device_fingerprint)
+                                    tag_ok = hmac.compare_digest(s_hmac, expected_v2)
+                                if tag_ok:
                                     clean_iso = s_iso.strip()
                                     if clean_iso.endswith("Z"):
                                         clean_iso = clean_iso[:-1] + "+00:00"
@@ -259,15 +431,19 @@ class LicenseStore:
                     f"عقب کشیدن ساعت سیستم تشخیص داده شد (اختلاف {diff} ثانیه). لطفاً ساعت و تاریخ ویندوز را همگام‌سازی نمایید."
                 )
 
-        # Update high-water mark
+        # Update high-water mark and seal with V4 DPAPI HMAC
         new_high = now_utc
         if last_seen is not None and last_seen > now_utc:
             new_high = last_seen
 
+        write_secret = clock_secret or self._get_or_create_clock_secret(create=True)
+        if write_secret is None:
+            raise StorageError("امکان محافظت امن از لنگر زمانی (DPAPI) در این سیستم فراهم نشد.")
+
         new_iso = new_high.strftime("%Y-%m-%dT%H:%M:%SZ")
-        new_hmac = _compute_clock_hmac(new_iso, device_fingerprint)
+        new_hmac = _compute_clock_hmac_v4(new_iso, device_fingerprint, write_secret)
         state_dict = {
-            "version": 3,
+            "version": 4,
             "last_seen_utc": new_iso,
             "hmac_tag": new_hmac,
         }

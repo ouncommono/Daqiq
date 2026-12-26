@@ -122,7 +122,7 @@ def test_colleague_inventory_export_honors_selected_columns(manager, tmp_path):
     workbook = load_workbook(output_path, read_only=True)
     worksheet = workbook["موجودی همکار"]
     assert [cell.value for cell in worksheet[2]] == [
-        "کد کالا", "قیمت فروش (پیشنهادی)"
+        "کد کالا", "قیمت فروش پیشنهادی (تومان)"
     ]
     assert [cell.value for cell in worksheet[3]] == ["P-EXPORT", 175]
     workbook.close()
@@ -194,7 +194,7 @@ def test_purchase_batch_crud_is_atomic_and_foreign_key_safe(manager):
     assert updated["unit_purchase_price"] == 120
     assert updated["extra_cost_total"] == 40
     assert updated["paid_amount"] == 80
-    assert updated["settlement_status"] == "تسویه جزئی"
+    assert updated["settlement_status"] == "تسویه ناقص"
     assert json.loads(updated["colors_json"]) == ["سفید"]
     with manager.get_connection() as conn:
         payment_amount = conn.execute(
@@ -339,7 +339,7 @@ def test_v3_schema_initialization_is_idempotent_and_keeps_upgrade_column_order(m
         "added_cost_unit", "upgrade_date", "serial_number", "manual_part_description",
         "old_specs", "new_specs", "notes", "created_at", "updated_at", "row_version",
     ]
-    assert version == 484
+    assert version == 516
 
 
 def test_upgrade_backend_rejects_unconfirmed_insufficient_inventory(manager):
@@ -722,36 +722,45 @@ def test_automatic_backup_rotation_keeps_legacy_manual_backup_separate(manager, 
     assert len(list((tmp_path / "Backups").glob("shop_*.db"))) == 1
 
 def test_automatic_backup_keeps_exactly_latest_configured_count(manager, tmp_path, monkeypatch):
-    class FakeTimestamp:
-        def __init__(self, value):
-            self.value = value
+    import datetime as _dt
 
-        def strftime(self, format_string):
-            minutes, seconds = divmod(self.value, 60)
-            if format_string == "%Y%m%d_%H%M%S":
-                return f"14050810_00{minutes:02d}{seconds:02d}"
-            if format_string == "%Y/%m/%d %H:%M:%S":
-                return f"1405/08/10 00:{minutes:02d}:{seconds:02d}"
-            raise AssertionError(f"Unexpected format: {format_string}")
-
-    class FakeJalaliDateTime:
+    class FakeClock:
         counter = 0
 
         @classmethod
-        def now(cls):
+        def now_utc(cls, use_ntp_offset: bool = True):
             cls.counter += 1
-            return FakeTimestamp(cls.counter)
+            return _dt.datetime(2026, 11, 1, 0, 0, cls.counter, tzinfo=_dt.timezone.utc)
 
-    monkeypatch.setattr(database_module.jdatetime, "datetime", FakeJalaliDateTime)
+    monkeypatch.setattr(database_module.datetime_format, "now_utc", FakeClock.now_utc)
     manager.cfg["auto_backup_retention_count"] = 10
     created = [manager.create_backup(automatic=True) for _ in range(12)]
 
-    remaining = sorted((tmp_path / "Backups").glob("shop_*.db"), key=lambda p: p.stat().st_mtime_ns)
+    remaining = manager._automatic_backup_entries(str(tmp_path / "Backups"), "shop")
+    remaining_paths = [entry[2] for entry in remaining]
 
-    assert len(remaining) == 10
-    assert {str(path) for path in remaining} == set(created[-10:])
+    assert len(remaining_paths) == 10
+    assert set(remaining_paths) == set(created[-10:])
     assert not os.path.exists(created[0])
     assert not os.path.exists(created[1])
+
+    # Also verify same-second numeric suffix ordering keeps newest 10 (no lexicographic _10 < _02 bug)
+    same_ts = _dt.datetime(2026, 11, 2, 12, 0, 0, tzinfo=_dt.timezone.utc)
+    same_dir = tmp_path / "BackupsSameSec"
+    same_dir.mkdir(parents=True, exist_ok=True)
+    manager.set_automatic_backup_directory(str(same_dir))
+    manager.set_db_config("auto_backup_retention_count", 20)
+    monkeypatch.setattr(database_module.datetime_format, "now_utc", lambda use_ntp_offset=True: same_ts)
+    created_same = [manager.create_backup(automatic=True) for _ in range(12)]
+    for p in created_same:
+        os.utime(p, (1762084800, 1762084800))
+    manager.set_db_config("auto_backup_retention_count", 10)
+    manager._prune_automatic_backups(str(same_dir), "shop")
+    rem_same = [e[2] for e in manager._automatic_backup_entries(str(same_dir), "shop")]
+    assert len(rem_same) == 10
+    assert set(rem_same) == set(created_same[-10:])
+    assert not os.path.exists(created_same[0])
+    assert not os.path.exists(created_same[1])
 
 
 def test_last_automatic_backup_timestamp_is_tracked_per_database(tmp_path, monkeypatch):
@@ -963,10 +972,10 @@ def test_colleague_inventory_export_defaults_to_product_and_batch_codes(manager,
     worksheet = workbook.active
     headers = [cell.value for cell in worksheet[2]]
     row = [cell.value for cell in worksheet[3]]
-    assert headers[:2] == ["کد کالا", "شناسه فاکتور خرید"]
+    assert headers[:2] == ["کد کالا", "کد مرجع کالا"]
     assert "قیمت فروش پیشنهادی" not in headers
     assert "موجودی" not in headers
-    assert row[:2] == ["P-EXPORT-DEFAULT", "PINV-1001"]
+    assert row[:2] == ["P-EXPORT-DEFAULT", "C-EXPORT-DEFAULT"]
     workbook.close()
 
 
@@ -988,11 +997,11 @@ def test_service_update_recalculates_net_profit_from_received_amount(manager):
             "SELECT id, net_profit FROM service_records WHERE invoice_number=?",
             (invoice,),
         ).fetchone()
-        assert record["net_profit"] == 750
+        assert record["net_profit"] == 900
         record_id = record["id"]
 
     manager.update_service_record(
-        record_id, None, "مشتری آزمون", 1200, 100, 1100, "", "تسویه‌شده"
+        record_id, None, "مشتری آزمون", 1200, 100, 1100, "", "تسویه شده"
     )
     with manager.get_connection() as conn:
         record = conn.execute(
@@ -1000,10 +1009,10 @@ def test_service_update_recalculates_net_profit_from_received_amount(manager):
             "FROM service_records WHERE id=?",
             (record_id,),
         ).fetchone()
-    assert record["net_profit"] == 1000
+    assert record["net_profit"] == 1100
     assert database_module.service_financial_breakdown(
         record["service_fee"], record["paid_amount"], record["settlement_status"]
-    ) == (-100, 0)
+    ) == (0, 100)
 
 def test_fresh_schema_has_v3_physical_column_order_and_metadata(manager):
     expected_columns = {
@@ -1051,7 +1060,7 @@ def test_fresh_schema_has_v3_physical_column_order_and_metadata(manager):
             "settlement_status", "service_datetime", "description", "created_at",
             "updated_at", "row_version",
             "settlement_subtype", "check_due_date", "check_status", "customer_phone",
-            "customer_id", "payment_type", "extra_cost_share",
+            "customer_id", "payment_type", "extra_cost_share", "qty", "unit_service_fee",
         ],
     }
     with manager.get_connection() as conn:
@@ -1061,14 +1070,14 @@ def test_fresh_schema_has_v3_physical_column_order_and_metadata(manager):
                 for row in conn.execute(f"PRAGMA table_info({table_name})").fetchall()
             ]
             assert columns == expected, table_name
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 484
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 516
         product_indexes = {
             row["name"] for row in conn.execute("PRAGMA index_list(products)")
         }
         assert "idx_products_taxonomy" in product_indexes
         metadata = dict(conn.execute("SELECT key, value FROM settings").fetchall())
-        assert metadata["app_version"] == "4.8.4"
-        assert metadata["schema_version"] == "484"
+        assert metadata["app_version"] == "5.1.6"
+        assert metadata["schema_version"] == "516"
 
 
 def test_v3_schema_creates_normalized_access_scope_tables(manager):
@@ -1089,7 +1098,7 @@ def test_v3_schema_creates_normalized_access_scope_tables(manager):
             ).fetchall()
         ]
         assert scope_columns == ["access_level_name", "mode"]
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 484
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 516
 
 
 def test_v3_rejects_pre_v3_database_without_attempting_migration(tmp_path, monkeypatch):
@@ -1103,7 +1112,7 @@ def test_v3_rejects_pre_v3_database_without_attempting_migration(tmp_path, monke
     finally:
         conn.close()
 
-    with pytest.raises(RuntimeError, match="نسخه 4.8.4"):
+    with pytest.raises(RuntimeError, match="نسخه 5.1.6"):
         DatabaseManager(str(legacy_path))
 
 
@@ -1323,7 +1332,7 @@ def test_v330_greenfield_schema_contracts_and_stock_balance_constraints(manager)
             "settlement_status", "service_datetime", "description", "created_at",
             "updated_at", "row_version",
             "settlement_subtype", "check_due_date", "check_status", "customer_phone",
-            "customer_id", "payment_type", "extra_cost_share",
+            "customer_id", "payment_type", "extra_cost_share", "qty", "unit_service_fee",
         ],
         "payments": [
             "id", "ref_type", "ref_id", "amount", "payment_date",
@@ -1361,7 +1370,7 @@ def test_v330_greenfield_schema_contracts_and_stock_balance_constraints(manager)
 
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 484
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 516
 
         # A stock row cannot represent a quantity that disagrees with its
         # initial, sold and supplier-returned aggregates.

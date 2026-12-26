@@ -145,7 +145,8 @@ def test_scenario2_service_and_taxonomy_deletion_immutability(qapp, tmp_path, mo
         srv_rec_id = row["id"]
         assert row["service_id"] == srv_cat_id
         assert row["service_fee"] == 250000
-        assert row["side_cost"] == 50000
+        assert row["extra_cost_share"] == 50000
+        assert row["side_cost"] == 0
         assert row["net_profit"] == 200000
 
     # 4. Delete the service catalog tariff
@@ -163,7 +164,8 @@ def test_scenario2_service_and_taxonomy_deletion_immutability(qapp, tmp_path, mo
         assert rec_row["service_name"] == "نصب ویندوز ۱۱ و درایورها"  # Historical snapshot preserved!
         assert rec_row["service_type"] == "سخت‌افزاری"
         assert rec_row["service_fee"] == 250000
-        assert rec_row["side_cost"] == 50000
+        assert rec_row["extra_cost_share"] == 50000
+        assert rec_row["side_cost"] == 0
         assert rec_row["net_profit"] == 200000
         assert rec_row["customer_name"] == "علی عباسی"
 
@@ -277,7 +279,8 @@ def test_scenario3_specs_db_key_and_persian_ui_mapping(qapp, tmp_path):
         assert specs_data["Specs"] == "DDR5 64GB RGB"
 
     # 3. Formatters test in MainWindow
-    win = MainWindow(db, active_employee={"id": 1, "name": "مدیر سیستم", "role": "مدیر", "permissions": "مدیر سیستم (دسترسی کامل)"})
+    admin_id = db.add_employee("مدیر سیستم", "مدیر", "", "", "دسترسی کامل (مدیر کل)")
+    win = MainWindow(db, active_employee={"id": admin_id, "name": "مدیر سیستم", "role": "مدیر", "permissions": "دسترسی کامل (مدیر کل)"})
     display_str = win._format_specs_for_display({"Specs": "Core i7 14700K"})
     assert "مشخصات: Core i7 14700K" in display_str
     assert "Specs:" not in display_str
@@ -302,11 +305,11 @@ def test_scenario4_active_user_auto_selection_across_operators(qapp, tmp_path):
     db = create_and_initialize_database(db_path)
 
     # Create 2 employees
-    emp1_id = db.add_employee("علی رضایی", "مدیر", "09121111111", "pass1", "مدیر سیستم (دسترسی کامل)")
-    emp2_id = db.add_employee("سارا محمدی", "فروشنده", "09122222222", "pass2", "مدیر سیستم (دسترسی کامل)")
+    emp1_id = db.add_employee("علی رضایی", "مدیر", "09121111111", "pass1", "دسترسی کامل (مدیر کل)")
+    emp2_id = db.add_employee("سارا محمدی", "فروشنده", "09122222222", "pass2", "دسترسی کامل (مدیر کل)")
 
-    emp1 = {"id": emp1_id, "name": "علی رضایی", "role": "مدیر", "permissions": "مدیر سیستم (دسترسی کامل)"}
-    emp2 = {"id": emp2_id, "name": "سارا محمدی", "role": "فروشنده", "permissions": "مدیر سیستم (دسترسی کامل)"}
+    emp1 = {"id": emp1_id, "name": "علی رضایی", "role": "مدیر", "permissions": "دسترسی کامل (مدیر کل)"}
+    emp2 = {"id": emp2_id, "name": "سارا محمدی", "role": "فروشنده", "permissions": "دسترسی کامل (مدیر کل)"}
 
     # 1. Initialize MainWindow with emp1
     win = MainWindow(db, active_employee=emp1)
@@ -357,8 +360,8 @@ def test_scenario5_zero_asterisks_and_uniform_placeholders(qapp, tmp_path):
     """
     db_path = str(tmp_path / "Daqiq.db")
     db = create_and_initialize_database(db_path)
-    emp_id = db.add_employee("مدیر ارشد", "مدیر", "09120000000", "admin", "مدیر سیستم (دسترسی کامل)")
-    win = MainWindow(db, active_employee={"id": emp_id, "name": "مدیر ارشد", "role": "مدیر", "permissions": "مدیر سیستم (دسترسی کامل)"})
+    emp_id = db.add_employee("مدیر ارشد", "مدیر", "09120000000", "admin", "دسترسی کامل (مدیر کل)")
+    win = MainWindow(db, active_employee={"id": emp_id, "name": "مدیر ارشد", "role": "مدیر", "permissions": "دسترسی کامل (مدیر کل)"})
 
     # 1. Scan widget tree for mandatory asterisk (*) in labels
     asterisk_labels = []
@@ -405,15 +408,15 @@ def test_scenario6_schema_v482_and_full_workflow_regression(qapp, tmp_path):
     - All tables, columns, indexes valid.
     - End-to-end store workflow: purchase batch -> sell items -> upgrade batch -> service invoice -> reports.
     """
-    assert APP_VERSION == "4.8.4"
-    assert SCHEMA_VERSION == 484
+    assert APP_VERSION == "5.1.6"
+    assert SCHEMA_VERSION == 516
 
     db_path = str(tmp_path / "Daqiq.db")
     db = create_and_initialize_database(db_path)
 
     with db.get_connection() as conn:
         validate_schema_column_order(conn)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 484
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 516
 
     # Add Employee
     emp_id = db.add_employee("صندوق‌دار اصلی", "فروشنده", "09123456789", "pass123", "مدیر سیستم (دسترسی کامل)")
@@ -556,5 +559,6 @@ def test_scenario6_schema_v482_and_full_workflow_regression(qapp, tmp_path):
     with db.get_connection() as conn:
         srv_row = conn.execute("SELECT * FROM service_records WHERE invoice_number=?", (srv_inv,)).fetchone()
         assert srv_row["service_fee"] == 150000
-        assert srv_row["side_cost"] == 20000
+        assert srv_row["extra_cost_share"] == 20000
+        assert srv_row["side_cost"] == 0
         assert srv_row["net_profit"] == 130000

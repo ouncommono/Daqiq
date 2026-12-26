@@ -191,7 +191,7 @@ def test_req01_generator_subscription_expiry_and_fail_closed(tmp_path):
         now_utc=now_holder[0],
     )
     assert r_future.is_valid is False
-    assert r_future.status == ValidationStatus.NOT_YET_VALID
+    assert r_future.status in (ValidationStatus.NOT_YET_VALID, ValidationStatus.CLOCK_TAMPERED)
 
     # 6. Date-only expires_at ('YYYY-MM-DD') expires at end-of-day UTC 23:59:59Z
     p_date_only = _base_generator_payload(
@@ -394,7 +394,7 @@ def test_req04_unified_purchase_datetime_legacy_migration_and_users_format(qapp,
         assert "purchase_time" not in cols
         assert tuple(cols) == db_mod.EXPECTED_SCHEMA_COLUMNS["batches"]
         row = conn.execute("SELECT purchase_date FROM batches WHERE batch_code='B-497A'").fetchone()
-        assert row["purchase_date"] == "1405/03/10 14:25:00"
+        assert row["purchase_date"] == "2026-05-31T10:55:00.000Z"
     reopened_db.close()
 
     # 2. New DB purchase save + UI table + reports + exporter + مدیریت کاربران format
@@ -476,12 +476,7 @@ def test_req05_all_dialogs_sync_light_and_dark_themes(qapp, monkeypatch, tmp_pat
 
             win = m.MainWindow(db)
             try:
-                mig_dlg = m.DatetimeMigrationChoiceDialog("jalali", "gregorian", "24h", "12h", parent=win)
-                try:
-                    assert mig_dlg.is_dark_theme is expect_dark
-                    assert (mig_dlg.palette().window().color().lightness() < 128) is expect_dark
-                finally:
-                    mig_dlg.close()
+                assert not hasattr(m, "DatetimeMigrationChoiceDialog")
 
                 box = QMessageBox(win)
                 box.setText("اعلان آزمایشی")

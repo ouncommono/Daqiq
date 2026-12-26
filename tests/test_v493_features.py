@@ -171,43 +171,10 @@ def test_database_datetime_migration_with_backup(tmp_path):
     assert db.get_setting("calendar_format", "jalali") == "jalali"
     assert db.get_setting("time_format", "24h") == "24h"
 
-    # Migrate to Gregorian / 12h
-    res = dtf.migrate_database_datetime(db, target_cal="gregorian", target_time_fmt="12h", create_backup=True)
-    assert res["status"] == "success"
-    assert res["total_updated"] > 0
-    assert res["backup_path"] is not None
-    assert os.path.isfile(res["backup_path"])
-
-    # Verify settings updated
-    assert db.get_setting("calendar_format") == "gregorian"
-    assert db.get_setting("time_format") == "12h"
-
-    # Verify table fields converted
-    with db.get_connection() as conn:
-        b_row = conn.execute("SELECT purchase_date, created_at FROM batches WHERE batch_code='B-1'").fetchone()
-        assert b_row["purchase_date"] == "2024/08/10"
-        assert b_row["created_at"] == "1403/05/20 10:15:00"  # System audit timestamps stay protected
-
-        s_row = conn.execute("SELECT sale_datetime, warranty_start, warranty_end FROM sales WHERE invoice_number='INV-101'").fetchone()
-        assert s_row["sale_datetime"] == "2024/08/10 02:30:00 PM"
-        assert s_row["warranty_start"] == "2024/08/10"
-        assert s_row["warranty_end"] == "2025/08/11"
-
-        p_row = conn.execute("SELECT payment_date FROM payments WHERE id=1").fetchone()
-        assert p_row["payment_date"] == "2024/08/10"
-
-        a_row = conn.execute("SELECT action_time FROM audit_logs WHERE id=1").fetchone()
-        assert a_row["action_time"] == "2024/08/10 02:40:00 PM"
-
-    # Migrate back to Jalali / 24h (lossless roundtrip)
-    res_back = dtf.migrate_database_datetime(db, target_cal="jalali", target_time_fmt="24h", create_backup=False)
-    assert res_back["status"] == "success"
-    assert db.get_setting("calendar_format") == "jalali"
-    assert db.get_setting("time_format") == "24h"
-
-    with db.get_connection() as conn:
-        b_back = conn.execute("SELECT purchase_date FROM batches WHERE batch_code='B-1'").fetchone()
-        assert b_back["purchase_date"] == "1403/05/20"
+    # Display-driven migrate_database_datetime removed in v5.1.6; canonical UTC/Gregorian values stay immutable
+    assert not hasattr(dtf, "migrate_database_datetime")
+    assert dtf.to_canonical_gregorian_date("1403/05/20") == "2024-08-10"
+    db.close()
 
 
 # ---------------------------------------------------------------------------
@@ -215,23 +182,9 @@ def test_database_datetime_migration_with_backup(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_migration_dialog_choices(qapp):
-    """Verify DatetimeMigrationChoiceDialog returns correct choice codes for all 3 buttons."""
-    from main import DatetimeMigrationChoiceDialog
-
-    # Button 1: Migrate all
-    dlg1 = DatetimeMigrationChoiceDialog("jalali", "gregorian", "24h", "12h")
-    dlg1._choose_all()
-    assert dlg1.choice == DatetimeMigrationChoiceDialog.MIGRATE_ALL
-
-    # Button 2: New only
-    dlg2 = DatetimeMigrationChoiceDialog("jalali", "gregorian", "24h", "12h")
-    dlg2._choose_new()
-    assert dlg2.choice == DatetimeMigrationChoiceDialog.APPLY_NEW_ONLY
-
-    # Button 3: Cancel
-    dlg3 = DatetimeMigrationChoiceDialog("jalali", "gregorian", "24h", "12h")
-    dlg3._choose_cancel()
-    assert dlg3.choice == DatetimeMigrationChoiceDialog.CANCEL
+    """Prompt 6.2: Legacy DatetimeMigrationChoiceDialog removed in v5.1.6; replaced by 3-way display-scope prompt."""
+    import main as main_mod
+    assert not hasattr(main_mod, "DatetimeMigrationChoiceDialog")
 
 
 # ---------------------------------------------------------------------------

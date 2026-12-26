@@ -132,11 +132,11 @@ def test_req00_and_req02_schema_version_app_config_and_scale_indexes(tmp_path, m
     cfg_file = tmp_path / "app_config.json"
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(cfg_file))
 
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("4.9.10", "4.10.0", "5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() == "5.1.6"
     assert db_mod.get_live_app_version() == Path("VERSION").read_text(encoding="utf-8").strip()
     assert main_mod.APP_VERSION == Path("VERSION").read_text(encoding="utf-8").strip()
     assert CONFIG_SCHEMA_VERSION == 2
-    assert SCHEMA_VERSION == 484
+    assert SCHEMA_VERSION == 516
 
     cfg_file.write_text('{"app_version": "4.9.9", "schema_version": 484, "theme": "dark"}', encoding="utf-8")
     loaded = db_mod.load_app_config()
@@ -149,7 +149,7 @@ def test_req00_and_req02_schema_version_app_config_and_scale_indexes(tmp_path, m
     db_path = tmp_path / "scale_idx.db"
     db = DatabaseManager(str(db_path))
     with db.get_connection() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 484
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 516
         idx_names = {
             r["name"]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
@@ -224,7 +224,7 @@ def test_req01_print_and_backup_subfeatures_backward_compat_and_docs(tmp_path):
     assert svc2.is_feature_enabled("backup_export") is False
 
     doc = Path("docs/LICENSE_PROTOCOL_V1.md").read_text(encoding="utf-8")
-    assert ("v4.9.10" in doc or "v4.10.0" in doc or "v5.0.1" in doc)
+    assert ("v5.1.6" in doc or "v4.9.10" in doc or "v4.10.0" in doc or "v5.0.1" in doc)
     assert "print_invoices" in doc
     assert "backup_export" in doc
 
@@ -342,7 +342,9 @@ def test_req04_print_buttons_a4_a5_bw_pdf_and_zero_cost_leakage(qapp, tmp_path, 
         assert "رسید ارتقای کالا" in upg_html
 
         rep_html = build_structured_table_report_html("کالاها", ["کد", "مدل"], [["P-PRN1", "ROG Strix"]])
-        assert "گزارش چاپی کالاها" in rep_html and "ROG Strix" in rep_html
+        import re as _re
+        rep_plain = _re.sub(r"<[^>]+>", "", rep_html)
+        assert "گزارش چاپی کالاها" in rep_html and "ROG Strix" in rep_plain and "<bdo dir='ltr'" in rep_html
     finally:
         win.close()
 

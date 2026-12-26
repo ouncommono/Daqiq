@@ -26,6 +26,7 @@ LICENSE_AND_ANCHOR_FILES = (
     "license.daqlic",
     ".clock_state.dat",
     ".runtime_anchor.dat",
+    ".clock_seal.dpapi",
     "clock_state.json",
     "secure_vault.dat",
 )
@@ -303,8 +304,7 @@ def _collect_protected_and_db_paths(
         if bk_dir:
             bk_path = Path(os.path.abspath(str(bk_dir)))
             candidate_db_parents.add(bk_path)
-            if bk_path.name.lower() == "backups":
-                _add_protected_dir(bk_path)
+            _add_protected_dir(bk_path)
 
     # Also protect any <parent>/Backups and scan backup files inside candidate parents
     for parent in list(candidate_db_parents):
@@ -404,7 +404,7 @@ def discover_troubleshooting_targets(
                     _append_unique(license_paths, child)
                 elif low in ("logs", "cache", "qtwebengine", "qmlcache", "tmp", "qt"):
                     _append_unique(runtime_paths, child)
-                else:
+                elif low in ("shadercache", "fontconfig", "qml", "webengine", "crash_dumps", "nuitka") or low.endswith((".log", ".tmp", ".cache")):
                     _append_unique(cache_paths, child)
         except OSError:
             pass
@@ -424,7 +424,18 @@ def discover_troubleshooting_targets(
                 _append_unique(runtime_paths, cand)
 
     if program_daqiq.is_dir():
-        _append_unique(license_paths, program_daqiq)
+        for sub_name in LEGACY_LICENSE_DIRS:
+            cand = program_daqiq / sub_name
+            if cand.exists():
+                _append_unique(license_paths, cand)
+        for fname in LICENSE_AND_ANCHOR_FILES:
+            cand = program_daqiq / fname
+            if cand.exists():
+                _append_unique(license_paths, cand)
+        for sub_name in ("logs", "cache", "tmp", "Qt"):
+            cand = program_daqiq / sub_name
+            if cand.exists():
+                _append_unique(runtime_paths, cand)
 
     if nuitka_root.is_dir():
         try:

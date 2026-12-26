@@ -100,17 +100,17 @@ class ReleaseV45Tests(unittest.TestCase):
     # ITEM 0: Greenfield Database Schema & Version 4.5.0 / 450
     # -------------------------------------------------------------------------
     def test_schema_and_app_version_v450(self):
-        """Item 0: Database version is 4.8.4 and schema_version is 484."""
-        self.assertEqual(APP_VERSION, "4.8.4")
-        self.assertIn(UI_APP_VERSION, ("4.8.4", "4.9.0", "4.9.1", "4.9.2", "4.9.3", "4.9.4", "4.9.5", "4.9.6", "4.9.7", "4.9.8", "4.9.9", "4.9.10", "4.10.0", "5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4"))
-        self.assertEqual(SCHEMA_VERSION, 484)
+        """Item 0: Database version is 5.1.6 and schema_version is 516."""
+        self.assertEqual(APP_VERSION, "5.1.6")
+        self.assertEqual(UI_APP_VERSION, "5.1.6")
+        self.assertEqual(SCHEMA_VERSION, 516)
         with self.db.get_connection() as conn:
             user_ver = conn.execute("PRAGMA user_version").fetchone()[0]
-            self.assertEqual(user_ver, 484)
+            self.assertEqual(user_ver, 516)
             app_ver = conn.execute("SELECT value FROM settings WHERE key='app_version'").fetchone()[0]
-            self.assertEqual(app_ver, "4.8.4")
+            self.assertEqual(app_ver, "5.1.6")
             schema_ver = conn.execute("SELECT value FROM settings WHERE key='schema_version'").fetchone()[0]
-            self.assertEqual(schema_ver, "484")
+            self.assertEqual(schema_ver, "516")
 
     def test_missing_default_taxonomy_returns_empty_dict(self):
         """Item 0: Missing default_taxonomy.json leaves taxonomy empty without fallback."""

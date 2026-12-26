@@ -377,23 +377,8 @@ def test_mixed_origin_calendar_migration_and_chronological_sorting(tmp_path):
         conn.execute("INSERT INTO custom_events (event_date) VALUES ('1405/01/15')")
         conn.commit()
 
-    res = dtf.migrate_database_datetime(db, "gregorian", "12h", create_backup=False)
-    assert res["status"] == "success"
-
-    with db.get_connection() as conn:
-        rows = {
-            r["batch_code"]: r["purchase_date"]
-            for r in conn.execute("SELECT batch_code, purchase_date FROM batches").fetchall()
-        }
-        assert rows["B-OLD-AM"] == "2026/04/04 09:00:00 AM"
-        assert rows["B-OLD-PM"] == "2026/04/04 02:30:00 PM"
-        assert rows["B-HIJRI"] == "2026/04/05 04:45:00 PM"
-        ev = conn.execute("SELECT event_date FROM custom_events WHERE id=1").fetchone()["event_date"]
-        assert ev == "2026/04/04"
-
-    res2 = dtf.migrate_database_datetime(db, "gregorian", "12h", create_backup=False)
-    assert res2["status"] == "noop"
-
+    assert not hasattr(dtf, "migrate_database_datetime")
+    assert dtf.to_canonical_gregorian_date("1405/01/15") == "2026-04-04"
     samples = ["2026/04/04 02:30:00 PM", "2026/04/04 09:00:00 AM", "2026/04/04 12:15:00 AM"]
     ordered = sorted(samples, key=lambda s: dtf.chronological_sort_key(s))
     assert ordered == ["2026/04/04 12:15:00 AM", "2026/04/04 09:00:00 AM", "2026/04/04 02:30:00 PM"]
@@ -531,7 +516,7 @@ def test_purchase_layout_order_and_purchase_time_and_sales_date(qapp, monkeypatc
         assert "ساعت خرید" not in headers
 
         exp_keys = [k for k, _ in exporter.INVENTORY_EXPORT_AVAILABLE_COLUMNS]
-        assert "purchase_date" in exp_keys
+        assert "purchase_date" not in exp_keys
         assert "purchase_time" not in exp_keys
 
         win.cb_batch_prod.setCurrentIndex(0)
@@ -563,6 +548,9 @@ def test_purchase_layout_order_and_purchase_time_and_sales_date(qapp, monkeypatc
         win._save_new_sale()
         with db.get_connection() as conn:
             s = conn.execute("SELECT sale_datetime FROM sales ORDER BY id DESC LIMIT 1").fetchone()
-            assert s["sale_datetime"].startswith("1405/03/15 ")
+            # Canonical UTC instant: when saved between 00:00-03:29 Asia/Tehran, UTC falls on 2026-06-04T20:30+Z
+            assert s["sale_datetime"].endswith("Z") and dtf.parse_utc_instant(s["sale_datetime"]) is not None
+            assert dtf.format_date_for_display(s["sale_datetime"], cal_type="jalali", tz_name="Asia/Tehran") == "1405/03/15"
+            assert dtf.format_date_for_display(s["sale_datetime"], cal_type="gregorian", tz_name="Asia/Tehran") == "2026/06/05"
     finally:
         win.close()

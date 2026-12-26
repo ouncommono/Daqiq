@@ -357,7 +357,12 @@ def test_v501_req06_purchase_installments_and_subtabs(tmp_path, monkeypatch, qap
         assert win.customers_subtabs.count() == 2
         assert win.employees_subtabs.count() == 2
         assert win.settings_subtabs.count() == 5
-        assert win.chk_batch_inst_first_paid.isChecked() is True
+        from utils_and_widgets import SettlementConfigDialog
+        dlg_inst = SettlementConfigDialog(db, total_amount=9_000_000, settlement_status="تسویه ناقص", settlement_subtype="تسویه اقساطی", first_installment_paid=True)
+        try:
+            assert dlg_inst.chk_first_paid.isChecked() is True
+        finally:
+            dlg_inst.close()
     finally:
         win.close()
         qapp.processEvents()
@@ -398,8 +403,8 @@ def test_v501_req07_req08_req09_req10_req11_req14_req15_ui_polish(tmp_path, monk
         s_headers = [win.tbl_sales.horizontalHeaderItem(c).text() for c in range(win.tbl_sales.columnCount())]
         assert b_headers[b_headers.index("کد کالا") + 1] == "شناسه فاکتور تأمین‌کننده"
         assert s_headers[s_headers.index("کد کالا") + 1] == "شناسه فاکتور تأمین‌کننده"
-        assert dict(INVENTORY_EXPORT_AVAILABLE_COLUMNS)["batch_code"] == "شناسه فاکتور خرید"
-        assert dict(INVENTORY_EXPORT_AVAILABLE_COLUMNS)["purchase_invoice"] == "شناسه فاکتور تأمین‌کننده"
+        assert dict(INVENTORY_EXPORT_AVAILABLE_COLUMNS)["batch_code"] == "کد مرجع کالا"
+        assert "purchase_invoice" not in dict(INVENTORY_EXPORT_AVAILABLE_COLUMNS)
 
         # REQ-09: Cursors, hover QSS, theme label حالت تاریک, autosize labels & tooltips
         assert ":hover" in win.styleSheet()
@@ -544,8 +549,10 @@ def test_v501_req13_print_pdf_docx_rtl_dates_and_brand_model(tmp_path, qapp):
         "qty": 2,
         "actual_unit_price": 30_000_000,
     }], {"shop_name": "فروشگاه دقیق", "print_time": "1405/11/23 15:05"})
+    import re as _re
     assert "پیش‌فاکتور فروش" in pf_html
-    assert "ThinkPad T14" in pf_html
+    assert "<bdo dir='ltr'" in pf_html
+    assert "ThinkPad T14" in _re.sub(r"<[^>]+>", "", pf_html)
 
     spec_p = build_purchase_voucher_spec([{
         "purchase_invoice_code": "PINV-1001",
@@ -616,10 +623,10 @@ def test_v501_req17_troubleshooter_empty_folder_removal(tmp_path, monkeypatch):
 
 def test_v501_req18_req19_req20_version_calendar_scale_and_ci(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert db_mod.get_live_app_version() in ("5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert main_mod.APP_VERSION in ("5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert create_device_request_dict(store_name="دقیق")["app_version"] in ("5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() == "5.1.6"
+    assert db_mod.get_live_app_version() == "5.1.6"
+    assert main_mod.APP_VERSION == "5.1.6"
+    assert create_device_request_dict(store_name="دقیق")["app_version"] == "5.1.6"
 
     ci_txt = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "actions/checkout@v7" in ci_txt
@@ -655,17 +662,12 @@ def test_v501_req18_req19_req20_version_calendar_scale_and_ci(tmp_path, monkeypa
         valid_until="1405/08/20",
     )
 
-    with db.get_connection() as conn:
-        discovered = datetime_format.discover_datetime_columns(conn)
-        assert "proforma_datetime" in discovered.get("proforma_invoices", {}).get("datetime_cols", ())
-        assert "valid_until" in discovered.get("proforma_invoices", {}).get("date_cols", ())
-        assert "due_date" in discovered.get("supplier_installment_payments", {}).get("date_cols", ())
-
-    datetime_format.migrate_database_datetime(db, "gregorian", "24h", create_backup=False)
+    assert not hasattr(datetime_format, "discover_datetime_columns")
+    assert not hasattr(datetime_format, "migrate_database_datetime")
     with db.get_connection() as conn:
         pf_row = conn.execute("SELECT proforma_datetime, valid_until FROM proforma_invoices WHERE proforma_number='PI-1001'").fetchone()
-        assert pf_row["proforma_datetime"].startswith("2026/11/")
-        assert pf_row["valid_until"].startswith("2026/11/")
+        assert pf_row["proforma_datetime"].startswith("2026-")
+        assert pf_row["valid_until"].startswith("2026-")
 
     # 10k indexed scale query benchmark
     with db.get_connection() as conn:

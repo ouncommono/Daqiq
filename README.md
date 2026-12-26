@@ -10,8 +10,8 @@ Daqiq is a commercial-grade, high-performance offline Windows desktop applicatio
 - **Anti-Crack Public Key Sharding**: Public keys are split into compile-time XOR-masked byte shards and compiled directly into native C compilation units via Nuitka.
 - **Hardware Node-Locking**: Sub-2ms direct Win32 SMBIOS firmware table queries (`kernel32.GetSystemFirmwareTable`) resilient to RAM/SSD swaps, OS reinstalls, and network changes.
 - **Multi-Anchor Monotonic Clock-Rollback Protection**: Redundant filesystem HMAC-SHA256 authenticated high-water mark anchors across independent OS locations (`%LOCALAPPDATA%`, `%APPDATA%`, and `%PROGRAMDATA%`) with zero Windows Registry dependency.
-- **Multi-Calendar & Time Format**: Lossless real-time support for **Jalali (شمسی)**, **Hijri (قمری)**, and **Gregorian (میلادی)** calendars alongside **24-hour** and **12-hour (ق.ظ / ب.ظ)** formats with atomic database migration.
-- **Tailored Retail Accounting**: Advanced batch inventory tracking, barcode scanner support, warranty management, hardware upgrade assembly with automatic stock deduction, customizable report exports, and atomic database backups.
+- **Canonical UTC Time & Display-Only Preferences**: Real-time display support for **Jalali (شمسی)**, **Hijri (قمری)**, and **Gregorian (میلادی)** calendars alongside **24-hour** and **12-hour (ق.ظ / ب.ظ)** formats and IANA timezones, backed by immutable UTC instants, canonical Gregorian `YYYY-MM-DD` business/due dates, per-component timezone snapshots, and asynchronous Iranian/international NTP offset checking.
+- **Bilingual UI & Accounting Consistency**: Full Persian (`fa`) / English (`en`) UI toggle, unified component-based settlement & immutable payment event ledgers, deterministic integer-Toman pricing/variance and ancillary-cost allocation, hardware upgrade assembly, customizable exports with service-enforced RBAC, and atomic encrypted backups.
 
 ---
 
@@ -106,7 +106,7 @@ pip install -r requirements-build.txt
   python scripts/build_nuitka.py --mode onefile
   python scripts/verify_nuitka_build.py --mode onefile
   ```
-The optimized executables will be created at `dist/Daqiq_5.0.1.exe` and `dist/Daqiq-Troubleshooter.exe` with sibling `dist/default_taxonomy.json` and `dist/SHA256SUMS.txt`.
+The optimized executables will be created at `dist/Daqiq_5.1.6.exe` and `dist/Daqiq-Troubleshooter.exe` with sibling `dist/default_taxonomy.json` and `dist/SHA256SUMS.txt`.
 
 ---
 

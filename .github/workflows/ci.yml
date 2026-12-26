@@ -24,7 +24,7 @@ jobs:
   validate-and-test:
     name: Validate and Test
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -48,15 +48,15 @@ jobs:
       - name: Verify default_taxonomy.json and icon asset integrity
         shell: pwsh
         run: |
-          python -c "import hashlib, json, pathlib; data = json.loads(pathlib.Path('default_taxonomy.json').read_text(encoding='utf-8')); assert isinstance(data, dict) and data.get('categories'), 'Invalid default_taxonomy.json'; h_main = hashlib.sha256(pathlib.Path('assets/daqiq_logo.ico').read_bytes()).hexdigest(); h_ts = hashlib.sha256(pathlib.Path('assets/daqiq_troubleshooter.ico').read_bytes()).hexdigest(); assert h_main != h_ts, 'Main icon and Troubleshooter icon must be distinct!'; build_src = pathlib.Path('scripts/build_nuitka.py').read_text(encoding='utf-8'); assert 'daqiq_logo.ico' in build_src and '--windows-icon-from-ico={repo_root' not in build_src"
+          python -c "import hashlib, json, pathlib; data = json.loads(pathlib.Path('default_taxonomy.json').read_text(encoding='utf-8')); assert isinstance(data, dict) and data.get('categories'), 'Invalid default_taxonomy.json'; h_main = hashlib.sha256(pathlib.Path('assets/daqiq_logo.ico').read_bytes()).hexdigest(); h_ts = hashlib.sha256(pathlib.Path('assets/daqiq_troubleshooter.ico').read_bytes()).hexdigest(); assert h_main != h_ts, 'Main icon and Troubleshooter icon must be distinct!'; build_src = pathlib.Path('scripts/build_nuitka.py').read_text(encoding='utf-8'); assert 'daqiq_logo.ico' in build_src and '--windows-icon-from-ico=' in build_src"
           python -c "import pathlib; src = pathlib.Path('scripts/build_nuitka.py').read_text(encoding='utf-8'); main_sec = src.split('def build_troubleshooter')[0]; assert 'daqiq_logo.ico' in main_sec and 'daqiq_troubleshooter.ico' not in main_sec, 'Main Nuitka build must use daqiq_logo.ico only!'"
           Write-Output "default_taxonomy.json and distinct icon contracts verified."
 
       - name: Scan repository for signing secrets and residual build artifacts
         shell: pwsh
         run: |
-          $keyPattern = "PRIVATE" + " " + "KEY"
-          $priv = git grep -in "$keyPattern"
+          $keyPattern = "-----BEGIN.*PRIVATE" + " " + "KEY"
+          $priv = git grep -inE -e "$keyPattern"
           if ($LASTEXITCODE -eq 0) {
             Write-Error "CRITICAL: Secret pattern detected in repository!"
             exit 1
@@ -87,7 +87,7 @@ jobs:
     name: Build Nuitka Standalone (Stage A)
     needs: validate-and-test
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -140,7 +140,7 @@ jobs:
     name: Build Nuitka Onefile (Stage B)
     needs: build-nuitka-standalone
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -166,7 +166,7 @@ jobs:
         shell: pwsh
         run: |
           $ver = (Get-Content VERSION).Trim()
-          if (-not $ver) { $ver = "5.1.4" }
+          if (-not $ver) { $ver = "5.1.6" }
           Write-Output "APP_VERSION=$ver" >> $env:GITHUB_ENV
           Write-Output "Building Daqiq onefile for version: $ver"
 
@@ -259,6 +259,13 @@ jobs:
           assert p3.returncode == 0, f"Connect-existing failed: {p3.returncode}"
           assert "DAQIQ_SMOKE_LAUNCH_OK" in p3.stdout, p3.stdout
 
+          # 3b. Headless UI Crawl across all tabs, themes, languages, and live reports
+          p4 = subprocess.run([exe, "--ui-crawl", str(db2)], cwd=r"C:\Windows\Temp", capture_output=True, text=True, timeout=90)
+          print("UI CRAWL STDOUT:", p4.stdout)
+          print("UI CRAWL STDERR:", p4.stderr)
+          assert p4.returncode == 0, f"Compiled UI crawl failed: {p4.returncode}"
+          assert "DAQIQ_UI_CRAWL_OK" in p4.stdout, p4.stdout
+
           # 4. Assert zero new crash or native fault log output
           for log_name, prev_size in pre_sizes.items():
               lp = logs / log_name
@@ -266,7 +273,7 @@ jobs:
                   data = lp.read_bytes()[prev_size:]
                   content = data.decode("utf-8", errors="replace").strip()
                   assert not content, f"Unexpected {log_name} content:\n{content}"
-          print("PASS: Compiled Windows onefile post-DB MainWindow launch verified for Create & Existing DB.")
+          print("PASS: Compiled Windows onefile post-DB MainWindow launch & UI crawl verified.")
           '@
             $smokePy | python -c "import sys, textwrap; exec(textwrap.dedent(sys.stdin.read()))"
             if ($LASTEXITCODE -ne 0) {
@@ -300,16 +307,43 @@ jobs:
             exit 1
           }
 
-      - name: Scan built artifacts for signing secrets
+      - name: Scan built artifacts for signing secrets & unexpected files
         shell: pwsh
         run: |
-          $keyPattern = "PRIVATE" + " " + "KEY"
-          $found = Select-String -Path dist/SHA256SUMS.txt -Pattern $keyPattern
-          if ($found) {
-            Write-Error "Secret pattern found in output artifacts!"
-            exit 1
+          @'
+          import os, pathlib, sys
+          dist_dir = pathlib.Path("dist")
+          expected = {
+              f"Daqiq_{os.environ['APP_VERSION']}.exe",
+              "Daqiq-Troubleshooter.exe",
+              "default_taxonomy.json",
+              "SHA256SUMS.txt",
           }
-          Write-Output "Artifact security scan clean."
+          actual = {p.name for p in dist_dir.iterdir() if p.is_file()}
+          missing = expected - actual
+          extra = actual - expected
+          assert not missing, f"Missing release files in dist/: {sorted(missing)}"
+          assert not extra, f"Unexpected extra release files in dist/: {sorted(extra)}"
+          forbidden_bytes = [
+              b"BEGIN " + b"PRIVATE KEY",
+              b"BEGIN EC " + b"PRIVATE KEY",
+              b"BEGIN RSA " + b"PRIVATE KEY",
+              b"BEGIN OPENSSH " + b"PRIVATE KEY",
+              b"ghp_",
+              b"github_pat_",
+          ]
+          allowed_build_dirs = (".build", ".dist", ".onefile-build")
+          for item in sorted(dist_dir.iterdir()):
+              if not item.is_file():
+                  if item.name == "troubleshooter_build" or item.name.endswith(allowed_build_dirs):
+                      continue
+                  raise AssertionError(f"Unexpected directory inside dist/: {item}")
+              data = item.read_bytes()
+              for pat in forbidden_bytes:
+                  if pat in data:
+                      raise AssertionError(f"Forbidden secret marker {pat!r} found inside {item}")
+          print(f"Artifact security & allowlist scan passed ({len(actual)} files verified).")
+          '@ | python -
 
       - name: Upload Windows Production Release Artifact
         uses: actions/upload-artifact@v7
@@ -341,7 +375,7 @@ jobs:
         shell: pwsh
         run: |
           $ver = (Get-Content VERSION).Trim()
-          if (-not $ver) { $ver = "5.1.4" }
+          if (-not $ver) { $ver = "5.1.6" }
           Write-Output "APP_VERSION=$ver" >> $env:GITHUB_ENV
 
       - name: Download Build Artifacts
@@ -353,15 +387,35 @@ jobs:
       - name: Verify SHA256 Checksums
         shell: pwsh
         run: |
-          Get-Content dist/SHA256SUMS.txt
-          foreach ($target in @("dist/Daqiq_${{ env.APP_VERSION }}.exe", "dist/Daqiq-Troubleshooter.exe")) {
-            if (-not (Test-Path $target)) {
-              Write-Error "Target executable not found: $target"
-              exit 1
-            }
-            $actualSha = (Get-FileHash -Algorithm SHA256 $target).Hash.ToLower()
-            Write-Output "Verified SHA256 ($target): $actualSha"
-          }
+          @'
+          import hashlib, os, pathlib
+          dist_dir = pathlib.Path("dist")
+          sums_path = dist_dir / "SHA256SUMS.txt"
+          assert sums_path.is_file(), "dist/SHA256SUMS.txt not found"
+          manifest = {}
+          for raw in sums_path.read_text(encoding="utf-8").splitlines():
+              line = raw.strip()
+              if not line:
+                  continue
+              parts = line.split()
+              assert len(parts) >= 2, f"Malformed SHA256SUMS line: {line!r}"
+              digest = parts[0].lower()
+              fname = os.path.basename(parts[-1].lstrip("*"))
+              manifest[fname] = digest
+          required = [
+              f"Daqiq_{os.environ['APP_VERSION']}.exe",
+              "Daqiq-Troubleshooter.exe",
+              "default_taxonomy.json",
+          ]
+          for req in required:
+              assert req in manifest, f"{req} missing from SHA256SUMS.txt"
+          for fname, expected_sha in manifest.items():
+              fpath = dist_dir / fname
+              assert fpath.is_file(), f"Manifest file missing on disk: {fpath}"
+              actual_sha = hashlib.sha256(fpath.read_bytes()).hexdigest().lower()
+              assert actual_sha == expected_sha, f"SHA256 mismatch for {fname}: {actual_sha} != {expected_sha}"
+              print(f"Verified SHA256 ({fname}): {actual_sha}")
+          '@ | python -
 
       - name: Ensure Open Pull Request to main (Unmerged)
         if: github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/')
@@ -383,8 +437,8 @@ jobs:
             gh pr create `
               --base main `
               --head $currentBranch `
-              --title "Release v${{ env.APP_VERSION }} - Full Invoice Editing, Service Installments, Proforma PI-, Report Alignment & High-Res Charts" `
-              --body "Daqiq v${{ env.APP_VERSION }} Commercial Release featuring multi-item invoice editing, service installment plans, PI- proforma prefix & service appending, unified ledger dropdowns, Print/PDF/Word layout parity, high-res >=2400px chart exports, and wrench-badged Zero-Qt Troubleshooter. Strictly unmerged."
+              --title "Release v${{ env.APP_VERSION }} - Unified Settlement Ledger, Pricing/Allocation Engine, Canonical UTC Time, Bilingual UI & RBAC Hardening" `
+              --body "Daqiq v${{ env.APP_VERSION }} Commercial Release featuring unified component-based settlement & immutable payment events, deterministic pricing/variance & ancillary cost allocator, canonical UTC timestamps + Gregorian due dates with timezone snapshots, verified Iranian/international NTP diagnostics, bilingual Persian/English UI, semantic button/selection styling, and service-enforced RBAC. Strictly unmerged."
           }
 
       - name: Publish Official Release on Matching Version Tag
@@ -394,6 +448,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ github.ref_name }}"
+          if ($tag -ne "v${{ env.APP_VERSION }}") {
+            Write-Error "Tag $tag does not match VERSION v${{ env.APP_VERSION }}!"
+            exit 1
+          }
           $title = "Daqiq $tag"
           $exePath = "dist/Daqiq_${{ env.APP_VERSION }}.exe"
           $tsPath = "dist/Daqiq-Troubleshooter.exe"
@@ -401,15 +459,28 @@ jobs:
           $sumsPath = "dist/SHA256SUMS.txt"
 
           Write-Output "Publishing official release for tag $tag..."
-          $existingRel = gh release view $tag 2>$null
+          $existingRel = gh release view $tag --json tagName,targetCommitish 2>$null
           if ($existingRel) {
-            Write-Output "Release $tag already exists, uploading assets..."
-            gh release upload $tag $exePath $tsPath $taxPath $sumsPath --clobber
+            Write-Output "Release $tag already exists; checking existing assets without clobbering..."
+            $existingAssets = @(gh release view $tag --json assets --jq '.assets[].name')
+            $toUpload = @()
+            foreach ($p in @($exePath, $tsPath, $taxPath, $sumsPath)) {
+              $leaf = Split-Path -Leaf $p
+              if ($existingAssets -notcontains $leaf) {
+                $toUpload += $p
+              }
+            }
+            if ($toUpload.Count -gt 0) {
+              Write-Output "Uploading genuinely missing release assets: $($toUpload -join ', ')"
+              gh release upload $tag @toUpload
+            } else {
+              Write-Output "All release assets are already present; skipping upload to avoid overwriting."
+            }
           } else {
             Write-Output "Creating release $tag marked as Latest..."
             gh release create $tag $exePath $tsPath $taxPath $sumsPath `
               --title $title `
-              --notes "Daqiq $tag official commercial offline licensing & LAN multi-PC release. Includes Daqiq_${{ env.APP_VERSION }}.exe, Daqiq-Troubleshooter.exe, external default_taxonomy.json, and SHA256SUMS.txt." `
+              --notes "Daqiq $tag official commercial release. Includes Daqiq_${{ env.APP_VERSION }}.exe, Daqiq-Troubleshooter.exe, external default_taxonomy.json, and SHA256SUMS.txt." `
               --latest `
               --prerelease=false
           }

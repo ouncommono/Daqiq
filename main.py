@@ -57,7 +57,7 @@ from PySide6.QtCore import Qt, QTimer, QObject, QEvent, QLocale, QCoreApplicatio
 from PySide6.QtGui import QFont, QColor, QFontMetrics, QIcon
 
 from database import (
-    DatabaseManager, load_app_config, save_app_config, hash_password,
+    DatabaseManager, load_app_config, save_app_config, hash_password, verify_password,
     receivable_balance, normalize_settlement_status_label, resolve_detailed_settlement_subtype, service_financial_breakdown,
     app_config_has_database_selection, get_default_database_path,
     generate_timestamped_database_filename, resolve_new_database_filename,
@@ -65,7 +65,9 @@ from database import (
     SCHEMA_VERSION, round_integer_division, round_percentage_amount,
     allocate_extra_cost, normalize_extra_cost_mode,
     ReadOnlyGraceError, ConcurrencyConflictError, InsufficientStockError,
-    DuplicateInvoiceConflictError,
+    DuplicateInvoiceConflictError, IncompatibleDatabaseError,
+    DEFAULT_ACCESS_LEVELS, DASHBOARD_PERMISSION_ACTIONS, PERMISSION_GROUPS,
+    ALL_PERMISSION_KEYS, ROLE_PERMISSION_PRESETS,
 )
 from utils_and_widgets import (
     normalize_catalog_label,
@@ -96,12 +98,16 @@ from utils_and_widgets import (
     _qt_is_valid,
     qt_is_valid,
     SettlementConfigDialog,
+    VarianceClassificationControl,
 )
+from utils import pricing as pricing_domain
 from exporter import (
     export_safe_inventory_excel,
     export_table_to_excel,
     get_next_excel_filename,
     INVENTORY_EXPORT_AVAILABLE_COLUMNS,
+    filter_safe_partner_columns,
+    get_partner_export_column_label,
 )
 from utils.printing import (
     PrintPreviewDialog,
@@ -127,13 +133,14 @@ from datetime_format import (
     TIME_FORMAT_12H,
     CALENDAR_NAMES_FA,
     TIME_FORMAT_NAMES_FA,
-    migrate_database_datetime,
 )
 
 from utils.paths import (
     format_resolved_paths_report,
     get_executable_dir,
 )
+from utils import settlement as settlement_domain
+from utils import i18n
 
 
 def _load_app_version() -> str:
@@ -150,7 +157,7 @@ def _load_app_version() -> str:
                         return ver
             except Exception:
                 pass
-    return "5.1.4"
+    return "5.1.6"
 
 APP_VERSION = _load_app_version()
 
@@ -218,116 +225,126 @@ LEGACY_COLOR_TO_ROLE = {
 }
 
 
-def format_iso_to_jalali(dt_str, cal_type: str = "jalali", time_fmt: str = "24h") -> str:
-    """Format an ISO or localized timestamp using the active calendar and time format."""
+def format_iso_to_jalali(dt_str, cal_type: str = "jalali", time_fmt: str = "24h", tz_name: str | None = None) -> str:
+    """Format an ISO or localized timestamp using the active calendar, time format, and timezone."""
     return datetime_format.format_timestamp_for_display(
         dt_str,
         cal_type=cal_type,
         time_fmt=time_fmt,
+        tz_name=tz_name or datetime_format.DEFAULT_TIMEZONE,
     )
 
 
 REPORT_AVAILABLE_COLUMNS = {
     "همه (گزارش جامع خرید، فروش و خدمات)": [
-        "نوع عملیات", "شماره فاکتور / محموله", "تاریخ و ساعت", "کد کالا / خدمت",
+        "نوع عملیات", "شماره فاکتور / محموله", "تاریخ و ساعت", "زمان ثبت", "آخرین ویرایش", "کد کالا / خدمت",
         "دسته‌بندی", "زیرمجموعه", "برند و مدل / عنوان", "مشخصات فنی",
         "کاربر ثبت‌کننده", "مشتری / تأمین‌کننده", "تعداد", "مبلغ واحد (تومان)",
-        "تخفیف (-) / تشدید (+)", "بهای تمام‌شده / هزینه جانبی", "مبلغ کل (تومان)",
-        "پرداخت‌شده (تومان)", "مانده حساب (تومان)", "سود خالص (تومان)", "وضعیت تسویه",
-        "نحوه تسویه", "سررسید چک", "وضعیت چک",
+        "تخفیف (تومان)", "تشدید (تومان)", "بهای تمام‌شده / هزینه جانبی", "مبلغ کل (تومان)",
+        "پرداخت شده (تومان)", "مانده (تومان)", "طلب (تومان)", "بدهی (تومان)",
+        "سود خالص (تومان)", "وضعیت تسویه", "وضعیت زمان‌بندی", "نحوه تسویه", "سررسید چک", "وضعیت چک",
     ],
     "۱. گزارش کامل تمام فروش‌ها": [
-        "شناسه", "شناسه فاکتور فروش", "کد کالا", "شناسه فاکتور تأمین‌کننده", "شماره سریال", "مشخصات کالا", "تاریخ و ساعت فروش",
+        "شناسه", "شناسه فاکتور فروش", "کد کالا", "شناسه فاکتور تأمین‌کننده", "شماره سریال", "مشخصات کالا",
+        "تاریخ و ساعت فروش", "زمان ثبت", "آخرین ویرایش",
         "شناسه فاکتور خرید", "فروشنده", "نام مشتری", "شماره تماس مشتری", "تعداد", "قیمت پیشنهادی واحد",
-        "قیمت فروش واحد", "بهای تمام‌شده واحد", "تخفیف (-) / تشدید (+)",
-        "سود واحد", "سود کل", "مبلغ کل فاکتور", "دریافتی", "مانده حساب",
-        "وضعیت تسویه", "نحوه تسویه", "سررسید چک", "وضعیت چک", "گارانتی", "رنگ‌ها", "مشخصات فنی", "توضیحات",
+        "قیمت فروش واحد", "بهای تمام‌شده واحد", "تخفیف (تومان)", "تشدید (تومان)",
+        "سود واحد", "سود کل", "مبلغ کل فاکتور", "پرداخت شده (تومان)", "مانده (تومان)", "طلب (تومان)", "بدهی (تومان)",
+        "وضعیت تسویه", "وضعیت زمان‌بندی", "نحوه تسویه", "سررسید چک", "وضعیت چک", "گارانتی", "رنگ‌ها", "مشخصات فنی", "توضیحات",
         "هزینه جانبی سهم ردیف",
     ],
     "۱۱. گزارش تخفیف‌ها و تشدیدهای فروش": [
-        "شناسه فاکتور فروش", "تاریخ فروش", "کد کالا", "عنوان کالا", "فروشنده",
+        "شناسه فاکتور فروش", "تاریخ فروش", "زمان ثبت", "آخرین ویرایش", "کد کالا", "عنوان کالا", "فروشنده",
         "مشتری", "تعداد", "قیمت پیشنهادی واحد", "قیمت فروش واحد", "تخفیف واحد",
-        "تخفیف کل", "تشدید واحد", "تشدید کل", "تخفیف (-) / تشدید (+) کل",
-        "درصد اثر بر قیمت (%)",
+        "تخفیف کل", "تشدید واحد", "تشدید کل", "نوع تعدیل قیمت",
+        "درصد اثر بر قیمت (%)", "پرداخت شده (تومان)", "مانده (تومان)", "طلب (تومان)", "بدهی (تومان)",
     ],
     "۱۲. گزارش کامل خدمات انجام‌شده": [
-        "شناسه", "شناسه فاکتور خدمت", "تاریخ و ساعت", "کد خدمت", "نوع خدمت",
-        "عنوان خدمت", "ثبت‌کننده / پذیرش", "کارشناس / تکنسین", "مشتری",
-        "تعرفه مرجع", "اجرت دریافتی", "هزینه جانبی", "دریافتی", "تخفیف (-) / تشدید (+)", "مانده طلب",
-        "وضعیت تسویه", "نحوه تسویه", "سررسید چک", "وضعیت چک", "سود خالص خدمت", "شرح خدمت",
+        "شناسه", "شناسه فاکتور خدمت", "تاریخ و ساعت", "زمان ثبت", "آخرین ویرایش", "کد خدمت", "نوع خدمت",
+        "عنوان خدمت", "ثبت‌کننده / پذیرش", "کارشناس / تکنسین", "مشتری", "تعداد",
+        "تعرفه مرجع واحد", "اجرت واحد", "اجرت کل (تومان)", "هزینه جانبی", "مبلغ کل (تومان)",
+        "پرداخت شده (تومان)", "مانده (تومان)", "تخفیف (تومان)", "تشدید (تومان)",
+        "طلب (تومان)", "بدهی (تومان)", "وضعیت تسویه", "وضعیت زمان‌بندی", "نحوه تسویه", "سررسید چک", "وضعیت چک", "سود خالص خدمت", "شرح خدمت",
     ],
     "۲. گزارش کامل تمام خریدها (محموله‌ها)": [
         "شناسه", "شناسه فاکتور خرید", "کد کالا", "شناسه فاکتور تأمین‌کننده", "شماره سریال", "مشخصات کالا", "تأمین‌کننده",
-        "مسئول خرید", "تاریخ خرید", "تعداد خرید", "تعداد فروش",
+        "مسئول خرید", "تاریخ خرید", "زمان ثبت", "آخرین ویرایش", "تعداد خرید", "تعداد فروش",
         "موجودی فعلی", "قیمت خرید واحد", "هزینه جانبی کل", "هزینه ارتقا واحد",
-        "بهای تمام‌شده واحد", "قیمت فروش پیشنهادی", "درصد سود (%)", "وضعیت تسویه", "نحوه تسویه", "سررسید چک", "وضعیت چک",
-        "پرداخت‌شده", "مانده بدهی", "مشخصات فنی / توضیحات", "بهای کل محموله (تومان)",
+        "بهای تمام‌شده واحد", "قیمت فروش پیشنهادی", "درصد سود (%)", "تخفیف (تومان)", "تشدید (تومان)",
+        "وضعیت تسویه", "وضعیت زمان‌بندی", "نحوه تسویه", "سررسید چک", "وضعیت چک",
+        "پرداخت شده (تومان)", "مانده (تومان)", "طلب (تومان)", "بدهی (تومان)", "مشخصات فنی / توضیحات", "بهای کل محموله (تومان)",
         "رنگ‌های محموله",
     ],
     "۹. گزارش بدهی به تأمین‌کنندگان": [
         "شناسه محموله", "شناسه فاکتور خرید", "کد کالا", "شناسه فاکتور تأمین‌کننده", "مشخصات کالا", "تأمین‌کننده",
-        "تاریخ خرید", "بهای کل محموله (تومان)",
-        "مبلغ پرداخت‌شده (تومان)", "مانده بدهی (تومان)", "وضعیت تسویه",
+        "تاریخ خرید", "زمان ثبت", "آخرین ویرایش", "بهای کل محموله (تومان)",
+        "تخفیف (تومان)", "تشدید (تومان)", "پرداخت شده (تومان)", "مانده (تومان)", "طلب (تومان)", "بدهی (تومان)", "وضعیت تسویه", "وضعیت زمان‌بندی",
         "نحوه تسویه", "سررسید چک", "وضعیت چک",
     ],
     "۳. گزارش موجودی فعلی کالاها": [
         "شناسه", "کد کالا", "شماره سریال", "دسته‌بندی", "زیرمجموعه", "برند", "مدل",
         "مشخصات فنی", "موجودی کل", "تعداد فروش", "حداقل موجودی",
-        "درصد سود (%)", "وضعیت موجودی", "توضیحات",
+        "درصد سود (%)", "وضعیت موجودی", "توضیحات", "زمان ثبت", "آخرین ویرایش",
     ],
     "۴. گزارش موجودی و سود به تفکیک محموله": [
         "کد محموله", "کد کالا", "مشخصات کالا", "تأمین‌کننده", "تعداد خرید",
         "تعداد فروش", "موجودی فعلی", "بهای تمام‌شده واحد", "قیمت فروش پیشنهادی",
-        "درصد سود (%)", "ارزش ریالی موجودی (تومان)", "سود محقق‌شده (تومان)",
+        "درصد سود (%)", "ارزش ریالی موجودی (تومان)", "سود محقق‌شده (تومان)", "زمان ثبت", "آخرین ویرایش",
     ],
     "۵. گزارش سود تجمعی هر کالا": [
         "کد کالا", "دسته‌بندی", "زیرمجموعه", "برند و مدل", "کل تعداد خریداری‌شده",
         "کل تعداد فروخته‌شده", "موجودی فعلی", "میانگین بهای تمام‌شده",
-        "میانگین قیمت فروش", "کل درآمد فروش (تومان)", "سود ناخالص تجمعی (تومان)",
+        "میانگین قیمت فروش", "کل درآمد فروش (تومان)", "سود ناخالص تجمعی (تومان)", "زمان ثبت", "آخرین ویرایش",
     ],
     "۶. گزارش سود و عملکرد هر محموله": [
         "کد محموله", "کد کالا", "مشخصات کالا", "تأمین‌کننده", "تعداد اولیه",
         "تعداد فروخته‌شده", "موجودی باقی‌مانده", "کل بهای تمام‌شده محموله",
         "کل درآمد حاصل از فروش", "سود محقق‌شده فعلی", "سود بالقوه موجودی باقی‌مانده",
-        "کل سود پیش‌بینی‌شده محموله", "درصد بازدهی سرمایه (%)",
+        "کل سود پیش‌بینی‌شده محموله", "درصد بازدهی سرمایه (%)", "زمان ثبت", "آخرین ویرایش",
     ],
     "۸. گزارش کالاهای کم‌موجود (نیازمند خرید)": [
         "کد کالا", "دسته‌بندی", "زیرمجموعه", "برند و مدل", "موجودی فعلی",
-        "حداقل موجودی (حد سفارش)", "کسری موجودی", "وضعیت",
+        "حداقل موجودی (حد سفارش)", "کسری موجودی", "وضعیت", "زمان ثبت", "آخرین ویرایش",
     ],
     "۷. گزارش جامع عملکرد هر کاربر / فروشنده": [
         "شناسه کاربر", "نام کاربر / همکار", "نقش سازمانی", "تعداد فاکتورهای فروش",
         "تعداد اقلام فروخته‌شده", "مبلغ کل فروش (تومان)", "سود حاصل از فروش (تومان)",
         "تعداد خدمات ثبت‌شده", "درآمد خدمات (تومان)", "سود خالص خدمات (تومان)",
-        "مجموع سودآوری برای فروشگاه (تومان)",
+        "مجموع سودآوری برای فروشگاه (تومان)", "زمان ثبت", "آخرین ویرایش",
     ],
     "۱۰. گزارش فاکتورهای تسویه‌نشده (طلب و بدهی)": [
-        "نوع فاکتور", "شماره فاکتور / محموله", "تاریخ", "طرف حساب (مشتری / تأمین‌کننده)",
-        "مسئول / کاربر", "مبلغ کل (تومان)", "پرداخت‌شده / دریافتی (تومان)",
-        "مانده طلب / بدهی (تومان)", "وضعیت تسویه",
+        "نوع فاکتور", "شماره فاکتور / محموله", "تاریخ", "زمان ثبت", "آخرین ویرایش", "طرف حساب (مشتری / تأمین‌کننده)",
+        "مسئول / کاربر", "مبلغ کل (تومان)", "تخفیف (تومان)", "تشدید (تومان)", "پرداخت شده (تومان)",
+        "مانده (تومان)", "طلب (تومان)", "بدهی (تومان)", "وضعیت تسویه", "وضعیت زمان‌بندی",
         "نحوه تسویه", "سررسید چک", "وضعیت چک",
     ],
     "۱۳. گزارش اقساط و بدهی مشتریان": [
         "شناسه قسط", "نام مشتری", "تلفن مشتری", "شماره فاکتور", "شماره قسط",
-        "تاریخ سررسید", "مبلغ قسط (تومان)", "پرداخت‌شده (تومان)", "مانده قسط (تومان)", "وضعیت", "قسط اول هنگام خرید",
+        "تاریخ سررسید", "زمان ثبت", "آخرین ویرایش", "مبلغ قسط (تومان)", "پرداخت شده (تومان)", "مانده (تومان)",
+        "تخفیف (تومان)", "تشدید (تومان)", "طلب (تومان)", "بدهی (تومان)", "وضعیت تسویه", "وضعیت زمان‌بندی", "قسط اول هنگام خرید",
     ],
     "۱۴. گزارش عملکرد بازه‌ای کاربران": [
         "شناسه", "نام کاربر", "نقش", "تعداد فاکتور فروش", "تعداد اقلام فروش",
-        "جمع فروش (تومان)", "تخفیف کل (تومان)", "سود فروش (تومان)", "تعداد خدمات",
+        "جمع فروش (تومان)", "تخفیف (تومان)", "سود فروش (تومان)", "تعداد خدمات",
         "درآمد خدمات (تومان)", "سود خدمات (تومان)", "تعداد ارتقا", "درآمد ارتقا (تومان)",
-        "اقساط وصول‌شده (تومان)", "مجموع سودآوری (تومان)",
+        "اقساط وصول‌شده (تومان)", "مجموع سودآوری (تومان)", "زمان ثبت", "آخرین ویرایش",
     ],
     "۱۵. گزارش پیش‌فاکتورها": [
-        "شناسه", "شناسه پیش‌فاکتور", "تاریخ و ساعت", "تاریخ اعتبار", "نام مشتری",
-        "تلفن مشتری", "فروشنده", "تعداد اقلام", "جمع کل (تومان)", "وضعیت", "شناسه فاکتور فروش", "توضیحات",
+        "شناسه", "شناسه پیش‌فاکتور", "تاریخ و ساعت", "تاریخ اعتبار", "زمان ثبت", "آخرین ویرایش", "نام مشتری",
+        "تلفن مشتری", "فروشنده", "تعداد اقلام", "هزینه جانبی (تومان)", "جمع کل (تومان)",
+        "تخفیف (تومان)", "تشدید (تومان)", "پرداخت شده (تومان)", "مانده (تومان)", "طلب (تومان)", "بدهی (تومان)",
+        "وضعیت", "وضعیت تسویه", "شناسه فاکتور فروش", "توضیحات",
     ],
     "۱۶. گزارش اقساط تأمین‌کنندگان": [
         "شناسه قسط", "نام تأمین‌کننده", "تلفن تأمین‌کننده", "شناسه فاکتور خرید", "شناسه فاکتور تأمین‌کننده",
-        "شماره قسط", "تاریخ سررسید", "مبلغ قسط (تومان)", "پرداخت‌شده (تومان)", "مانده قسط (تومان)", "وضعیت",
+        "شماره قسط", "تاریخ سررسید", "زمان ثبت", "آخرین ویرایش", "مبلغ قسط (تومان)", "پرداخت شده (تومان)", "مانده (تومان)",
+        "تخفیف (تومان)", "تشدید (تومان)", "طلب (تومان)", "بدهی (تومان)", "وضعیت تسویه", "وضعیت زمان‌بندی",
     ],
 }
 
 ALL_SYSTEM_COLUMNS = [
+    # زمان‌بندی و ردیابی
+    "زمان ثبت", "آخرین ویرایش", "وضعیت زمان‌بندی",
     # کالاها
     "کد کالا", "شماره سریال", "دسته‌بندی", "زیرمجموعه", "برند", "مدل", "مشخصات فنی",
     "موجودی کل", "تعداد فروش", "حداقل موجودی", "درصد سود (%)", "وضعیت موجودی", "توضیحات",
@@ -339,9 +356,10 @@ ALL_SYSTEM_COLUMNS = [
     "نحوه تسویه خرید", "سررسید چک خرید", "وضعیت چک خرید",
     # فروش
     "شناسه فاکتور فروش", "تاریخ و ساعت فروش", "فروشنده", "نام مشتری", "شماره تماس مشتری",
-    "تعداد فروش", "قیمت پیشنهادی واحد فروش", "قیمت فروش واحد", "تخفیف (-) / تشدید (+)",
+    "تعداد فروش", "قیمت پیشنهادی واحد فروش", "قیمت فروش واحد", "تخفیف (تومان)", "تشدید (تومان)",
+    "طلب (تومان)", "بدهی (تومان)", "پرداخت شده (تومان)", "مانده (تومان)",
     "بهای تمام‌شده واحد فروش", "سود هر واحد", "سود کل فروش", "مبلغ کل فاکتور", "دریافتی فروش",
-    "وضعیت تسویه فروش", "نحوه تسویه فروش", "سررسید چک فروش", "وضعیت چک فروش", "قسط اول هنگام خرید",
+    "وضعیت تسویه فروش", "وضعیت تسویه", "نحوه تسویه فروش", "سررسید چک فروش", "وضعیت چک فروش", "قسط اول هنگام خرید",
     "گارانتی و انقضا", "شماره سریال فروخته‌شده", "مشخصات فنی فروخته‌شده",
     "رنگ‌های فروخته‌شده",
     # خدمات
@@ -403,7 +421,11 @@ class SettingsSnapshot:
     def __init__(self, win):
         self.cfg = copy.deepcopy(win.db.cfg)
         self.taxonomy_draft = copy.deepcopy(getattr(win, "_taxonomy_draft", {}))
+        self.pending_category_renames = list(getattr(win, "_pending_category_renames", []))
+        self.pending_subcategory_renames = list(getattr(win, "_pending_subcategory_renames", []))
         self.pending_attribute_renames = list(getattr(win, "_pending_attribute_renames", []))
+        self.pending_color_renames = list(getattr(win, "_pending_color_renames", []))
+        self.pending_service_type_renames = list(getattr(win, "_pending_service_type_renames", []))
         self.shop_name = win.db.get_setting("shop_name", "فروشگاه من")
         self.colleague_export_cols = win.db.get_setting("colleague_inventory_export_columns", "[]")
         self.report_export_configs = win.db.get_setting("report_excel_export_configs", "{}")
@@ -411,6 +433,11 @@ class SettingsSnapshot:
         self.color_field_title = win.db.get_setting("color_field_title", "رنگ‌ها:")
         self.color_button_text = win.db.get_setting("color_button_text", "انتخاب رنگ")
         self.access_levels_draft = copy.deepcopy(getattr(win, "_access_levels_draft", None))
+        self.active_emp_permissions = (
+            win.active_employee.get("permissions")
+            if isinstance(getattr(win, "active_employee", None), dict)
+            else None
+        )
         self.subcategory_labels_draft = copy.deepcopy(getattr(win, "_subcategory_labels_draft", None))
         self.color_captions_draft = copy.deepcopy(getattr(win, "_color_captions_draft", None))
         self.category_text = win.ed_cfg_category.text() if hasattr(win, "ed_cfg_category") else ""
@@ -425,6 +452,22 @@ class SettingsSnapshot:
         self.calendar_format = cal if isinstance(cal, str) else "jalali"
         tf = win.cb_time_format.currentData() if hasattr(win, "cb_time_format") else "24h"
         self.time_format = tf if isinstance(tf, str) else "24h"
+        dtz_val = win.cb_display_timezone.currentData() if hasattr(win, "cb_display_timezone") else datetime_format.DEFAULT_TIMEZONE
+        self.display_timezone = datetime_format.normalize_timezone_name(dtz_val)
+        tz_val = win.cb_business_timezone.currentData() if hasattr(win, "cb_business_timezone") else datetime_format.DEFAULT_TIMEZONE
+        self.business_timezone = datetime_format.normalize_timezone_name(tz_val)
+        self.ntp_enabled = win.chk_ntp_enabled.isChecked() if hasattr(win, "chk_ntp_enabled") else True
+        if hasattr(win, "_selected_ntp_server_text"):
+            self.ntp_server = win._selected_ntp_server_text()
+        elif hasattr(win, "cb_ntp_server"):
+            cd_ntp = win.cb_ntp_server.currentData()
+            self.ntp_server = str(cd_ntp if cd_ntp is not None else win.cb_ntp_server.currentText()).strip()
+        else:
+            self.ntp_server = ""
+        self.ntp_servers = win._collect_ntp_server_configs() if hasattr(win, "_collect_ntp_server_configs") else copy.deepcopy(win.db.cfg.get("ntp_servers") or [])
+        self.language = win.cb_app_language.currentData() if hasattr(win, "cb_app_language") else str(win.db.cfg.get("language") or "fa")
+        self.color_field_caption_text = win.ed_color_field_caption.text() if hasattr(win, "ed_color_field_caption") else "رنگ‌ها:"
+        self.color_btn_caption_text = win.ed_color_btn_caption.text() if hasattr(win, "ed_color_btn_caption") else "انتخاب رنگ"
         self.inventory_export_items = []
         if hasattr(win, "lst_inventory_export_columns"):
             try:
@@ -439,11 +482,17 @@ class SettingsSnapshot:
 
     def restore(self, win):
         win.db.cfg = copy.deepcopy(self.cfg)
+        win._pending_category_renames = list(getattr(self, "pending_category_renames", []))
+        win._pending_subcategory_renames = list(getattr(self, "pending_subcategory_renames", []))
         win._pending_attribute_renames = list(self.pending_attribute_renames)
+        win._pending_color_renames = list(getattr(self, "pending_color_renames", []))
+        win._pending_service_type_renames = list(getattr(self, "pending_service_type_renames", []))
         win._staged_db_password_action = copy.deepcopy(self.staged_db_password_action)
         win._staged_db_startup_prompt = self.staged_db_startup_prompt
         win._access_levels_draft = copy.deepcopy(getattr(self, "access_levels_draft", None))
         win._pending_access_level_emp_renames = []
+        if getattr(self, "active_emp_permissions", None) is not None and isinstance(getattr(win, "active_employee", None), dict):
+            win.active_employee["permissions"] = self.active_emp_permissions
         win._subcategory_labels_draft = copy.deepcopy(getattr(self, "subcategory_labels_draft", None))
         win._color_captions_draft = copy.deepcopy(getattr(self, "color_captions_draft", None))
         win._report_export_draft_configs = None
@@ -452,8 +501,10 @@ class SettingsSnapshot:
         win._load_general_settings_form()
         win._refresh_access_level_settings_combo()
         win._refresh_employee_permission_combo()
-        if hasattr(win, "_load_report_export_config_ui"):
-            win._load_report_export_config_ui()
+        if hasattr(win, "_apply_employee_permissions"):
+            win._apply_employee_permissions(select_first_unlocked=False)
+        if hasattr(win, "_load_report_export_columns_ui"):
+            win._load_report_export_columns_ui()
         win._taxonomy_draft = copy.deepcopy(self.taxonomy_draft)
         win._refresh_catalog_draft_ui()
         if hasattr(win, "cb_calendar_format") and hasattr(self, "calendar_format"):
@@ -464,6 +515,36 @@ class SettingsSnapshot:
             idx = win.cb_time_format.findData(self.time_format)
             if isinstance(idx, int) and idx >= 0:
                 win.cb_time_format.setCurrentIndex(idx)
+        if hasattr(win, "cb_display_timezone") and hasattr(self, "display_timezone"):
+            idx = win.cb_display_timezone.findData(self.display_timezone)
+            if isinstance(idx, int) and idx >= 0:
+                win.cb_display_timezone.setCurrentIndex(idx)
+        if hasattr(win, "cb_business_timezone") and hasattr(self, "business_timezone"):
+            idx = win.cb_business_timezone.findData(self.business_timezone)
+            if isinstance(idx, int) and idx >= 0:
+                win.cb_business_timezone.setCurrentIndex(idx)
+        if hasattr(win, "cb_app_language") and hasattr(self, "language"):
+            idx = win.cb_app_language.findData(self.language)
+            if isinstance(idx, int) and idx >= 0:
+                win.cb_app_language.setCurrentIndex(idx)
+        if hasattr(win, "chk_ntp_enabled") and hasattr(self, "ntp_enabled"):
+            win.chk_ntp_enabled.setChecked(bool(self.ntp_enabled))
+        if hasattr(win, "cb_ntp_server") and hasattr(self, "ntp_server"):
+            idx = win.cb_ntp_server.findData(self.ntp_server)
+            if isinstance(idx, int) and idx >= 0:
+                win.cb_ntp_server.setCurrentIndex(idx)
+            else:
+                win.cb_ntp_server.setCurrentText(str(self.ntp_server or ""))
+        if hasattr(win, "_populate_ntp_server_list") and hasattr(self, "ntp_servers"):
+            win._populate_ntp_server_list(self.ntp_servers)
+        if hasattr(win, "ed_color_field_caption") and hasattr(self, "color_field_caption_text"):
+            win.ed_color_field_caption.blockSignals(True)
+            win.ed_color_field_caption.setText(self.color_field_caption_text)
+            win.ed_color_field_caption.blockSignals(False)
+        if hasattr(win, "ed_color_btn_caption") and hasattr(self, "color_btn_caption_text"):
+            win.ed_color_btn_caption.blockSignals(True)
+            win.ed_color_btn_caption.setText(self.color_btn_caption_text)
+            win.ed_color_btn_caption.blockSignals(False)
         if hasattr(win, "lst_inventory_export_columns") and hasattr(self, "inventory_export_items") and self.inventory_export_items:
             win._populate_inventory_export_columns_ui(self.inventory_export_items)
         if hasattr(win, "ed_cfg_category"):
@@ -481,113 +562,6 @@ class SettingsSnapshot:
         if hasattr(win, "_catalog_settings_state"):
             win._catalog_settings_state.capture_from_window(win)
 
-DEFAULT_ACCESS_LEVELS = [
-    {"name": "دسترسی کامل (مدیر کل)", "policy": "دسترسی کامل (مدیر کل)"},
-    {"name": "مدیر ارشد (بدون مدیریت کارکنان)", "policy": "مدیر ارشد (بدون مدیریت کارکنان)"},
-    {"name": "سرپرست عملیات (گزارش‌های محدود به عملکرد خود)", "policy": "سرپرست عملیات (گزارش‌های محدود به عملکرد خود)"},
-    {"name": "فروش و خدمات (گزارش محدود به عملکرد خود)", "policy": "فروش و خدمات (گزارش محدود به عملکرد خود)"},
-    {"name": "ثبت خرید و انبارداری (گزارش محدود به خریدهای خود)", "policy": "ثبت خرید و انبارداری (گزارش محدود به خریدهای خود)"},
-]
-
-DASHBOARD_PERMISSION_ACTIONS = [
-    ("metric.sales_today", "فروش امروز"),
-    ("metric.profit_today", "سود فروش امروز"),
-    ("metric.sales_count_today", "تعداد فروش امروز"),
-    ("metric.purchase_today", "خرید امروز"),
-    ("metric.total_stock", "کل موجودی انبار"),
-    ("metric.low_stock_count", "تعداد کالاهای کم‌موجود"),
-    ("metric.supplier_debt", "بدهی تأمین‌کنندگان"),
-    ("metric.service_profit_today", "سود خدمات امروز"),
-    ("table.low_stock", "جدول هشدار موجودی"),
-    ("table.employee_performance", "جدول عملکرد فروشندگان"),
-]
-
-PERMISSION_GROUPS = [
-    (
-        "داشبورد", "dashboard",
-        [("view", "مشاهده")] + DASHBOARD_PERMISSION_ACTIONS,
-    ),
-    ("مدیریت کالاها", "products", [
-        ("view", "مشاهده"), ("create", "ثبت"), ("edit", "ویرایش"), ("delete", "حذف"),
-    ]),
-    ("ثبت خرید و محموله‌ها", "batches", [
-        ("view", "مشاهده"), ("create", "ثبت"), ("edit", "ویرایش"), ("delete", "حذف"),
-    ]),
-    ("ثبت فروش", "sales", [
-        ("view", "مشاهده"), ("create", "ثبت"), ("edit", "ویرایش"), ("delete", "حذف"),
-    ]),
-    ("پیش‌فاکتورها", "proforma", [
-        ("view", "مشاهده"), ("create", "ثبت"), ("edit", "ویرایش"), ("delete", "حذف"),
-    ]),
-    ("میز خدمت", "services", [
-        ("view", "مشاهده"), ("create", "ثبت"), ("edit", "ویرایش"), ("delete", "حذف"),
-    ]),
-    ("ارتقای کالا", "upgrades", [
-        ("view", "مشاهده"), ("create", "ثبت"), ("edit", "ویرایش"), ("delete", "حذف"),
-    ]),
-    ("تأمین‌کنندگان و پرداخت‌ها", "suppliers", [
-        ("view", "مشاهده"), ("create", "ثبت"), ("edit", "ویرایش"), ("delete", "حذف"),
-    ]),
-    ("مشتریان و اقساط", "customers", [
-        ("view", "مشاهده"), ("create", "ثبت"), ("edit", "ویرایش"), ("delete", "حذف"),
-    ]),
-    ("گزارش‌های جامع", "reports", [
-        ("view", "مشاهده"), ("export", "خروجی اکسل"),
-    ]),
-    ("گزارش‌های نموداری", "charts", [
-        ("view", "مشاهده"), ("export", "خروجی تصویر/چاپ"),
-    ]),
-    ("مدیریت کاربران", "employees", [
-        ("view", "مشاهده"), ("create", "افزودن"), ("edit", "ویرایش"),
-        ("delete", "حذف"), ("manage_access", "مدیریت سطوح دسترسی"),
-    ]),
-    ("تنظیمات", "settings", [
-        ("view", "مشاهده"), ("edit", "ویرایش تنظیمات"),
-        ("manage_database", "مدیریت پایگاه داده و پشتیبان"),
-        ("manage_access", "مدیریت مجوزها"),
-    ]),
-    ("خروجی موجودی همکار", "inventory_export", [("export", "تهیه خروجی")]),
-]
-ALL_PERMISSION_KEYS = tuple(
-    f"{module}.{action}"
-    for _title, module, actions in PERMISSION_GROUPS
-    for action, _label in actions
-)
-ROLE_PERMISSION_PRESETS = {
-    "دسترسی کامل (مدیر کل)": list(ALL_PERMISSION_KEYS),
-    "مدیر ارشد (بدون مدیریت کارکنان)": [
-        key for key in ALL_PERMISSION_KEYS
-        if not key.startswith("employees.")
-    ],
-    "سرپرست عملیات (گزارش‌های محدود به عملکرد خود)": [
-        "dashboard.view",
-        "dashboard.metric.sales_today", "dashboard.metric.profit_today",
-        "dashboard.metric.sales_count_today", "dashboard.metric.purchase_today",
-        "dashboard.metric.total_stock", "dashboard.metric.low_stock_count",
-        "dashboard.metric.supplier_debt", "dashboard.metric.service_profit_today",
-        "dashboard.table.low_stock", "dashboard.table.employee_performance",
-        "products.view", "batches.view", "sales.view", "proforma.view", "customers.view",
-        "services.view", "upgrades.view", "reports.view", "charts.view",
-    ],
-    "فروش و خدمات (گزارش محدود به عملکرد خود)": [
-        "dashboard.view",
-        "dashboard.metric.sales_today", "dashboard.metric.profit_today",
-        "dashboard.metric.sales_count_today", "dashboard.metric.service_profit_today",
-        "dashboard.table.employee_performance",
-        "sales.view", "sales.create", "sales.edit",
-        "proforma.view", "proforma.create", "proforma.edit",
-        "customers.view", "customers.create", "customers.edit",
-        "services.view", "services.create", "services.edit", "reports.view", "charts.view",
-    ],
-    "ثبت خرید و انبارداری (گزارش محدود به خریدهای خود)": [
-        "dashboard.view",
-        "dashboard.metric.purchase_today", "dashboard.metric.total_stock",
-        "dashboard.metric.low_stock_count", "dashboard.metric.supplier_debt",
-        "dashboard.table.low_stock",
-        "products.view", "batches.view", "batches.create",
-        "batches.edit", "suppliers.view", "reports.view",
-    ],
-}
 
 PERSIAN_WEEKDAYS = {
     0: "شنبه",
@@ -1064,12 +1038,7 @@ def _ask_yes_no(
 
 def format_Signed_diff(actual_unit: int, suggested_unit: int, qty: int) -> str:
     """Format a signed price difference as discount (-) or surcharge (+)."""
-    diff = (int(actual_unit) - int(suggested_unit)) * int(qty)
-    if diff < 0:
-        return f"-{abs(diff):,}"
-    if diff > 0:
-        return f"+{diff:,}"
-    return "0"
+    return pricing_domain.format_signed_diff(actual_unit, suggested_unit, qty)
 
 
 def _report_sort_key(rows_data, headers, mode):
@@ -1291,9 +1260,7 @@ class LoginDialog(QDialog):
             )
             return
         if stored_hash:
-            if not typed_password or (
-                hash_password(typed_password) != stored_hash and typed_password != stored_hash
-            ):
+            if not typed_password or not verify_password(typed_password, stored_hash)[0]:
                 QMessageBox.warning(self, "خطا", "رمز عبور واردشده صحیح نیست.")
                 return
         self.logged_employee = employee
@@ -1396,78 +1363,6 @@ def _prompt_database_password(parent=None, prompt_text="رمز عبور پایگ
     dlg = DatabasePasswordDialog(parent=parent, prompt_text=prompt_text)
     ok = dlg.exec() == QDialog.Accepted
     return (dlg.ed_password.text() if ok else ""), ok
-
-
-class DatetimeMigrationChoiceDialog(QDialog):
-    """3-button dialog when calendar or time format changes."""
-    MIGRATE_ALL = 1
-    APPLY_NEW_ONLY = 2
-    CANCEL = 0
-
-    def __init__(self, from_cal, to_cal, from_time, to_time, parent=None):
-        super().__init__(parent)
-        self.choice = self.CANCEL
-        self.setWindowTitle("تغییر قالب تقویم و ساعت")
-        self.setLayoutDirection(Qt.RightToLeft)
-        self.setFixedSize(520, 260)
-        self.setWindowModality(Qt.WindowModal)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(14)
-
-        from_cal_name = CALENDAR_NAMES_FA.get(from_cal, from_cal)
-        to_cal_name = CALENDAR_NAMES_FA.get(to_cal, to_cal)
-        from_time_name = TIME_FORMAT_NAMES_FA.get(from_time, from_time)
-        to_time_name = TIME_FORMAT_NAMES_FA.get(to_time, to_time)
-
-        msg = (
-            f"قالب تقویم یا ساعت پایگاه داده تغییر کرده است:\n"
-            f"• تقویم: از «{from_cal_name}» به «{to_cal_name}»\n"
-            f"• ساعت: از «{from_time_name}» به «{to_time_name}»\n\n"
-            f"لطفاً نحوه اعمال این تغییر را مشخص نمایید:"
-        )
-        lbl = QLabel(msg)
-        lbl.setWordWrap(True)
-        lbl.setStyleSheet("font-size: 10pt; line-height: 1.6;")
-        layout.addWidget(lbl)
-
-        btn_layout = QHBoxLayout()
-        btn_layout.setSpacing(10)
-
-        btn_migrate_all = QPushButton("تغییر تاریخ و ساعت تمامی اطلاعات قبلی")
-        btn_migrate_all.setStyleSheet("background-color: #0284c7; color: white; font-weight: bold; padding: 8px 10px; border-radius: 6px;")
-        btn_migrate_all.clicked.connect(self._choose_all)
-
-        btn_new_only = QPushButton("اعمال فقط برای جدید")
-        btn_new_only.setStyleSheet("background-color: #059669; color: white; font-weight: bold; padding: 8px 10px; border-radius: 6px;")
-        btn_new_only.clicked.connect(self._choose_new)
-
-        btn_cancel = QPushButton("انصراف")
-        btn_cancel.setStyleSheet("background-color: #6b7280; color: white; font-weight: bold; padding: 8px 10px; border-radius: 6px;")
-        btn_cancel.clicked.connect(self._choose_cancel)
-
-        btn_layout.addWidget(btn_migrate_all)
-        btn_layout.addWidget(btn_new_only)
-        btn_layout.addWidget(btn_cancel)
-
-        layout.addLayout(btn_layout)
-        self.is_dark_theme = apply_dialog_theme(self, parent=parent)
-        btn_migrate_all.setStyleSheet("background-color: #0284c7; color: white; font-weight: bold; padding: 8px 10px; border-radius: 6px;")
-        btn_new_only.setStyleSheet("background-color: #059669; color: white; font-weight: bold; padding: 8px 10px; border-radius: 6px;")
-        btn_cancel.setStyleSheet("background-color: #6b7280; color: white; font-weight: bold; padding: 8px 10px; border-radius: 6px;")
-
-    def _choose_all(self):
-        self.choice = self.MIGRATE_ALL
-        self.accept()
-
-    def _choose_new(self):
-        self.choice = self.APPLY_NEW_ONLY
-        self.accept()
-
-    def _choose_cancel(self):
-        self.choice = self.CANCEL
-        self.reject()
 
 
 class _InventoryColumnChecksProxy:
@@ -1707,8 +1602,8 @@ class DatabaseBootstrapDialog(QDialog):
                 QMessageBox.critical(
                     self,
                     "پایگاه دادهٔ نامعتبر",
-                    "فایل انتخاب‌شده سالم نیست یا با ساختار نسخه 4.1.0 سازگار نیست. "
-                    "مهاجرت خودکار پشتیبانی نمی‌شود؛ برای شروع، یک پایگاه دادهٔ نسخه 4.1.0 بسازید.",
+                    f"فایل انتخاب‌شده سالم نیست یا با ساختار نسخه {APP_VERSION} سازگار نیست. "
+                    f"مهاجرت خودکار پشتیبانی نمی‌شود؛ برای شروع، یک پایگاه دادهٔ نسخه {APP_VERSION} بسازید.",
                 )
                 return
         elif os.path.exists(path) and os.path.getsize(path) > 0:
@@ -1795,7 +1690,7 @@ def select_startup_database_path(parent=None):
     return chosen_path
 
 
-def _resolve_startup_employee(db, parent=None):
+def _resolve_startup_employee(db, parent=None, allow_dialog: bool = True):
     """Select a user at startup whenever there are multiple accounts or any account requires a password."""
     with db.get_connection() as conn:
         employees = conn.execute(
@@ -1815,6 +1710,9 @@ def _resolve_startup_employee(db, parent=None):
             pass
         return emp, True
 
+    if not allow_dialog:
+        return None, False
+
     dialog = LoginDialog(db, parent)
     if dialog.exec() != QDialog.Accepted or not dialog.logged_employee:
         return None, False
@@ -1832,6 +1730,8 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.db = db
         self.active_employee = active_employee
+        if hasattr(self.db, "set_acting_employee"):
+            self.db.set_acting_employee(self.active_employee)
         if license_service is not None:
             self.license_service = license_service
         elif "PYTEST_CURRENT_TEST" in os.environ:
@@ -1895,6 +1795,13 @@ class MainWindow(QMainWindow):
         self._sync_date_widgets_calendar()
         self._apply_employee_permissions(select_first_unlocked=True)
         self._sync_all_default_operators()
+        self._apply_active_language()
+        if getattr(self.db, "_taxonomy_seed_missing", False):
+            if hasattr(self, "statusBar") and self.statusBar() is not None:
+                self.statusBar().showMessage(
+                    "⚠️ فایل ساختار اولیه (default_taxonomy.json) یافت نشد یا نامعتبر بود؛ فهرست کالا و خدمات در وضعیت خالی ایمن ایجاد شد.",
+                    9000,
+                )
 
     def _select_default_operator(self, combo: QComboBox):
         if combo is None or not hasattr(self, "active_employee") or not self.active_employee:
@@ -1924,7 +1831,9 @@ class MainWindow(QMainWindow):
                 self._select_default_operator(cb)
 
     def closeEvent(self, event):
+        self._is_closing = True
         try:
+            datetime_format.ntp_service.shutdown()
             for pop_dlg in list(getattr(self, "_cart_popups", {}).values()):
                 try:
                     if qt_is_valid(pop_dlg):
@@ -1939,10 +1848,16 @@ class MainWindow(QMainWindow):
                 if qt_is_valid(t) and t.isActive():
                     t.stop()
             if hasattr(self, "db") and self.db:
-                with self.db.get_connection() as conn:
-                    conn.commit()
+                try:
+                    with self.db.get_connection() as conn:
+                        conn.commit()
+                        try:
+                            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        except Exception:
+                            pass
+                finally:
                     try:
-                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        self.db.close()
                     except Exception:
                         pass
         except Exception:
@@ -1968,20 +1883,183 @@ class MainWindow(QMainWindow):
             }:
                 label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
 
+    def get_active_language(self) -> str:
+        raw = ""
+        if hasattr(self, "db") and self.db:
+            raw = self.db.get_setting("app_language", "") or self.db.cfg.get("language", "fa")
+        return i18n.normalize_language(raw)
+
+    def _apply_active_language(self):
+        """Translate app-owned UI texts & layout direction according to configured language (fa/en),
+        while strictly preserving default_taxonomy.json values, SKUs, and technical identifiers (§6.7)."""
+        lang = self.get_active_language()
+        is_en = (lang == i18n.LANG_EN)
+        excl = i18n.collect_taxonomy_exclusions(getattr(self, "catalog_config", None))
+        app = QApplication.instance()
+        if app is not None:
+            app.setLayoutDirection(Qt.LeftToRight if is_en else Qt.RightToLeft)
+        self.setLayoutDirection(Qt.LeftToRight if is_en else Qt.RightToLeft)
+        if hasattr(self, "top_bar") and self.top_bar is not None:
+            self.top_bar.setLayoutDirection(Qt.LeftToRight)
+
+        cart_roots = [
+            b for b in (
+                getattr(self, n, None)
+                for n in ("batch_cart_box", "sale_cart_box", "pf_cart_box", "srv_cart_box")
+            )
+            if b is not None and b.parentWidget() is None
+        ]
+        ui_roots = [self] + cart_roots
+
+        # Preserve explicit print button caption invariant ("چاپ" / "Print")
+        for root_w in ui_roots:
+            for btn in root_w.findChildren(QPushButton):
+                if btn.objectName() == "hoverSidebarItem":
+                    continue
+                cur = btn.text()
+                if cur in ("چاپ", "Print"):
+                    btn.setText(i18n.t("action.print", lang))
+                else:
+                    new_txt = i18n.translate_ui_text(cur, lang, excluded_values=excl)
+                    if new_txt != cur:
+                        btn.setText(new_txt)
+                tip = btn.toolTip()
+                if tip:
+                    new_tip = i18n.translate_ui_text(tip, lang, excluded_values=excl)
+                    if new_tip != tip:
+                        btn.setToolTip(new_tip)
+
+        for root_w in ui_roots:
+            for lbl in root_w.findChildren(QLabel):
+                obj_name = lbl.objectName()
+                if obj_name in ("lbl_live_clock", "lbl_active_user", "activeUser", "activeDbPath", "lbl_store_name"):
+                    continue
+                if obj_name not in {"reportSummary", "saleSummary", "settingsHint"} and lbl.text().strip() not in ("/", ""):
+                    lbl.setLayoutDirection(Qt.LeftToRight if is_en else Qt.RightToLeft)
+                    lbl.setAlignment((Qt.AlignLeft if is_en else Qt.AlignRight) | Qt.AlignVCenter)
+                cur = lbl.text()
+                new_txt = i18n.translate_ui_text(cur, lang, excluded_values=excl)
+                if new_txt != cur:
+                    lbl.setText(new_txt)
+
+        for root_w in ui_roots:
+            for chk in root_w.findChildren(QCheckBox):
+                chk.setLayoutDirection(Qt.LeftToRight if is_en else Qt.RightToLeft)
+                cur = chk.text()
+                new_txt = i18n.translate_ui_text(cur, lang, excluded_values=excl)
+                if new_txt != cur:
+                    chk.setText(new_txt)
+
+        for root_w in ui_roots:
+            for rb in root_w.findChildren(QRadioButton):
+                rb.setLayoutDirection(Qt.LeftToRight if is_en else Qt.RightToLeft)
+                cur = rb.text()
+                new_txt = i18n.translate_ui_text(cur, lang, excluded_values=excl)
+                if new_txt != cur:
+                    rb.setText(new_txt)
+
+        for gb in self.findChildren(QGroupBox) + cart_roots:
+            gb.setLayoutDirection(Qt.LeftToRight if is_en else Qt.RightToLeft)
+            gb.setAlignment(Qt.AlignLeft if is_en else Qt.AlignRight)
+            cur = gb.title()
+            new_txt = i18n.translate_ui_text(cur, lang, excluded_values=excl)
+            if new_txt != cur:
+                gb.setTitle(new_txt)
+
+        if hasattr(self, "tabs") and hasattr(self.tabs, "count"):
+            self.tabs.setLayoutDirection(Qt.LeftToRight if is_en else Qt.RightToLeft)
+            for idx in range(self.tabs.count()):
+                cur_t = self.tabs._titles[idx] if idx < len(self.tabs._titles) else ""
+                if cur_t:
+                    new_t = i18n.translate_ui_text(cur_t, lang, excluded_values=excl)
+                    if new_t != cur_t:
+                        self.tabs.setTabText(idx, new_t)
+
+        for tw in self.findChildren(QTabWidget):
+            tw.setLayoutDirection(Qt.LeftToRight if is_en else Qt.RightToLeft)
+            for i in range(tw.count()):
+                cur_t = tw.tabText(i)
+                new_t = i18n.translate_ui_text(cur_t, lang, excluded_values=excl)
+                if new_t != cur_t:
+                    tw.setTabText(i, new_t)
+
+        for root_w in ui_roots:
+            for tbl in root_w.findChildren(QTableWidget):
+                tbl.setLayoutDirection(Qt.LeftToRight if is_en else Qt.RightToLeft)
+                for c in range(tbl.columnCount()):
+                    hi = tbl.horizontalHeaderItem(c)
+                    if hi is not None:
+                        cur_h = hi.text()
+                        new_h = i18n.translate_ui_text(cur_h, lang, excluded_values=excl)
+                        if new_h != cur_h:
+                            hi.setText(new_h)
+
+        # Translate QLineEdit placeholder hints (never mutating entered values or taxonomy inputs)
+        for root_w in ui_roots:
+            for le in root_w.findChildren(QLineEdit):
+                ph = le.placeholderText()
+                if ph:
+                    new_ph = i18n.translate_ui_text(ph, lang, excluded_values=excl)
+                    if new_ph != ph:
+                        le.setPlaceholderText(new_ph)
+
+        # Translate app-owned QComboBox display labels (preserving taxonomy, IANA zones, and editable hosts)
+        for combo_attr in ("cb_calendar_format", "cb_time_format", "cb_emp_perf_preset", "cb_rep_type"):
+            cb = getattr(self, combo_attr, None)
+            if cb is not None and hasattr(cb, "count"):
+                cb.blockSignals(True)
+                for i in range(cb.count()):
+                    cur_i = cb.itemText(i)
+                    new_i = i18n.translate_ui_text(cur_i, lang, excluded_values=excl)
+                    if new_i != cur_i:
+                        cb.setItemText(i, new_i)
+                cb.blockSignals(False)
+        ntp_cb = getattr(self, "cb_ntp_server", None)
+        if ntp_cb is not None and ntp_cb.count() > 0 and str(ntp_cb.itemData(0) or "") == "":
+            cur_0 = ntp_cb.itemText(0)
+            new_0 = i18n.translate_ui_text(cur_0, lang, excluded_values=excl)
+            if new_0 != cur_0:
+                ntp_cb.blockSignals(True)
+                ntp_cb.setItemText(0, new_0)
+                ntp_cb.blockSignals(False)
+
+        shop_name = (self.db.get_setting("shop_name", "فروشگاه من") or "فروشگاه من").strip()
+        self.setWindowTitle(
+            bidi_isolate_text(f"{i18n.t('app.title_prefix', lang)} | {shop_name}")
+        )
+        if hasattr(self, "_apply_styles"):
+            self._apply_styles()
+
     def get_active_calendar(self) -> str:
         return self.db.get_setting("calendar_format", "jalali") or "jalali"
 
     def get_active_time_format(self) -> str:
         return self.db.get_setting("time_format", "24h") or "24h"
 
+    def get_business_timezone(self) -> str:
+        raw_tz = self.db.get_setting("business_timezone", "") or self.db.cfg.get("business_timezone", datetime_format.DEFAULT_TIMEZONE)
+        return datetime_format.normalize_timezone_name(raw_tz)
+
+    def get_display_timezone(self) -> str:
+        raw_tz = (
+            self.db.get_setting("display_timezone", "")
+            or self.db.cfg.get("display_timezone", "")
+            or self.get_business_timezone()
+        )
+        return datetime_format.normalize_timezone_name(raw_tz)
+
+    def get_active_timezone(self) -> str:
+        """Display timezone used for UI clock, report/table UTC rendering, and print timestamps."""
+        return self.get_display_timezone()
+
     def get_today_date_str(self) -> str:
-        return datetime_format.get_today_date(self.get_active_calendar())
+        return datetime_format.get_today_date(self.get_active_calendar(), tz_name=self.get_active_timezone())
 
     def get_now_time_str(self) -> str:
-        return datetime_format.get_now_time(self.get_active_time_format())
+        return datetime_format.get_now_time(self.get_active_time_format(), tz_name=self.get_active_timezone())
 
     def get_now_datetime_str(self) -> str:
-        return datetime_format.get_now_datetime(self.get_active_calendar(), self.get_active_time_format())
+        return datetime_format.get_now_datetime(self.get_active_calendar(), self.get_active_time_format(), tz_name=self.get_active_timezone())
 
     def _sync_date_widgets_calendar(self):
         cal = self.get_active_calendar()
@@ -1990,17 +2068,25 @@ class MainWindow(QMainWindow):
             "dt_sale_date",
             "dt_war_start",
             "dt_war_end",
+            "dt_pf_date",
+            "dt_pf_valid_until",
+            "dt_pf_war_start",
+            "dt_pf_war_end",
             "dt_upg_date",
             "dt_rep_from",
             "dt_rep_to",
-            "dt_inst_start",
             "dt_inst_pay_date",
+            "dt_sup_inst_pay_date",
+            "dt_cust_cash_due",
+            "dt_sup_cash_due",
             "dt_chart_from",
             "dt_chart_to",
+            "dt_emp_perf_from",
+            "dt_emp_perf_to",
         ):
             widget = getattr(self, attr, None)
             if widget is not None and hasattr(widget, "set_calendar_format"):
-                widget.set_calendar_format(cal, convert_existing=False)
+                widget.set_calendar_format(cal, convert_existing=True)
 
     def _switch_active_employee(self):
         with self.db.get_connection() as conn:
@@ -2015,6 +2101,8 @@ class MainWindow(QMainWindow):
         dialog = LoginDialog(self.db, self)
         if dialog.exec() == QDialog.Accepted and dialog.logged_employee:
             self.active_employee = dialog.logged_employee
+            if hasattr(self.db, "set_acting_employee"):
+                self.db.set_acting_employee(self.active_employee)
             self._update_active_user_badge()
             self._apply_employee_permissions()
             self.refresh_all_data()
@@ -2619,9 +2707,10 @@ class MainWindow(QMainWindow):
             self._apply_styles()
             self._style_top_bar()
             is_dark = self.db.cfg["theme"] == "dark"
-            self.btn_theme.setText("☀️ حالت روشن" if is_dark else "🌙 حالت تاریک")
+            lang_cur = self.get_active_language() if hasattr(self, "get_active_language") else "fa"
+            self.btn_theme.setText(i18n.translate_ui_text("☀️ حالت روشن" if is_dark else "🌙 حالت تاریک", lang_cur))
             self.btn_theme.setToolTip(
-                "تغییر به پوسته روشن برنامه" if is_dark else "تغییر به پوسته تاریک برنامه"
+                i18n.translate_ui_text("تغییر به پوسته روشن برنامه" if is_dark else "تغییر به پوسته تاریک برنامه", lang_cur)
             )
             self._update_license_banner()
         finally:
@@ -2662,14 +2751,21 @@ class MainWindow(QMainWindow):
                     self._table_default_stretch.get(table_key, True)
                 )
         self._tables_auto_fit = enable_auto_fit
+        lang_cur = self.get_active_language() if hasattr(self, "get_active_language") else "fa"
         self.btn_table_width.setText(
-            "↔️ عرض پیش‌فرض ستون‌ها" if self._tables_auto_fit
-            else "↔️ تنظیم عرض ستون‌ها"
+            i18n.translate_ui_text(
+                "↔️ عرض پیش‌فرض ستون‌ها" if self._tables_auto_fit
+                else "↔️ تنظیم عرض ستون‌ها",
+                lang_cur,
+            )
         )
         self.btn_table_width.setToolTip(
-            "بازگردانی عرض ستون‌های تمام جدول‌ها به اندازه پیش‌فرض"
-            if self._tables_auto_fit
-            else "تنظیم خودکار عرض ستون‌ها متناسب با محتوای تمام جدول‌ها"
+            i18n.translate_ui_text(
+                "بازگردانی عرض ستون‌های تمام جدول‌ها به اندازه پیش‌فرض"
+                if self._tables_auto_fit
+                else "تنظیم خودکار عرض ستون‌ها متناسب با محتوای تمام جدول‌ها",
+                lang_cur,
+            )
         )
         self._refresh_visual_layout()
 
@@ -2851,8 +2947,11 @@ class MainWindow(QMainWindow):
             if page_index < 0:
                 continue
             module = tab_modules[page_index]
-            label = button.text().strip()
-            if button.objectName() == "btnDanger" or any(
+            raw_label = button.text().strip()
+            label = i18n.translate_ui_text(raw_label, "fa")
+            if button is getattr(self, "btn_manage_emp_pass", None):
+                action = "edit"
+            elif button.objectName() == "btnDanger" or any(
                 token in label for token in ("حذف", "🗑")
             ):
                 action = "delete"
@@ -2965,10 +3064,33 @@ class MainWindow(QMainWindow):
                 cat_widget.setEnabled(can_edit_settings)
         if hasattr(self, "gb_gen"):
             self.gb_gen.setEnabled(can_edit_settings)
-        if hasattr(self, "gb_security"):
-            self.gb_security.setEnabled(
-                write_allowed and ("settings.edit" in grants or "settings.manage_access" in grants) and "settings.view" in grants
+        if hasattr(self, "btn_save_settings"):
+            self.btn_save_settings.setEnabled(
+                write_allowed and "settings.view" in grants and (
+                    "settings.edit" in grants or "settings.manage_access" in grants or "settings.manage_database" in grants
+                )
             )
+        if hasattr(self, "gb_login_policy"):
+            self.gb_login_policy.setEnabled(can_edit_settings)
+        if hasattr(self, "gb_db_pwd"):
+            self.gb_db_pwd.setEnabled(
+                write_allowed and "settings.manage_database" in grants and "settings.view" in grants
+            )
+        if hasattr(self, "gb_auto_bk"):
+            can_db_view = "settings.manage_database" in grants and "settings.view" in grants
+            self.gb_auto_bk.setEnabled(can_db_view)
+            for bk_cfg_w in (
+                getattr(self, "chk_auto_bk", None),
+                getattr(self, "ed_auto_bk_dir", None),
+                getattr(self, "btn_browse_bk_dir", None),
+                getattr(self, "sp_bk_interval", None),
+                getattr(self, "sp_bk_retention", None),
+                getattr(self, "btn_restore_bk", None),
+            ):
+                if bk_cfg_w is not None:
+                    bk_cfg_w.setEnabled(write_allowed and can_db_view)
+            if hasattr(self, "btn_manual_bk") and self.btn_manual_bk is not None:
+                self.btn_manual_bk.setEnabled(can_db_view)
         for export_btn in (
             getattr(self, "btn_export_prod_tax_section", None),
             getattr(self, "btn_export_prod_tax_full", None),
@@ -2996,9 +3118,13 @@ class MainWindow(QMainWindow):
         input_bg = "#1e293b" if dark else "#ffffff"
         alternate = "#1a253a" if dark else "#eff4fa"
         border = "#334155" if dark else "#cbd5e1"
-        hover = "#26344d" if dark else "#e0e7ff"
+        hover = "#223047" if dark else "#eef3f9"
+        sel_bg = "#1e3a5f" if dark else "#dbeafe"
+        sel_fg = "#f8fafc" if dark else "#0f172a"
         accent = "#38bdf8" if dark else "#2563eb"
         version_color = "#93c5fd" if dark else "#1d4ed8"
+        disabled_bg = "#1e293b" if dark else "#e2e8f0"
+        disabled_fg = "#64748b" if dark else "#94a3b8"
         self.setStyleSheet(f"""
             QMainWindow, QWidget {{
                 font-family: 'Segoe UI', 'Tahoma', sans-serif; font-size: 13px;
@@ -3033,7 +3159,7 @@ class MainWindow(QMainWindow):
             }}
             QComboBox QAbstractItemView {{
                 background: {input_bg}; color: {text}; border: 1px solid {border};
-                selection-background-color: #2563eb; selection-color: #ffffff;
+                selection-background-color: {sel_bg}; selection-color: {sel_fg};
                 outline: none; padding: 3px;
             }}
             QComboBox QAbstractItemView::item {{ padding: 5px 8px; }}
@@ -3044,7 +3170,7 @@ class MainWindow(QMainWindow):
             }}
             QListWidget::item {{ padding: 5px 7px; border-radius: 4px; }}
             QListWidget::item:hover {{ background: {hover}; color: {text}; }}
-            QListWidget::item:selected {{ background: #2563eb; color: #ffffff; }}
+            QListWidget::item:selected {{ background: {sel_bg}; color: {sel_fg}; }}
             QListWidget#recentDatabasesList::item {{
                 padding: 0px; border: none; background: transparent;
             }}
@@ -3059,23 +3185,87 @@ class MainWindow(QMainWindow):
             QWidget#databaseRecentRow:hover {{
                 background: {alternate}; border: 1px solid {accent};
             }}
-            QPushButton {{ background-color: {"#2563eb" if dark else "#1d4ed8"}; color: #ffffff;
-                border: 1px solid {"#3b82f6" if dark else "#1e40af"};
-                border-radius: 6px; padding: 6px 14px; font-weight: bold; }}
-            QPushButton:hover {{ background-color: {"#1d4ed8" if dark else "#1e40af"}; border-color: #60a5fa; }}
-            QPushButton#btnDanger {{ background-color: {"#dc2626" if dark else "#dc2626"}; color: #ffffff; border-color: #b91c1c; }}
-            QPushButton#btnDanger:hover {{ background-color: #b91c1c; border-color: #f87171; }}
-            QPushButton#btnSuccess {{ background-color: {"#059669" if dark else "#059669"}; color: #ffffff; border-color: #047857; }}
-            QPushButton#btnSuccess:hover {{ background-color: #047857; border-color: #34d399; }}
-            QPushButton#btnAccent {{ background-color: {"#0891b2" if dark else "#0284c7"}; color: #ffffff;
-                border-color: {"#06b6d4" if dark else "#0369a1"}; }}
-            QPushButton#btnAccent:hover {{ background-color: {"#0e7490" if dark else "#0369a1"}; border-color: #38bdf8; }}
-            QPushButton#btnPurple {{ background-color: {"#7c3aed" if dark else "#6d28d9"}; color: #ffffff;
-                border-color: {"#8b5cf6" if dark else "#5b21b6"}; }}
-            QPushButton#btnPurple:hover {{ background-color: {"#6d28d9" if dark else "#5b21b6"}; border-color: #a78bfa; }}
-            QPushButton#btnSecondary {{ background-color: {"#334155" if dark else "#64748b"}; color: #ffffff;
-                border-color: {"#475569" if dark else "#475569"}; }}
-            QPushButton#btnSecondary:hover {{ background-color: {"#475569" if dark else "#475569"}; border-color: #94a3b8; }}
+            QPushButton {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {"rgba(16,185,129,0.88)" if dark else "rgba(5,150,105,0.90)"}, stop:1 {"rgba(5,150,105,0.96)" if dark else "rgba(4,120,87,0.97)"});
+                color: #ffffff;
+                border: 1px solid {"rgba(110,231,183,0.45)" if dark else "rgba(52,211,153,0.55)"};
+                border-radius: 6px; padding: 6px 14px; font-weight: bold;
+            }}
+            QPushButton:hover {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(16,185,129,0.98), stop:1 rgba(5,150,105,1.0));
+                border-color: #6ee7b7;
+            }}
+            QPushButton:focus {{ border: 2px solid {"#fef08a" if dark else "#0f172a"}; }}
+            QPushButton:disabled,
+            QPushButton#btnSuccess:disabled,
+            QPushButton#btnEdit:disabled,
+            QPushButton#btnCart:disabled,
+            QPushButton#btnDanger:disabled,
+            QPushButton#btnAccent:disabled,
+            QPushButton#btnPurple:disabled,
+            QPushButton#btnSecondary:disabled,
+            QPushButton#btnSettingsLicense:disabled {{
+                background: {disabled_bg}; color: {disabled_fg}; border-color: {border};
+            }}
+            QPushButton#btnSuccess {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {"rgba(16,185,129,0.88)" if dark else "rgba(5,150,105,0.90)"}, stop:1 {"rgba(5,150,105,0.96)" if dark else "rgba(4,120,87,0.97)"});
+                color: #ffffff;
+                border: 1px solid {"rgba(110,231,183,0.45)" if dark else "rgba(52,211,153,0.55)"};
+            }}
+            QPushButton#btnSuccess:hover {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(16,185,129,0.98), stop:1 rgba(5,150,105,1.0));
+                border-color: #6ee7b7;
+            }}
+            QPushButton#btnEdit {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {"rgba(59,130,246,0.88)" if dark else "rgba(37,99,235,0.90)"}, stop:1 {"rgba(37,99,235,0.96)" if dark else "rgba(29,78,216,0.97)"});
+                color: #ffffff;
+                border: 1px solid {"rgba(147,197,253,0.48)" if dark else "rgba(96,165,250,0.55)"};
+            }}
+            QPushButton#btnEdit:hover {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(59,130,246,0.98), stop:1 rgba(29,78,216,1.0));
+                border-color: #93c5fd;
+            }}
+            QPushButton#btnCart {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {"rgba(249,115,22,0.90)" if dark else "rgba(234,88,12,0.92)"}, stop:1 {"rgba(234,88,12,0.97)" if dark else "rgba(194,65,12,0.98)"});
+                color: #ffffff;
+                border: 1px solid {"rgba(253,186,116,0.52)" if dark else "rgba(251,146,60,0.58)"};
+            }}
+            QPushButton#btnCart:hover {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(249,115,22,0.98), stop:1 rgba(234,88,12,1.0));
+                border-color: #fdba74;
+            }}
+            QPushButton#btnDanger {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(239,68,68,0.88), stop:1 rgba(185,28,28,0.97));
+                color: #ffffff; border: 1px solid rgba(252,165,165,0.45);
+            }}
+            QPushButton#btnDanger:hover {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(220,38,38,0.98), stop:1 rgba(185,28,28,1.0));
+                border-color: #f87171;
+            }}
+            QPushButton#btnAccent {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(8,145,178,0.88), stop:1 rgba(14,116,144,0.97));
+                color: #ffffff; border: 1px solid rgba(103,232,249,0.45);
+            }}
+            QPushButton#btnAccent:hover {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(6,182,212,0.96), stop:1 rgba(14,116,144,1.0));
+                border-color: #38bdf8;
+            }}
+            QPushButton#btnPurple {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(124,58,237,0.88), stop:1 rgba(91,33,182,0.97));
+                color: #ffffff; border: 1px solid rgba(196,181,253,0.45);
+            }}
+            QPushButton#btnPurple:hover {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(139,92,246,0.96), stop:1 rgba(91,33,182,1.0));
+                border-color: #a78bfa;
+            }}
+            QPushButton#btnSecondary {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {"rgba(71,85,105,0.86)" if dark else "rgba(100,116,139,0.88)"}, stop:1 {"rgba(51,65,85,0.95)" if dark else "rgba(71,85,105,0.96)"});
+                color: #ffffff; border: 1px solid {"rgba(148,163,184,0.42)" if dark else "rgba(148,163,184,0.50)"};
+            }}
+            QPushButton#btnSecondary:hover {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #64748b, stop:1 #475569);
+                border-color: #cbd5e1;
+            }}
             QToolTip {{
                 background-color: {"#0f172a" if dark else "#1e293b"};
                 color: #f8fafc;
@@ -3086,11 +3276,13 @@ class MainWindow(QMainWindow):
                 font-weight: 600;
             }}
             QPushButton#btnSettingsLicense {{
-                background-color: {"#0d9488" if dark else "#0f766e"}; color: #ffffff;
-                border: none; border-radius: 6px; padding: 7px 14px; font-weight: bold;
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {"rgba(20,184,166,0.90)" if dark else "rgba(15,118,110,0.92)"}, stop:1 {"rgba(13,148,136,0.97)" if dark else "rgba(17,94,89,0.97)"});
+                color: #ffffff; border: 1px solid {"rgba(94,234,212,0.45)" if dark else "rgba(45,212,191,0.52)"};
+                border-radius: 6px; padding: 7px 14px; font-weight: bold;
             }}
             QPushButton#btnSettingsLicense:hover {{
-                background-color: {"#14b8a6" if dark else "#0d9488"};
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {"rgba(45,212,191,0.96)" if dark else "rgba(13,148,136,0.98)"}, stop:1 {"rgba(13,148,136,1.0)" if dark else "rgba(15,118,110,1.0)"});
+                border-color: #5eead4;
             }}
             QPushButton#collapsibleSectionHeader {{
                 background: {panel}; color: {text}; border: 1px solid {border};
@@ -3113,14 +3305,14 @@ class MainWindow(QMainWindow):
                 border-radius: 8px;
                 padding: 7px 10px;
                 font-weight: 600;
-                text-align: left;
+                text-align: {"left" if (hasattr(self, "get_active_language") and self.get_active_language() == "en") else "right"};
             }}
             QPushButton#hoverSidebarItem[navExpanded="false"] {{
                 text-align: center;
                 padding: 7px 4px;
             }}
             QPushButton#hoverSidebarItem[navExpanded="true"] {{
-                text-align: left;
+                text-align: {"left" if (hasattr(self, "get_active_language") and self.get_active_language() == "en") else "right"};
                 padding: 7px 12px;
             }}
             QPushButton#hoverSidebarItem:hover {{
@@ -3140,6 +3332,9 @@ class MainWindow(QMainWindow):
                 alternate-background-color: {alternate}; gridline-color: {border};
                 border: 1px solid {border}; border-radius: 6px; }}
             QTableWidget::item:hover {{ background: {hover}; color: {text}; }}
+            QTableWidget::item:selected, QTableWidget::item:selected:active, QTableWidget::item:selected:!active {{
+                background-color: {sel_bg}; color: {sel_fg};
+            }}
             QHeaderView::section {{ background-color: #334155; color: #ffffff; font-weight: bold;
                 padding: 7px; border: none; }}
             QTabWidget::pane {{ border: 1px solid {border}; background: {bg}; }}
@@ -3206,6 +3401,7 @@ class MainWindow(QMainWindow):
         shop_name = (self.db.get_setting("shop_name", "فروشگاه من") or "فروشگاه من").strip()
         title_lbl = QLabel(bidi_isolate_text(f"دقیق | {shop_name}"))
         self.lbl_store_name = title_lbl
+        self.lbl_store_name.setObjectName("lbl_store_name")
         title_lbl.setStyleSheet(
             "color: #ffffff; font-size: 15px; font-weight: bold; "
             "background: rgba(255,255,255,0.14); border: 1px solid rgba(255,255,255,0.22); "
@@ -3220,6 +3416,7 @@ class MainWindow(QMainWindow):
         title_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
 
         self.lbl_live_clock = QLabel()
+        self.lbl_live_clock.setObjectName("lbl_live_clock")
         self.lbl_live_clock.setStyleSheet(
             "color: #38bdf8; font-size: 12px; font-weight: bold; background: rgba(255,255,255,0.08); padding: 4px 8px; border-radius: 6px;"
         )
@@ -3591,6 +3788,21 @@ class MainWindow(QMainWindow):
             self.backup_timer = QTimer(self)
             self.backup_timer.timeout.connect(self._run_periodic_backup)
             self._restart_backup_timer()
+
+            try:
+                ntp_en = str(self.db.get_setting("ntp_enabled", "1")).strip() in ("1", "true", "True")
+                ntp_srv = str(self.db.get_setting("ntp_server", "") or self.db.cfg.get("ntp_server") or "").strip()
+                ntp_list_raw = self.db.get_setting("ntp_servers", "")
+                ntp_list_cfg = json.loads(ntp_list_raw) if ntp_list_raw else (self.db.cfg.get("ntp_servers") or None)
+                datetime_format.ntp_service.configure(
+                    enabled=ntp_en,
+                    preferred_server=ntp_srv,
+                    server_configs=ntp_list_cfg,
+                )
+                if ntp_en:
+                    datetime_format.ntp_service.sync_async(timeout=1.2)
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -3650,25 +3862,51 @@ class MainWindow(QMainWindow):
         self._restart_backup_timer()
 
     def _update_clock(self):
+        if getattr(self, "_is_closing", False) or not qt_is_valid(self) or not qt_is_valid(getattr(self, "lbl_live_clock", None)):
+            return
         cal = self.get_active_calendar()
         tf = self.get_active_time_format()
-        today_g = date.today()
+        tz_name = self.get_active_timezone()
+        today_g = datetime_format.today_gregorian(tz_name=tz_name)
         # Python date.weekday(): Mon=0 .. Sun=6 -> Saturday=0 .. Friday=6
         w_day = PERSIAN_WEEKDAYS.get((today_g.weekday() + 2) % 7, "")
-        date_str = datetime_format.get_today_date(cal)
-        time_str = datetime_format.get_now_time(tf)
+        date_str = datetime_format.get_today_date(cal, tz_name=tz_name)
+        time_str = datetime_format.get_now_time(tf, tz_name=tz_name)
         cal_title = CALENDAR_NAMES_FA.get(cal, "شمسی")
+        tz_snap = datetime_format.timezone_snapshot_label(tz_name)
+        ntp_st = datetime_format.ntp_service.get_status()
+        if ntp_st.get("status") == "synced":
+            ntp_note = f"همگام با NTP ({ntp_st.get('server')})"
+        elif ntp_st.get("enabled"):
+            ntp_note = "ساعت محلی سیستم (آفلاین / در انتظار همگام‌سازی)"
+        else:
+            ntp_note = "همگام‌سازی NTP غیرفعال"
         self.lbl_live_clock.setText(
             f"📅 {date_str}  |  ⏰ \u200e{time_str}"
         )
         self.lbl_live_clock.setToolTip(
-            f"تاریخ {cal_title}: {w_day} {date_str}\nساعت محلی: \u200e{time_str}"
+            f"تاریخ {cal_title}: {w_day} {date_str}\n"
+            f"منطقه زمانی: \u200e{tz_snap}\n"
+            f"وضعیت ساعت: {ntp_note}"
         )
+        if hasattr(self, "lbl_ntp_status"):
+            self._refresh_ntp_status_label(ntp_st)
 
     def _export_safe_inventory(self):
         if not self._require_license_feature("partner_export"):
             return
-        default_file = get_next_excel_filename(os.path.expanduser("~"), "R")
+        if "inventory_export.export" not in self._permission_grants() or self._is_scoped_access():
+            QMessageBox.warning(
+                self, "عدم دسترسی",
+                "حساب کاربری فعلی مجاز به تهیه خروجی جامع موجودی همکار نیست.",
+            )
+            return
+        default_file = get_next_excel_filename(
+            os.path.expanduser("~"),
+            "R",
+            cal_type=self.get_active_calendar(),
+            tz_name=self.get_active_timezone(),
+        )
         path, _ = QFileDialog.getSaveFileName(
             self,
             "ذخیره خروجی موجودی همکار",
@@ -3677,7 +3915,7 @@ class MainWindow(QMainWindow):
         )
         if path:
             try:
-                selected_columns = self._get_selected_inventory_export_columns()
+                selected_columns = filter_safe_partner_columns(self._get_selected_inventory_export_columns())
                 if not selected_columns:
                     QMessageBox.warning(
                         self, "خروجی موجودی همکار",
@@ -3689,6 +3927,7 @@ class MainWindow(QMainWindow):
                     path,
                     (self.db.get_setting("shop_name", "فروشگاه من") or "فروشگاه من").strip(),
                     included_columns=selected_columns,
+                    lang=self.get_active_language(),
                 )
                 QMessageBox.information(
                     self,
@@ -3768,6 +4007,10 @@ class MainWindow(QMainWindow):
             "background: rgba(16, 185, 129, 0.20); color: #ecfdf5; "
             "border: 1px solid rgba(110, 231, 183, 0.40); } "
             "QWidget#topBar QPushButton#btnTopExport:hover { background: rgba(16, 185, 129, 0.34); border-color: rgba(167, 243, 208, 0.65); } "
+            "QWidget#topBar QPushButton:disabled, QWidget#topBar QPushButton#btnTopExport:disabled, "
+            "QWidget#topBar QPushButton#btnTopTheme:disabled, QWidget#topBar QPushButton#btnTopWidth:disabled, "
+            "QWidget#topBar QPushButton#btnTopUser:disabled { "
+            "background: rgba(148, 163, 184, 0.16); color: rgba(226, 232, 240, 0.45); border: 1px solid rgba(148, 163, 184, 0.22); } "
             "QWidget#topBar QPushButton#btnTopTheme { "
             "background: rgba(245, 158, 11, 0.18); color: #fffbeb; "
             "border: 1px solid rgba(252, 211, 77, 0.38); } "
@@ -3838,27 +4081,34 @@ class MainWindow(QMainWindow):
             "btnTopWidth",
             "btnTopUser",
         }
-        for btn in self.findChildren(QPushButton):
-            btn.setCursor(Qt.PointingHandCursor)
-            txt = str(btn.text() or "").strip()
-            obj = btn.objectName()
-            if obj not in protected_names:
-                if any(tok in txt for tok in ("حذف", "❌", "🗑", "برگشت خورد")):
-                    btn.setObjectName("btnDanger")
-                elif any(tok in txt for tok in ("ثبت", "✅")):
-                    if obj == "btnSuccess":
-                        btn.setObjectName("")
-                elif any(tok in txt for tok in ("اقلام فاکتور", "افزودن به فاکتور", "افزودن به پیش فاکتور", "➕", "📋")):
-                    btn.setObjectName("btnAccent")
-                elif any(tok in txt for tok in ("چاپ", "پیش‌نمایش", "خروجی", "Word", "PDF", "🖨️", "📄")):
-                    btn.setObjectName("btnPurple")
-                elif any(tok in txt for tok in ("تأیید", "وصول", "ذخیره", "ویرایش", "💾", "✏️")):
-                    btn.setObjectName("btnSuccess")
-                elif not obj and any(tok in txt for tok in ("پاک", "انصراف", "بازگشت", "تغییر نام", "انتقال")):
-                    btn.setObjectName("btnSecondary")
-            if not btn.toolTip().strip() and txt:
-                clean_lbl = txt.lstrip("➕✏️🗑️💾✅❌🧹🖨️📄📝📑📦🔧🔑📤📥🗂️⬆️⬇️🔍🔄🔒☀️🌙↔️ ").strip() or txt
-                btn.setToolTip(f"{clean_lbl}")
+        polish_roots = [self] + [
+            b for b in (
+                getattr(self, n, None)
+                for n in ("batch_cart_box", "sale_cart_box", "pf_cart_box", "srv_cart_box")
+            )
+            if b is not None and b.parentWidget() is None
+        ]
+        for root_w in polish_roots:
+            for btn in root_w.findChildren(QPushButton):
+                btn.setCursor(Qt.PointingHandCursor)
+                txt = str(btn.text() or "").strip()
+                obj = btn.objectName()
+                if obj not in protected_names and btn is not getattr(self, "btn_manage_emp_pass", None):
+                    if any(tok in txt for tok in ("حذف", "❌", "🗑", "برگشت خورد")):
+                        btn.setObjectName("btnDanger")
+                    elif any(tok in txt for tok in ("اقلام فاکتور", "افزودن به فاکتور", "افزودن به پیش فاکتور", "افزودن به پیش‌فاکتور")):
+                        btn.setObjectName("btnCart")
+                    elif any(tok in txt for tok in ("ویرایش", "اعمال تغییرات", "تغییر نام", "تغییر رمز", "✏️")):
+                        btn.setObjectName("btnEdit")
+                    elif any(tok in txt for tok in ("ثبت", "افزودن", "ایجاد", "تأیید", "وصول", "ذخیره", "✅", "➕", "💾")):
+                        btn.setObjectName("btnSuccess")
+                    elif any(tok in txt for tok in ("چاپ", "پیش‌نمایش", "خروجی", "Word", "PDF", "🖨️", "📄")):
+                        btn.setObjectName("btnPurple")
+                    elif any(tok in txt for tok in ("پاک", "انصراف", "لغو تغییرات", "بازگشت", "انتقال", "بررسی", "بازنشانی")):
+                        btn.setObjectName("btnSecondary")
+                if obj not in protected_names and not btn.toolTip().strip() and txt:
+                    clean_lbl = txt.lstrip("➕✏️🗑️💾✅❌🧹🖨️📄📝📑📦🔧🔑📤📥🗂️⬆️⬇️🔍🔄🔒☀️🌙↔️ ").strip() or txt
+                    btn.setToolTip(f"{clean_lbl}")
 
         for cb in self.findChildren(QComboBox):
             try:
@@ -3939,7 +4189,7 @@ class MainWindow(QMainWindow):
         return self.tabs.addTab(scroll, title)
 
     def _create_table_print_button(self, table, key: str) -> QPushButton:
-        btn_print = QPushButton("🖨️ چاپ")
+        btn_print = QPushButton(i18n.t("action.print", self.get_active_language() if hasattr(self, "db") else "fa"))
         btn_print.setObjectName("btnSecondary")
         btn_print.setMinimumHeight(34)
         btn_print.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
@@ -3965,9 +4215,14 @@ class MainWindow(QMainWindow):
         return rows
 
     def _build_print_shop_info(self) -> dict:
+        allow_profit = ("dashboard.metric.profit_today" in self._permission_grants()) or self._is_full_admin()
         return {
             "shop_name": (self.db.get_setting("shop_name", "فروشگاه دقیق") or "فروشگاه دقیق").strip(),
             "print_time": self.get_now_datetime_str(),
+            "lang": self.get_active_language(),
+            "calendar_mode": self.get_active_calendar(),
+            "tz_name": self.get_active_timezone(),
+            "allow_profit": allow_profit,
         }
 
     def _build_print_builder_for_selection(self, key: str, table: QTableWidget, selected_rows: list[int]):
@@ -3988,7 +4243,7 @@ class MainWindow(QMainWindow):
         rep_title = ""
         rep_summary = ""
         if key == "reports" and hasattr(self, "cb_rep_type"):
-            rep_title = self.cb_rep_type.currentText().strip()
+            rep_title = i18n.translate_ui_text(self.cb_rep_type.currentText(), "fa").strip()
             rep_summary = strip_bidi_controls(self.lbl_rep_totals.text()) if hasattr(self, "lbl_rep_totals") else ""
             if rep_title.startswith("۱."):
                 effective_kind = "sales"
@@ -4307,7 +4562,12 @@ class MainWindow(QMainWindow):
             return spec.title, _render_batch
 
         if effective_kind in ("service_records", "upgrades"):
-            col_idx = {h: i for i, h in enumerate(headers)}
+            col_idx = {}
+            for i, h in enumerate(headers):
+                col_idx[h] = i
+                fa_h = i18n.translate_ui_text(h, "fa")
+                if fa_h not in col_idx:
+                    col_idx[fa_h] = i
             def _pick_s(row_vals, names, default=""):
                 for nm in names:
                     if nm in col_idx and col_idx[nm] < len(row_vals):
@@ -4482,13 +4742,15 @@ class MainWindow(QMainWindow):
             shop_info=self._build_print_shop_info(),
         )
         spec.calendar_mode = self.get_active_calendar()
-        def _render_sec(is_a5=True, _spec=spec):
-            return render_spec_to_html(_spec, is_a5=is_a5)
+        def _render_sec(is_a5=True, orientation=None, _spec=spec):
+            return render_spec_to_html(_spec, is_a5=is_a5, orientation=orientation)
         _render_sec.spec = spec
+        dlg_prefix = "Print Preview" if spec.lang == "en" else "پیش‌نمایش چاپ"
         dlg = PrintPreviewDialog(
             _render_sec,
-            title=f"پیش‌نمایش چاپ — {spec.title}",
-            default_paper="A5",
+            title=f"{dlg_prefix} — {spec.title}",
+            default_paper=spec.recommended_paper,
+            default_orientation=spec.recommended_orientation,
             word_export_guard=lambda: self._require_license_feature("word_export"),
             parent=self,
         )
@@ -4505,10 +4767,14 @@ class MainWindow(QMainWindow):
             )
             return None
         title, builder = self._build_print_builder_for_selection(key, table, selected_rows)
+        spec_obj = getattr(builder, "spec", None)
+        lang_now = self.get_active_language()
+        dlg_prefix = "Print Preview" if lang_now == "en" else "پیش‌نمایش چاپ"
         dlg = PrintPreviewDialog(
             builder,
-            title=f"پیش‌نمایش چاپ — {title}",
-            default_paper="A5",
+            title=f"{dlg_prefix} — {title}",
+            default_paper=getattr(spec_obj, "recommended_paper", "A5") if spec_obj is not None else "A5",
+            default_orientation=getattr(spec_obj, "recommended_orientation", "portrait") if spec_obj is not None else "portrait",
             word_export_guard=lambda: self._require_license_feature("word_export"),
             parent=self,
         )
@@ -4517,13 +4783,11 @@ class MainWindow(QMainWindow):
         dlg.exec()
         return dlg
 
-    def _add_table_search(self, parent_layout, table, key, placeholder):
-        """Place search bar & print button spanning flush from Print button to adjacent control."""
-        is_card_vbox = isinstance(parent_layout, QVBoxLayout)
+    def _attach_table_search_input(self, table: QTableWidget, key: str, placeholder: str) -> SmartLineEdit:
+        """Create and bind an inline SmartLineEdit search filter to a table without adding a duplicate print button."""
         search = SmartLineEdit(placeholder)
         search.setMinimumHeight(34)
-        search.setMinimumWidth(140)
-        search.setMaximumWidth(16777215)
+        search.setMinimumWidth(160)
         search.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         search.setToolTip("جست‌وجو در تمام ستون‌های جدول")
         search.setClearButtonEnabled(True)
@@ -4543,6 +4807,14 @@ class MainWindow(QMainWindow):
                 self._filter_table_rows(target, query)
 
         search.textChanged.connect(_on_search_changed)
+        self._table_search_fields[table] = search
+        setattr(self, f"ed_search_{key}", search)
+        return search
+
+    def _add_table_search(self, parent_layout, table, key, placeholder):
+        """Place search bar & print button spanning flush from Print button to adjacent control."""
+        is_card_vbox = isinstance(parent_layout, QVBoxLayout)
+        search = self._attach_table_search_input(table, key, placeholder)
         btn_print = self._create_table_print_button(table, key)
         if is_card_vbox:
             # Under Qt.RightToLeft, index 0 (search) sits on visual right and last item (btn_print) sits on visual LEFT.
@@ -4561,8 +4833,6 @@ class MainWindow(QMainWindow):
                     break
             parent_layout.addWidget(search, 1)
             parent_layout.addWidget(btn_print, 0)
-        self._table_search_fields[table] = search
-        setattr(self, f"ed_search_{key}", search)
         return search
 
     def _set_generated_code_placeholder(self, edit, table, column, prefix, start_num=1001):
@@ -4670,7 +4940,7 @@ class MainWindow(QMainWindow):
             icon_path = resource_path("assets/daqiq_logo.png")
         service = getattr(self, "license_service", None) or LicenseService(app_version=APP_VERSION)
         dark = self.db.cfg.get("theme", "light") == "dark" if hasattr(self, "db") and self.db else False
-        dlg = LicenseDialog(service, parent=self, icon_path=icon_path, is_dark_theme=dark, is_startup_gate=False)
+        dlg = LicenseDialog(service, parent=self, icon_path=icon_path, is_dark_theme=dark, is_startup_gate=False, lang=self.get_active_language())
         dlg.exec()
         if hasattr(self, "db") and self.db:
             new_theme = "dark" if dlg.is_dark_theme else "light"
@@ -4681,7 +4951,12 @@ class MainWindow(QMainWindow):
                 self._style_top_bar()
                 self._refresh_dashboard_card_styles()
                 if hasattr(self, "btn_theme"):
-                    self.btn_theme.setText("☀️ حالت روشن" if new_theme == "dark" else "🌙 حالت تاریک")
+                    self.btn_theme.setText(
+                        i18n.translate_ui_text(
+                            "☀️ حالت روشن" if new_theme == "dark" else "🌙 حالت تاریک",
+                            self.get_active_language(),
+                        )
+                    )
         self._update_license_banner()
         self._apply_employee_permissions(select_first_unlocked=False)
 
@@ -4730,7 +5005,8 @@ class MainWindow(QMainWindow):
         else:
             self._load_general_settings_form()
             self._catalog_settings_state = CatalogSettingsState()
-        self.tabs.setCurrentIndex(0)
+        first_unlocked = next((i for i in range(self.tabs.count()) if self.tabs.isTabEnabled(i)), 0)
+        self.tabs.setCurrentIndex(first_unlocked)
 
     def _populate_table_safely(self, table: QTableWidget, rows_data: list, highlight_col=None):
         """
@@ -4748,58 +5024,148 @@ class MainWindow(QMainWindow):
             if hdr is not None:
                 hdr.setDefaultAlignment(Qt.AlignCenter)
             col_meta = []
+            tbl_obj = (table.objectName() or "").lower()
+            rep_type_fa = ""
+            if table is getattr(self, "tbl_report", None) and hasattr(self, "cb_rep_type"):
+                rep_type_fa = i18n.translate_ui_text(self.cb_rep_type.currentText(), "fa")
+            table_is_purchase_ctx = (
+                table is getattr(self, "tbl_batches", None)
+                or table is getattr(self, "tbl_suppliers", None)
+                or table is getattr(self, "tbl_supplier_batches", None)
+                or table is getattr(self, "tbl_supplier_cash", None)
+                or table is getattr(self, "tbl_supplier_checks", None)
+                or table is getattr(self, "tbl_supplier_installments", None)
+                or "supplier" in tbl_obj
+                or "batch" in tbl_obj
+                or any(tok in rep_type_fa for tok in ("خریدها", "تأمین‌کنندگان", "محموله"))
+            )
             for c_idx in range(col_count):
                 header_item = table.horizontalHeaderItem(c_idx)
                 if header_item is not None:
                     header_item.setTextAlignment(Qt.AlignCenter)
-                header_text = header_item.text() if header_item else ""
+                header_text = i18n.translate_ui_text(header_item.text(), "fa") if header_item else ""
+                is_sign_c = ("تخفیف" in header_text or "تشدید" in header_text)
+                is_disc_only = ("تخفیف" in header_text and "تشدید" not in header_text)
+                is_markup_only = ("تشدید" in header_text and "تخفیف" not in header_text)
                 col_meta.append((
-                    ("تخفیف" in header_text or "تشدید" in header_text),
+                    is_sign_c,
+                    is_disc_only,
+                    is_markup_only,
                     "بدهی" in header_text,
                     ("طلب" in header_text or "مطالبات" in header_text),
                     (
-                        "مانده حساب" in header_text
+                        "مانده و جهت حساب" in header_text
+                        or "مانده حساب" in header_text
                         or "مانده تسویه‌نشده" in header_text
                         or "مانده تسویه نشده" in header_text
                         or "مانده بدهی" in header_text
                         or "مانده قسط" in header_text
                         or "مانده طلب" in header_text
+                        or "مانده (" in header_text
+                        or header_text.strip() == "مانده"
                     ),
                     ("سود" in header_text and "درصد" not in header_text),
                 ))
 
-            red_brush = QColor("#dc2626")
-            green_brush = QColor("#059669")
+            dark_mode = str(self.db.cfg.get("theme", "light")).strip().lower() == "dark" if getattr(self, "db", None) else False
+            active_cal = self.get_active_calendar() if hasattr(self, "get_active_calendar") else "jalali"
+            active_tf = self.get_active_time_format() if hasattr(self, "get_active_time_format") else "24h"
+            active_tz = self.get_active_timezone() if hasattr(self, "get_active_timezone") else datetime_format.DEFAULT_TIMEZONE
+            active_lang = self.get_active_language() if hasattr(self, "get_active_language") else "fa"
+            render_scope = str(self.db.cfg.get("historical_render_scope") or "all") if getattr(self, "db", None) else "all"
+            pref_cutoff = str(self.db.get_setting("display_pref_cutoff_utc", "") or "").strip() if getattr(self, "db", None) else ""
+            hist_cal = str(self.db.get_setting("historical_calendar_format", active_cal) or active_cal) if getattr(self, "db", None) else active_cal
+            hist_tf = str(self.db.get_setting("historical_time_format", active_tf) or active_tf) if getattr(self, "db", None) else active_tf
+            hist_tz = str(
+                self.db.get_setting("historical_display_timezone", "")
+                or self.db.get_setting("historical_business_timezone", active_tz)
+                or active_tz
+            ) if getattr(self, "db", None) else active_tz
+            red_brush = QColor("#F87171" if dark_mode else "#dc2626")
+            green_brush = QColor("#4ADE80" if dark_mode else "#059669")
             for r_idx, row_values in enumerate(rows_data):
                 row_kind = str(row_values[0] if row_values else "")
-                is_payable_row = ("بدهی" in row_kind or "خرید محموله" in row_kind)
-                is_receivable_row = ("طلب" in row_kind or "فروش کالا" in row_kind or "فاکتور خدمات" in row_kind)
+                is_payable_row = table_is_purchase_ctx or ("بدهی" in row_kind or "خرید محموله" in row_kind)
+                is_receivable_row = (not table_is_purchase_ctx) and ("طلب" in row_kind or "فروش کالا" in row_kind or "فاکتور خدمات" in row_kind or "خدمات" in row_kind)
+                row_ctx = pricing_domain.CONTEXT_PURCHASE if is_payable_row else pricing_domain.CONTEXT_CUSTOMER
                 for c_idx, val in enumerate(row_values):
                     text_val = "" if val is None else str(val)
+                    sort_source = text_val
+                    if datetime_format.parse_utc_instant(text_val) is not None:
+                        use_hist = (
+                            render_scope == "new_only"
+                            and bool(pref_cutoff)
+                            and text_val.strip() < pref_cutoff
+                        )
+                        text_val = datetime_format.format_timestamp_for_display(
+                            text_val,
+                            cal_type=hist_cal if use_hist else active_cal,
+                            time_fmt=hist_tf if use_hist else active_tf,
+                            tz_name=hist_tz if use_hist else active_tz,
+                        )
+                    elif re.match(r"^\d{4}-\d{2}-\d{2}$", text_val.strip()):
+                        text_val = datetime_format.format_date_for_display(
+                            text_val, cal_type=active_cal, tz_name=active_tz
+                        )
+                    canon_cell = i18n.translate_ui_text(text_val, "fa")
+                    if active_lang == "en" and text_val:
+                        text_val = i18n.translate_ui_text(text_val, "en")
                     display_text = strip_bidi_controls(text_val)
-                    is_sign_col, debt_column, receivable_column, mixed_balance_column, profit_column = col_meta[c_idx]
-                    signed_value = is_sign_col and text_val.startswith(("+", "-"))
+                    is_sign_col, is_disc_only, is_markup_only, debt_column, receivable_column, mixed_balance_column, profit_column = col_meta[c_idx]
+                    signed_value = is_sign_col and canon_cell.startswith(("+", "-"))
                     if signed_value:
                         display_text = "\u200e" + display_text
                     item = _SmartSortTableItem(display_text)
-                    item.setData(Qt.UserRole, _smart_table_sort_key(text_val))
+                    item.setData(Qt.UserRole, _smart_table_sort_key(sort_source))
                     item.setToolTip(display_text)
                     item.setTextAlignment(Qt.AlignCenter)
 
-                    financial_value = _financial_number(text_val)
+                    financial_value = _financial_number(canon_cell)
+                    status_spec = settlement_domain.get_status_color_spec(canon_cell, dark_mode=dark_mode)
                     if financial_value == 0:
                         # Zero always keeps the active Light/Dark theme's neutral text color.
                         pass
+                    elif is_disc_only and financial_value is not None and financial_value > 0:
+                        cs = pricing_domain.get_price_debt_color_spec(pricing_domain.CATEGORY_DISCOUNT, context=row_ctx, dark_mode=dark_mode)
+                        if cs:
+                            item.setForeground(QColor(cs["fg"]))
+                    elif is_markup_only and financial_value is not None and financial_value > 0:
+                        cs = pricing_domain.get_price_debt_color_spec(pricing_domain.CATEGORY_MARKUP, context=row_ctx, dark_mode=dark_mode)
+                        if cs:
+                            item.setForeground(QColor(cs["fg"]))
                     elif financial_value is not None and financial_value < 0:
-                        item.setForeground(red_brush)
-                    elif (debt_column or mixed_balance_column or (mixed_balance_column and is_payable_row)) and financial_value is not None and financial_value > 0:
-                        item.setForeground(red_brush)
-                    elif (profit_column or is_sign_col or receivable_column or (mixed_balance_column and is_receivable_row)) and financial_value is not None and financial_value > 0:
-                        item.setForeground(green_brush)
+                        cat_neg = pricing_domain.CATEGORY_DISCOUNT if is_sign_col else pricing_domain.CATEGORY_DEBT
+                        cs = pricing_domain.get_price_debt_color_spec(cat_neg, context=row_ctx, dark_mode=dark_mode)
+                        item.setForeground(QColor(cs["fg"]) if cs else red_brush)
+                    elif debt_column and financial_value is not None and financial_value > 0:
+                        cs = pricing_domain.get_price_debt_color_spec(pricing_domain.CATEGORY_DEBT, context=row_ctx, dark_mode=dark_mode)
+                        item.setForeground(QColor(cs["fg"]) if cs else red_brush)
+                    elif receivable_column and financial_value is not None and financial_value > 0:
+                        cs = pricing_domain.get_price_debt_color_spec(pricing_domain.CATEGORY_CREDIT, context=row_ctx, dark_mode=dark_mode)
+                        item.setForeground(QColor(cs["fg"]) if cs else green_brush)
+                    elif mixed_balance_column and (
+                        ("طلب" in canon_cell or "بدهی" in canon_cell)
+                        or (financial_value is not None and financial_value > 0)
+                    ):
+                        is_cred_txt = ("طلب" in canon_cell) or (is_receivable_row and "بدهی" not in canon_cell)
+                        cs = pricing_domain.get_price_debt_color_spec(
+                            pricing_domain.CATEGORY_CREDIT if is_cred_txt else pricing_domain.CATEGORY_DEBT,
+                            context=row_ctx,
+                            dark_mode=dark_mode,
+                        )
+                        item.setForeground(QColor(cs["fg"]) if cs else (green_brush if is_cred_txt else red_brush))
+                    elif (profit_column or is_sign_col) and financial_value is not None and financial_value > 0:
+                        if is_sign_col:
+                            cs = pricing_domain.get_price_debt_color_spec(pricing_domain.CATEGORY_MARKUP, context=row_ctx, dark_mode=dark_mode)
+                            item.setForeground(QColor(cs["fg"]) if cs else green_brush)
+                        else:
+                            item.setForeground(green_brush)
+                    elif status_spec is not None and (highlight_col is None or c_idx == highlight_col or "انتظار" in canon_cell or "موعد" in canon_cell or "تاخیر" in canon_cell or "تسویه" in canon_cell or "برگشتی" in canon_cell or "وصول" in canon_cell):
+                        item.setForeground(QColor(status_spec["fg"]))
                     elif highlight_col is not None and c_idx == highlight_col:
-                        if text_val in ("ناموجود", "کم‌موجود", "تسویه‌نشده", "برگشتی", "معوق (گذشته از سررسید)"):
+                        if canon_cell in ("ناموجود", "کم‌موجود", "تسویه‌نشده", "تسویه نشده", "برگشتی", "معوق (گذشته از سررسید)", "تاخیر در پرداخت"):
                             item.setForeground(red_brush)
-                        elif text_val.startswith("+"):
+                        elif canon_cell.startswith("+"):
                             item.setForeground(green_brush)
                     table.setItem(r_idx, c_idx, item)
             table.setSortingEnabled(False)
@@ -4891,6 +5257,10 @@ class MainWindow(QMainWindow):
             "dashboard.metric.low_stock_count": self.lbl_dash_low_stock.parentWidget(),
             "dashboard.metric.supplier_debt": self.lbl_dash_unpaid_supplier.parentWidget(),
             "dashboard.metric.service_profit_today": self.lbl_dash_srv_profit.parentWidget(),
+            "dashboard.metric.customer_debt": self.lbl_dash_cust_debt.parentWidget(),
+            "dashboard.metric.overdue_installments": self.lbl_dash_overdue_inst.parentWidget(),
+            "dashboard.metric.receivable_checks": self.lbl_dash_recv_checks.parentWidget(),
+            "dashboard.metric.payable_checks": self.lbl_dash_pay_checks.parentWidget(),
         }
         self._add_table_search(
             l_emp, self.tbl_dash_emp, "dashboard_employees",
@@ -5320,29 +5690,22 @@ class MainWindow(QMainWindow):
         hl.setSpacing(6)
         cb_mode = QComboBox()
         cb_mode.setLayoutDirection(Qt.RightToLeft)
-        cb_mode.addItem("تقسیم به نسبت مبلغ اقلام", "proportional")
-        cb_mode.setItemData(
-            0,
-            "هزینه جانبی به نسبت مبلغ هر ردیف بین اقلام فاکتور تقسیم شده و در بهای تمام‌شده و قیمت پیشنهادی لحاظ می‌شود.",
-            Qt.ToolTipRole,
-        )
-        cb_mode.addItem("تقسیم مساوی بین اقلام", "equal")
-        cb_mode.setItemData(
-            1,
-            "هزینه جانبی به طور مساوی بین تعداد اقلام فاکتور تقسیم شده و به سهم هر ردیف افزوده می‌شود.",
-            Qt.ToolTipRole,
-        )
-        cb_mode.addItem("درج مجزا در کل فاکتور", "separate")
-        cb_mode.setItemData(
-            2,
-            "هزینه جانبی به بهای اقلام اضافه نمی‌شود و تنها یک‌بار در جمع کل فاکتور درج می‌گردد.",
-            Qt.ToolTipRole,
-        )
+        _mode_tips = {
+            pricing_domain.EXTRA_MODE_EQUAL: "هزینه بر تک‌تک واحدهای فیزیکی اقلام تقسیم می‌شود.",
+            pricing_domain.EXTRA_MODE_PROPORTIONAL: "سهم هر ردیف متناسب با ارزش کل ردیف افزوده می‌شود (پیش‌فرض).",
+            pricing_domain.EXTRA_MODE_SEPARATE: "تنها در جمع کل فاکتور درج می‌شود بدون افزایش قیمت واحد.",
+        }
+        for mode_code, mode_lbl in pricing_domain.EXTRA_MODE_OPTIONS:
+            cb_mode.addItem(mode_lbl, mode_code)
+            cb_mode.setItemData(cb_mode.count() - 1, _mode_tips.get(mode_code, mode_lbl), Qt.ToolTipRole)
+        default_idx = cb_mode.findData(pricing_domain.DEFAULT_EXTRA_MODE)
+        if default_idx >= 0:
+            cb_mode.setCurrentIndex(default_idx)
         cb_mode.setToolTip(
-            "نحوه محاسبه هزینه جانبی فاکتور:\n"
-            "• تقسیم به نسبت مبلغ اقلام (پیش‌فرض): سهم هر ردیف به نسبت قیمتش افزوده می‌شود.\n"
-            "• تقسیم مساوی بین اقلام: هزینه به طور مساوی بین اقلام تقسیم می‌شود.\n"
-            "• درج مجزا در کل فاکتور: تنها در جمع کل فاکتور درج می‌شود."
+            "نحوه محاسبه هزینه جانبی:\n"
+            f"• {pricing_domain.EXTRA_MODE_LABEL_EQUAL}: هزینه بر تک‌تک واحدهای فیزیکی اقلام تقسیم می‌شود.\n"
+            f"• {pricing_domain.EXTRA_MODE_LABEL_PROPORTIONAL} (پیش‌فرض): سهم هر ردیف متناسب با ارزش کل ردیف افزوده می‌شود.\n"
+            f"• {pricing_domain.EXTRA_MODE_LABEL_SEPARATE}: تنها در جمع کل فاکتور درج می‌شود بدون افزایش قیمت واحد."
         )
         cb_mode.setVisible(int(price_input.get_value() or 0) > 0)
         price_input.valueChanged.connect(lambda *_a: cb_mode.setVisible(int(price_input.get_value() or 0) > 0))
@@ -5351,6 +5714,118 @@ class MainWindow(QMainWindow):
         hl.addWidget(price_input, 1)
         hl.addWidget(cb_mode, 1)
         return wrap, cb_mode
+
+    def _wrap_price_with_variance(
+        self,
+        price_input: PriceInput,
+        *,
+        context: str = pricing_domain.CONTEXT_CUSTOMER,
+        scope: str = "unit",
+        is_settlement_field: bool = False,
+        default_below: str = "",
+    ) -> tuple[QWidget, VarianceClassificationControl]:
+        """Pair a PriceInput vertically with its conditional VarianceClassificationControl (hidden when equal)."""
+        wrap = QWidget()
+        vl = QVBoxLayout(wrap)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(2)
+        vl.addWidget(price_input)
+        vc = VarianceClassificationControl(
+            db=self.db,
+            context=context,
+            scope=scope,
+            is_settlement_field=is_settlement_field,
+            default_below=default_below,
+        )
+        vl.addWidget(vc)
+        return wrap, vc
+
+    def _init_invoice_extra_bar(self, kind: str, cart_box: QGroupBox, on_changed):
+        """Attach invoice-wide ancillary cost controls strictly inside multi-item dialog (§4.3)."""
+        chk_scope = QCheckBox("هزینه جانبی در سطح کل فاکتور")
+        chk_scope.setToolTip(
+            "در صورت فعال بودن، هزینه جانبی به کل فاکتور اعمال و از طریق همین پنجره تقسیم می‌شود؛ "
+            "فیلد هزینه جانبی سطری در فرم اصلی غیرفعال می‌گردد تا از تکرار جلوگیری شود."
+        )
+        pr_inv = PriceInput(self.db)
+        pr_inv.set_value(0)
+        pr_inv.setEnabled(False)
+        inv_wrap, cb_inv_mode = self._build_extra_cost_control(pr_inv, on_changed)
+        inv_wrap.setEnabled(False)
+
+        def _on_scope_toggled(checked: bool):
+            pr_inv.setEnabled(bool(checked))
+            inv_wrap.setEnabled(bool(checked))
+            if not checked and pr_inv.get_value() != 0:
+                pr_inv.set_value(0)
+            if callable(on_changed):
+                on_changed()
+
+        def _on_inv_val_changed(val):
+            if int(val or 0) > 0 and not chk_scope.isChecked():
+                chk_scope.blockSignals(True)
+                chk_scope.setChecked(True)
+                chk_scope.blockSignals(False)
+                pr_inv.setEnabled(True)
+                inv_wrap.setEnabled(True)
+            if callable(on_changed):
+                on_changed()
+
+        chk_scope.toggled.connect(_on_scope_toggled)
+        pr_inv.valueChanged.connect(_on_inv_val_changed)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        bar.addWidget(chk_scope)
+        bar.addWidget(inv_wrap, 1)
+        lay = cart_box.layout()
+        if lay is not None:
+            lay.insertLayout(0, bar)
+
+        setattr(self, f"chk_{kind}_inv_extra_scope", chk_scope)
+        setattr(self, f"pr_{kind}_invoice_extra", pr_inv)
+        setattr(self, f"inv_{kind}_extra_wrap", inv_wrap)
+        setattr(self, f"cb_{kind}_invoice_extra_mode", cb_inv_mode)
+
+    def _sync_extra_cost_scope_ui(self, kind: str, cart_items: list):
+        """Disable per-line ancillary control when multi-item invoice-wide scope is active (§4.3)."""
+        pr_line = getattr(self, f"pr_{kind}_extra", None)
+        cb_line_mode = getattr(self, f"cb_{kind}_extra_mode", None)
+        chk_scope = getattr(self, f"chk_{kind}_inv_extra_scope", None)
+        lbl_hint = getattr(self, f"lbl_{kind}_extra_hint", None)
+        pr_inv = getattr(self, f"pr_{kind}_invoice_extra", None)
+        inv_wrap = getattr(self, f"inv_{kind}_extra_wrap", None)
+        scope_checked = bool(chk_scope is not None and chk_scope.isChecked())
+        is_inv_wide = bool(cart_items and scope_checked)
+        if pr_inv is not None:
+            pr_inv.setEnabled(scope_checked)
+        if inv_wrap is not None:
+            inv_wrap.setEnabled(scope_checked)
+        if pr_line is not None:
+            pr_line.setEnabled(not is_inv_wide)
+        if cb_line_mode is not None:
+            cb_line_mode.setEnabled(not is_inv_wide)
+        if lbl_hint is not None:
+            lbl_hint.setVisible(is_inv_wide)
+            if is_inv_wide:
+                lbl_hint.setText("هزینه جانبی در سطح کل فاکتور در پنجره «اقلام فاکتور» تنظیم می‌شود.")
+
+    def _resolve_form_extra_cost(self, kind: str, cart_items: list) -> tuple[int, str, bool]:
+        """Return ``(header_extra_total, extra_cost_mode, is_invoice_wide)`` without double-counting."""
+        chk_scope = getattr(self, f"chk_{kind}_inv_extra_scope", None)
+        pr_inv = getattr(self, f"pr_{kind}_invoice_extra", None)
+        cb_inv_mode = getattr(self, f"cb_{kind}_invoice_extra_mode", None)
+        pr_line = getattr(self, f"pr_{kind}_extra", None)
+        cb_line_mode = getattr(self, f"cb_{kind}_extra_mode", None)
+        if cart_items:
+            if chk_scope is not None and chk_scope.isChecked():
+                tot = pr_inv.get_value() if pr_inv is not None else 0
+                mode = cb_inv_mode.currentData() if cb_inv_mode is not None else pricing_domain.DEFAULT_EXTRA_MODE
+                return tot, str(mode or pricing_domain.DEFAULT_EXTRA_MODE), True
+            return 0, pricing_domain.DEFAULT_EXTRA_MODE, False
+        tot = pr_line.get_value() if pr_line is not None else 0
+        mode = cb_line_mode.currentData() if cb_line_mode is not None else pricing_domain.DEFAULT_EXTRA_MODE
+        return tot, str(mode or pricing_domain.DEFAULT_EXTRA_MODE), False
 
     def _populate_table_preserving_cart_selection(
         self, tbl, rows: list, editing_idx, update_btn=None, cancel_btn=None, dirty: bool = False
@@ -5379,63 +5854,261 @@ class MainWindow(QMainWindow):
             cancel_btn.setVisible(show_actions)
         return keep_idx
 
-    def _open_settlement_dialog(self, kind: str, *, exec_dialog: bool = True):
-        """Open dedicated Settlement & Paid-Amount pop-up dialog uniformly for batch/sale/pf/srv."""
+    def _settlement_form_cfg(self, kind: str) -> Optional[dict]:
         spec_map = {
             "batch": {
                 "total_fn": self._batch_cart_grand_total,
                 "cb_status": getattr(self, "cb_batch_status", None),
-                "cb_subtype": getattr(self, "cb_batch_subtype", None),
                 "pr_paid": getattr(self, "pr_batch_paid", None),
-                "dt_chk": getattr(self, "dt_batch_chk_due", None),
-                "cb_chk": getattr(self, "cb_batch_chk_status", None),
-                "sp_cnt": getattr(self, "sp_batch_inst_count", None),
-                "sp_int": getattr(self, "sp_batch_inst_interval", None),
-                "dt_start": getattr(self, "dt_batch_inst_start", None),
-                "chk_first": getattr(self, "chk_batch_inst_first_paid", None),
+                "vc_paid": getattr(self, "vc_batch_paid", None),
+                "badge": getattr(self, "lbl_batch_settlement_badge", None),
+                "recalc_fn": getattr(self, "_recalc_batch_live_summary", None),
+                "party_fn": lambda: self.cb_batch_supplier.currentText().strip() if hasattr(self, "cb_batch_supplier") else "",
                 "is_purchase": True,
+                "inst_feature": "supplier_installments",
             },
             "sale": {
                 "total_fn": self._sale_cart_grand_total,
                 "cb_status": getattr(self, "cb_sale_status", None),
-                "cb_subtype": getattr(self, "cb_sale_subtype", None),
                 "pr_paid": getattr(self, "pr_sale_paid", None),
-                "dt_chk": getattr(self, "dt_sale_chk_due", None),
-                "cb_chk": getattr(self, "cb_sale_chk_status", None),
-                "sp_cnt": getattr(self, "sp_inst_count", None),
-                "sp_int": getattr(self, "sp_inst_interval", None),
-                "dt_start": getattr(self, "dt_inst_start", None),
-                "chk_first": getattr(self, "chk_inst_first_paid", None),
+                "vc_paid": getattr(self, "vc_sale_paid", None),
+                "badge": getattr(self, "lbl_sale_settlement_badge", None),
+                "recalc_fn": getattr(self, "_recalc_sale_live", None),
+                "party_fn": lambda: self.ed_sale_customer.text().strip() if hasattr(self, "ed_sale_customer") else "",
                 "is_purchase": False,
+                "inst_feature": "installments",
             },
             "pf": {
                 "total_fn": self._pf_cart_grand_total,
                 "cb_status": getattr(self, "cb_pf_status", None),
-                "cb_subtype": getattr(self, "cb_pf_subtype", None),
                 "pr_paid": getattr(self, "pr_pf_paid", None),
-                "dt_chk": getattr(self, "dt_pf_chk_due", None),
-                "cb_chk": None,
-                "sp_cnt": getattr(self, "sp_pf_inst_count", None),
-                "sp_int": getattr(self, "sp_pf_inst_interval", None),
-                "dt_start": getattr(self, "dt_pf_inst_start", None),
-                "chk_first": getattr(self, "chk_pf_inst_first_paid", None),
+                "vc_paid": getattr(self, "vc_pf_paid", None),
+                "badge": getattr(self, "lbl_pf_settlement_badge", None),
+                "recalc_fn": getattr(self, "_recalc_pf_live", None),
+                "party_fn": lambda: self.ed_pf_customer.text().strip() if hasattr(self, "ed_pf_customer") else "",
                 "is_purchase": False,
+                "inst_feature": "installments",
             },
             "srv": {
                 "total_fn": self._srv_cart_fee_total,
                 "cb_status": getattr(self, "cb_srv_status", None),
-                "cb_subtype": getattr(self, "cb_srv_subtype", None),
                 "pr_paid": getattr(self, "pr_srv_paid", None),
-                "dt_chk": getattr(self, "dt_srv_chk_due", None),
-                "cb_chk": getattr(self, "cb_srv_chk_status", None),
-                "sp_cnt": getattr(self, "sp_srv_inst_count", None),
-                "sp_int": getattr(self, "sp_srv_inst_interval", None),
-                "dt_start": getattr(self, "dt_srv_inst_start", None),
-                "chk_first": getattr(self, "chk_srv_inst_first_paid", None),
+                "vc_paid": getattr(self, "vc_srv_paid", None),
+                "badge": getattr(self, "lbl_srv_settlement_badge", None),
+                "recalc_fn": getattr(self, "_recalc_srv_live_summary", None),
+                "party_fn": lambda: self.ed_srv_cust.text().strip() if hasattr(self, "ed_srv_cust") else "",
                 "is_purchase": False,
+                "inst_feature": "service_installments",
             },
         }
-        cfg = spec_map.get(kind)
+        return spec_map.get(kind)
+
+    def _sync_quick_settlement_badge(self, kind: str):
+        cfg = self._settlement_form_cfg(kind)
+        if not cfg:
+            return
+        badge = cfg.get("badge")
+        if not qt_is_valid(badge):
+            return
+        meta = getattr(self, "_settlement_dialog_meta", {}).get(kind)
+        dark_mode = str(self.db.cfg.get("theme", "light")).strip().lower() == "dark" if getattr(self, "db", None) else False
+        if meta and isinstance(meta.get("evaluation"), dict):
+            ev = meta["evaluation"]
+            prog = str(ev.get("progress_state") or meta.get("settlement_status") or settlement_domain.PROGRESS_SETTLED)
+            timing = str(ev.get("timing_state") or meta.get("timing_state") or "")
+            text = f"{prog} | {timing}" if timing else prog
+            color_key = timing or prog
+        elif cfg["cb_status"] is not None:
+            q_val = cfg["cb_status"].currentText().strip()
+            paid_v = cfg["pr_paid"].get_value() if cfg["pr_paid"] is not None else 0
+            tot_v = int(cfg["total_fn"]() or 0)
+            prog = settlement_domain.normalize_settlement_status_label(q_val, paid_amount=paid_v, total_amount=tot_v)
+            text = prog
+            color_key = prog
+        else:
+            text = settlement_domain.PROGRESS_SETTLED
+            color_key = text
+        badge.setText(text)
+        spec = settlement_domain.get_status_color_spec(color_key, dark_mode=dark_mode)
+        if spec:
+            badge.setStyleSheet(
+                f"font-weight: bold; padding: 2px 8px; border-radius: 5px; "
+                f"color: {spec['fg']}; background-color: {spec['bg']}; border: 1px solid {spec['border']};"
+            )
+        else:
+            badge.setStyleSheet("padding: 2px 8px;")
+
+    def _on_quick_settlement_changed(self, kind: str, new_text: str):
+        cfg = self._settlement_form_cfg(kind)
+        if not cfg:
+            return
+        if not hasattr(self, "_settlement_dialog_meta"):
+            self._settlement_dialog_meta = {}
+        # Selecting a quick preset resets any custom multi-component override to immediate cash or full unpaid.
+        self._settlement_dialog_meta.pop(kind, None)
+        if kind == "sale":
+            self._sale_paid_manual = False
+        tot = int(cfg["total_fn"]() or 0)
+        is_unsettled = str(new_text or "").strip() == settlement_domain.QUICK_UNSETTLED
+        if cfg["pr_paid"] is not None:
+            cfg["pr_paid"].blockSignals(True)
+            cfg["pr_paid"].set_value(0 if is_unsettled else tot)
+            cfg["pr_paid"].blockSignals(False)
+        self._sync_quick_settlement_badge(kind)
+        if callable(cfg.get("recalc_fn")):
+            cfg["recalc_fn"]()
+
+    def _apply_loaded_bundle_to_form(self, kind: str, detail: dict):
+        cfg = self._settlement_form_cfg(kind)
+        if not cfg:
+            return
+        if not hasattr(self, "_settlement_dialog_meta"):
+            self._settlement_dialog_meta = {}
+        bundle = detail.get("settlement_bundle") or {}
+        comps = list(bundle.get("components") or [])
+        ev = dict(bundle.get("evaluation") or {})
+        tot_amt = int(detail.get("total_amount") or ev.get("total_amount") or 0)
+        paid_amt = int(ev["settled_paid"] if (ev and ev.get("settled_paid") is not None) else (detail.get("paid_amount") or 0))
+        if not ev:
+            ev = settlement_domain.evaluate_settlement(
+                tot_amt,
+                comps,
+                settled_paid_override=paid_amt,
+                direction=settlement_domain.DIRECTION_PAYABLE if cfg["is_purchase"] else settlement_domain.DIRECTION_RECEIVABLE,
+            ).to_dict()
+        self._settlement_dialog_meta[kind] = {
+            "settlement_status": ev.get("progress_state") or settlement_domain.PROGRESS_SETTLED,
+            "quick_choice": ev.get("quick_selector_value") or settlement_domain.to_quick_settlement_choice(detail.get("settlement_status")),
+            "timing_state": ev.get("timing_state") or "",
+            "settlement_subtype": detail.get("settlement_subtype") or "",
+            "paid_amount": paid_amt,
+            "payment_type": detail.get("payment_type") or "cash",
+            "check_due_date": detail.get("check_due_date") or "",
+            "check_status": detail.get("check_status") or "",
+            "installment_plan": detail.get("installment_plan"),
+            "components": comps,
+            "events": list(bundle.get("events") or []),
+            "evaluation": ev,
+            "allow_excess_credit": bool(ev.get("overpaid_credit", 0) > 0),
+        }
+        q_choice = ev.get("quick_selector_value") or settlement_domain.to_quick_settlement_choice(detail.get("settlement_status"))
+        if cfg["cb_status"] is not None:
+            cfg["cb_status"].blockSignals(True)
+            cfg["cb_status"].setCurrentText(q_choice)
+            cfg["cb_status"].blockSignals(False)
+        if cfg["pr_paid"] is not None:
+            cfg["pr_paid"].blockSignals(True)
+            cfg["pr_paid"].set_value(paid_amt)
+            cfg["pr_paid"].blockSignals(False)
+        self._sync_quick_settlement_badge(kind)
+
+    def _collect_form_settlement_payload(self, kind: str, doc_date_only: str = "") -> dict:
+        cfg = self._settlement_form_cfg(kind)
+        if not cfg:
+            return {}
+        meta = getattr(self, "_settlement_dialog_meta", {}).get(kind)
+        tot_bill = int(cfg["total_fn"]() or 0)
+        q_val = cfg["cb_status"].currentText().strip() if cfg["cb_status"] is not None else settlement_domain.QUICK_SETTLED
+        paid_widget = cfg["pr_paid"].get_value() if cfg["pr_paid"] is not None else 0
+
+        if meta and meta.get("components") is not None:
+            comps = list(meta["components"])
+            methods = {str(c.get("method") or "cash") for c in comps}
+            if "check" in methods and not self._require_license_feature("checks_manage"):
+                raise PermissionError("امکان ثبت یا مدیریت چک در لایسنس فعال نیست.")
+            if "installment" in methods and not self._require_license_feature(cfg["inst_feature"]):
+                raise PermissionError("امکان ثبت یا مدیریت اقساط در لایسنس فعال نیست.")
+            ev = settlement_domain.evaluate_settlement(
+                tot_bill,
+                comps,
+                direction=settlement_domain.DIRECTION_PAYABLE if cfg["is_purchase"] else settlement_domain.DIRECTION_RECEIVABLE,
+            )
+            return {
+                "settlement_status": ev.progress_state,
+                "settlement_subtype": str(meta.get("settlement_subtype") or ""),
+                "paid_amount": ev.settled_paid,
+                "payment_type": str(meta.get("payment_type") or "cash"),
+                "check_due_date": str(meta.get("check_due_date") or ""),
+                "check_status": str(meta.get("check_status") or ""),
+                "installment_plan": meta.get("installment_plan"),
+                "settlement_components": comps,
+                "allow_excess_credit": bool(meta.get("allow_excess_credit", False)),
+                "settlement_adjustment": 0,
+                "_has_schedule": bool(
+                    (methods & {"check", "installment"})
+                    or any(str(c.get("method") or "") == "cash" and not bool(c.get("is_immediate", True)) for c in comps)
+                ),
+            }
+
+        if q_val == settlement_domain.QUICK_UNSETTLED:
+            return {
+                "settlement_status": settlement_domain.PROGRESS_UNSETTLED,
+                "settlement_subtype": "",
+                "paid_amount": 0,
+                "payment_type": "partial",
+                "check_due_date": "",
+                "check_status": "",
+                "installment_plan": None,
+                "settlement_components": [],
+                "allow_excess_credit": False,
+                "settlement_adjustment": 0,
+                "_has_schedule": False,
+            }
+
+        eff_paid = paid_widget if paid_widget > 0 else tot_bill
+        vc_paid = cfg.get("vc_paid")
+        vc_choice = vc_paid.current_choice() if vc_paid is not None else ""
+        adj_delta = 0
+        allow_excess = False
+        eff_bill = tot_bill
+        if tot_bill > 0 and paid_widget > 0 and eff_paid < tot_bill:
+            chosen_low = pricing_domain.normalize_variance_choice(vc_choice or pricing_domain.CHOICE_DISCOUNT, -1)
+            if chosen_low == pricing_domain.CHOICE_DISCOUNT:
+                adj_delta = -(tot_bill - eff_paid)
+                eff_bill = eff_paid
+        elif tot_bill > 0 and eff_paid > tot_bill:
+            chosen_hi = pricing_domain.normalize_variance_choice(vc_choice or pricing_domain.CHOICE_MARKUP, 1)
+            if chosen_hi == pricing_domain.CHOICE_SETTLED_CREDIT:
+                allow_excess = True
+            else:
+                adj_delta = eff_paid - tot_bill
+                eff_bill = eff_paid
+        p_st = settlement_domain.normalize_settlement_status_label(
+            settlement_domain.PROGRESS_SETTLED,
+            paid_amount=eff_paid,
+            total_amount=eff_bill,
+        )
+        comps = (
+            [
+                settlement_domain.PaymentComponent(
+                    method=settlement_domain.METHOD_CASH,
+                    amount=eff_paid,
+                    paid_amount=eff_paid,
+                    status="settled",
+                    is_immediate=True,
+                    direction=settlement_domain.DIRECTION_PAYABLE if cfg["is_purchase"] else settlement_domain.DIRECTION_RECEIVABLE,
+                ).to_dict()
+            ]
+            if eff_paid > 0
+            else []
+        )
+        return {
+            "settlement_status": p_st,
+            "settlement_subtype": "تسویه نقدی" if eff_paid >= eff_bill else p_st,
+            "paid_amount": eff_paid,
+            "payment_type": "cash" if eff_paid >= eff_bill else "partial",
+            "check_due_date": "",
+            "check_status": "",
+            "installment_plan": None,
+            "settlement_components": comps,
+            "allow_excess_credit": allow_excess,
+            "settlement_adjustment": adj_delta,
+            "_has_schedule": False,
+        }
+
+    def _open_settlement_dialog(self, kind: str, *, exec_dialog: bool = True):
+        """Open unified component-based SettlementConfigDialog uniformly for batch/sale/pf/srv."""
+        cfg = self._settlement_form_cfg(kind)
         if not cfg:
             return None
         meta_store = getattr(self, "_settlement_dialog_meta", None)
@@ -5446,57 +6119,55 @@ class MainWindow(QMainWindow):
         dlg = SettlementConfigDialog(
             self.db,
             total_amount=int(cfg["total_fn"]() or 0),
-            settlement_status=(cfg["cb_status"].currentText() if cfg["cb_status"] else "تسویه‌شده"),
-            settlement_subtype=(prev_meta.get("settlement_subtype") or (cfg["cb_subtype"].currentText() if cfg["cb_subtype"] else "تسویه نقدی")),
-            paid_amount=(cfg["pr_paid"].get_value() if cfg["pr_paid"] else 0),
-            check_due_date=(cfg["dt_chk"].get_date() if cfg["dt_chk"] else ""),
-            check_status=(cfg["cb_chk"].currentData() if cfg["cb_chk"] else "pending"),
-            installment_count=(int(cfg["sp_cnt"].value()) if cfg["sp_cnt"] else 4),
-            installment_interval=(int(cfg["sp_int"].value()) if cfg["sp_int"] else 30),
-            installment_start=(cfg["dt_start"].get_date() if cfg["dt_start"] else ""),
-            first_installment_paid=(bool(cfg["chk_first"].isChecked()) if cfg["chk_first"] else True),
+            settlement_status=(prev_meta.get("settlement_status") or (cfg["cb_status"].currentText() if cfg["cb_status"] else settlement_domain.QUICK_SETTLED)),
+            settlement_subtype=prev_meta.get("settlement_subtype") or "تسویه نقدی",
+            paid_amount=(cfg["pr_paid"].get_value() if cfg["pr_paid"] else int(prev_meta.get("paid_amount") or 0)),
+            check_due_date=prev_meta.get("check_due_date") or "",
+            check_status=prev_meta.get("check_status") or "pending",
             checks_list=prev_meta.get("checks"),
-            split_breakdown=prev_meta.get("split_breakdown"),
+            components=prev_meta.get("components"),
+            events=prev_meta.get("events"),
+            counterparty=cfg["party_fn"]() if callable(cfg.get("party_fn")) else "",
             is_purchase=cfg["is_purchase"],
+            allow_excess_credit=bool(prev_meta.get("allow_excess_credit", False)),
             parent=self,
         )
         if not exec_dialog:
             return dlg
         if dlg.exec() == QDialog.Accepted:
-            self._apply_settlement_dialog_result(kind, dlg.get_result(), cfg)
+            res = dlg.get_result()
+            comps = res.get("components") or []
+            methods = {str(c.get("method") or "") for c in comps}
+            if "check" in methods and not self._require_license_feature("checks_manage"):
+                return dlg
+            if "installment" in methods and not self._require_license_feature(cfg["inst_feature"]):
+                return dlg
+            self._apply_settlement_dialog_result(kind, res, cfg)
         return dlg
 
     def _apply_settlement_dialog_result(self, kind: str, res: dict, cfg: dict | None = None):
+        if cfg is None:
+            cfg = self._settlement_form_cfg(kind)
         if not hasattr(self, "_settlement_dialog_meta"):
             self._settlement_dialog_meta = {}
         self._settlement_dialog_meta[kind] = dict(res)
         if cfg is None:
             return
-        st_lbl = str(res.get("settlement_status") or "تسویه‌شده")
-        sub_lbl = str(res.get("settlement_subtype") or "تسویه نقدی")
-        ui_sub = "تسویه اقساطی" if "اقساط" in sub_lbl else ("تسویه چکی" if "چک" in sub_lbl else "تسویه نقدی")
+        q_choice = str(
+            res.get("quick_choice")
+            or settlement_domain.to_quick_settlement_choice(res.get("settlement_status"))
+        )
         if cfg["cb_status"] is not None:
-            cfg["cb_status"].setCurrentText(st_lbl)
-        if cfg["cb_subtype"] is not None and not st_lbl.startswith("تسویه‌نشده"):
-            cfg["cb_subtype"].setCurrentText(ui_sub)
+            cfg["cb_status"].blockSignals(True)
+            cfg["cb_status"].setCurrentText(q_choice)
+            cfg["cb_status"].blockSignals(False)
         if cfg["pr_paid"] is not None:
+            cfg["pr_paid"].blockSignals(True)
             cfg["pr_paid"].set_value(int(res.get("paid_amount") or 0))
-        if cfg["dt_chk"] is not None and res.get("check_due_date"):
-            cfg["dt_chk"].set_date(str(res["check_due_date"]))
-        if cfg["cb_chk"] is not None and res.get("check_status"):
-            idx_c = cfg["cb_chk"].findData(res["check_status"])
-            if idx_c >= 0:
-                cfg["cb_chk"].setCurrentIndex(idx_c)
-        inst_plan = res.get("installment_plan")
-        if isinstance(inst_plan, dict):
-            if cfg["sp_cnt"] is not None:
-                cfg["sp_cnt"].setValue(max(1, int(inst_plan.get("count") or 4)))
-            if cfg["sp_int"] is not None:
-                cfg["sp_int"].setValue(max(1, int(inst_plan.get("interval_days") or 30)))
-            if cfg["dt_start"] is not None and inst_plan.get("start_due_date"):
-                cfg["dt_start"].set_date(str(inst_plan["start_due_date"]))
-            if cfg["chk_first"] is not None:
-                cfg["chk_first"].setChecked(bool(inst_plan.get("first_installment_paid")))
+            cfg["pr_paid"].blockSignals(False)
+        self._sync_quick_settlement_badge(kind)
+        if callable(cfg.get("recalc_fn")):
+            cfg["recalc_fn"]()
         self._mark_cart_dirty(kind)
 
     def _set_cart_dirty_state(self, kind: str, dirty: bool):
@@ -5588,13 +6259,43 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "lbl_batch_diff_summary"):
             return
         tot = self._batch_cart_grand_total()
+        buy_u = self.pr_batch_buy.get_value() if hasattr(self, "pr_batch_buy") else 0
+        ref_buy = getattr(self, "_batch_ref_unit_price", 0)
+        qty_v = self.cb_batch_qty.get_qty() if hasattr(self, "cb_batch_qty") else 1
+        if hasattr(self, "vc_batch_buy"):
+            self.vc_batch_buy.set_comparison(buy_u, ref_buy if ref_buy > 0 else buy_u, qty=qty_v)
         paid = self.pr_batch_paid.get_value() if hasattr(self, "pr_batch_paid") else tot
-        st = self.cb_batch_status.currentText().strip() if hasattr(self, "cb_batch_status") else "تسویه‌شده"
-        adj = (paid - tot) if (st.startswith("تسویه‌شده") and paid > 0) else 0
-        diff_str = f"{adj:+,}" if adj else "0"
-        diff_disp = "\u200e" + diff_str if diff_str.startswith(("+", "-")) else diff_str
+        st = self.cb_batch_status.currentText().strip() if hasattr(self, "cb_batch_status") else settlement_domain.QUICK_SETTLED
+        meta = getattr(self, "_settlement_dialog_meta", {}).get("batch")
+        if hasattr(self, "vc_batch_paid"):
+            paid_ref = 0 if (st == settlement_domain.QUICK_UNSETTLED and not meta) else tot
+            self.vc_batch_paid.set_comparison(paid, paid_ref)
+        if meta and isinstance(meta.get("evaluation"), dict):
+            ev = meta["evaluation"]
+            adj = max(0, int(ev.get("overpaid_credit") or 0))
+            rem = max(0, int(ev.get("unpaid_balance") or 0))
+            badge_txt = f"{ev.get('progress_state', '')}" + (f" ({ev.get('timing_state')})" if ev.get("timing_state") else "")
+            self.lbl_batch_diff_summary.setText(
+                f"مبلغ کل فاکتور خرید: {tot:,} ت | وضعیت: {badge_txt} | پرداخت شده: {int(ev.get('settled_paid') or 0):,} ت | "
+                f"بدهی: {rem:,} ت | طلب از تأمین‌کننده: {adj:,} ت"
+            )
+            return
+        vc_p = self.vc_batch_paid.current_result() if hasattr(self, "vc_batch_paid") else None
+        vc_b = self.vc_batch_buy.current_result() if hasattr(self, "vc_batch_buy") else None
+        markup_v = (vc_b.markup_amount if vc_b else 0) + (vc_p.markup_amount if vc_p else 0)
+        disc_v = (vc_b.discount_amount if vc_b else 0) + (vc_p.discount_amount if vc_p else 0)
+        credit_v = (vc_b.credit_amount if vc_b else 0) + (vc_p.credit_amount if vc_p else 0)
+        if vc_b is not None and vc_b.is_control_visible and vc_b.debt_amount > 0:
+            debt_v = vc_b.debt_amount + max(0, tot - paid)
+        elif vc_p is not None and vc_p.is_control_visible:
+            debt_v = 0 if vc_p.discount_amount > 0 else (vc_p.debt_amount or max(0, tot - paid))
+        else:
+            debt_v = max(0, tot - paid)
+        if st == settlement_domain.QUICK_UNSETTLED and not meta:
+            debt_v = tot
         self.lbl_batch_diff_summary.setText(
-            f"مبلغ کل فاکتور خرید: {tot:,} تومان   |   تخفیف (-) / تشدید (+): {diff_disp} تومان"
+            f"مبلغ کل: {tot:,} ت | پرداخت شده: {paid:,} ت | مانده/بدهی: {debt_v:,} ت | "
+            f"تشدید: {markup_v:,} ت | تخفیف: {disc_v:,} ت | طلب از تأمین‌کننده: {credit_v:,} ت"
         )
 
     def _open_multi_item_cart_popup(self, title: str, cart_box: QGroupBox, on_before_open=None, key: str = ""):
@@ -5712,66 +6413,36 @@ class MainWindow(QMainWindow):
         self.dt_batch_date = JalaliDateEdit(default_today=True)
         self.cb_batch_qty = QuantitySelector(500)
         self.pr_batch_buy = PriceInput(self.db)
+        self._batch_ref_unit_price = 0
+        self.batch_buy_wrap, self.vc_batch_buy = self._wrap_price_with_variance(
+            self.pr_batch_buy, context=pricing_domain.CONTEXT_PURCHASE, scope="unit"
+        )
         self.pr_batch_extra = PriceInput(self.db)
         self.batch_extra_wrap, self.cb_batch_extra_mode = self._build_extra_cost_control(
             self.pr_batch_extra, self._recalc_batch_suggested
         )
+        self.lbl_batch_extra_hint = QLabel("")
+        self.lbl_batch_extra_hint.setStyleSheet("font-size: 11px; color: #b45309;")
+        self.lbl_batch_extra_hint.setWordWrap(True)
+        self.lbl_batch_extra_hint.setVisible(False)
+        b_ext_outer = QWidget()
+        b_ext_v = QVBoxLayout(b_ext_outer)
+        b_ext_v.setContentsMargins(0, 0, 0, 0)
+        b_ext_v.setSpacing(2)
+        b_ext_v.addWidget(self.batch_extra_wrap)
+        b_ext_v.addWidget(self.lbl_batch_extra_hint)
+        self._batch_extra_outer = b_ext_outer
         self.pr_batch_suggest = PriceInput(self.db)
         self.pr_batch_paid = PriceInput(self.db)
+        self.batch_paid_wrap, self.vc_batch_paid = self._wrap_price_with_variance(
+            self.pr_batch_paid, context=pricing_domain.CONTEXT_PURCHASE, scope="total", is_settlement_field=True
+        )
 
-        # وضعیت تسویه + نوع پرداخت (نقدی/چکی/اقساطی زیر تسویه‌شده و تسویه جزئی)
         self.cb_batch_status = QComboBox()
-        self.cb_batch_status.addItems(["تسویه‌شده", "تسویه جزئی", "تسویه‌نشده"])
+        self.cb_batch_status.addItems(list(settlement_domain.QUICK_SETTLEMENT_OPTIONS))
         self.cb_batch_status.currentTextChanged.connect(self._on_batch_status_changed)
-
-        self.cb_batch_subtype = QComboBox()
-        self.cb_batch_subtype.addItems(["تسویه نقدی", "تسویه چکی", "تسویه اقساطی"])
-        self.cb_batch_subtype.currentTextChanged.connect(self._on_batch_subtype_changed)
-
-        self.batch_check_panel = QWidget()
-        b_chk_l = QHBoxLayout(self.batch_check_panel)
-        b_chk_l.setContentsMargins(0, 2, 0, 2)
-        b_chk_l.setSpacing(8)
-        self.dt_batch_chk_due = JalaliDateEdit(default_today=True)
-        self.cb_batch_chk_status = QComboBox()
-        for lbl_st, code_st in (("در انتظار وصول", "pending"), ("وصول شده", "cleared"), ("برگشتی", "bounced")):
-            self.cb_batch_chk_status.addItem(lbl_st, code_st)
-        b_chk_l.addWidget(QLabel("تاریخ سررسید چک:"))
-        b_chk_l.addWidget(self.dt_batch_chk_due)
-        b_chk_l.addWidget(QLabel("وضعیت چک:"))
-        b_chk_l.addWidget(self.cb_batch_chk_status)
-        b_chk_l.addStretch(1)
-        self.batch_check_panel.setVisible(False)
-
-        self.batch_inst_plan_box = QWidget()
-        bi_l = QHBoxLayout(self.batch_inst_plan_box)
-        bi_l.setContentsMargins(0, 2, 0, 2)
-        bi_l.setSpacing(8)
-        self.sp_batch_inst_count = QSpinBox()
-        self.sp_batch_inst_count.setRange(1, 60)
-        self.sp_batch_inst_count.setValue(4)
-        self.sp_batch_inst_count.valueChanged.connect(self._update_batch_installment_preview)
-        self.sp_batch_inst_interval = QSpinBox()
-        self.sp_batch_inst_interval.setRange(1, 365)
-        self.sp_batch_inst_interval.setValue(30)
-        self.sp_batch_inst_interval.valueChanged.connect(self._update_batch_installment_preview)
-        self.dt_batch_inst_start = JalaliDateEdit(default_today=True)
-        self.dt_batch_inst_start.dateChanged.connect(self._update_batch_installment_preview)
-        self.chk_batch_inst_first_paid = QCheckBox("قسط اول هنگام ثبت پرداخت شد")
-        self.chk_batch_inst_first_paid.setChecked(True)
-        self.chk_batch_inst_first_paid.toggled.connect(self._update_batch_installment_preview)
-        self.pr_batch_paid.valueChanged.connect(self._update_batch_installment_preview)
-        self.lbl_batch_inst_preview = QLabel("")
-        self.lbl_batch_inst_preview.setObjectName("settingsHint")
-        bi_l.addWidget(QLabel("تعداد اقساط:"))
-        bi_l.addWidget(self.sp_batch_inst_count)
-        bi_l.addWidget(QLabel("فاصله (روز):"))
-        bi_l.addWidget(self.sp_batch_inst_interval)
-        bi_l.addWidget(QLabel("سررسید قسط اول:"))
-        bi_l.addWidget(self.dt_batch_inst_start)
-        bi_l.addWidget(self.chk_batch_inst_first_paid)
-        bi_l.addWidget(self.lbl_batch_inst_preview, 1)
-        self.batch_inst_plan_box.setVisible(False)
+        self.lbl_batch_settlement_badge = QLabel("")
+        self.lbl_batch_settlement_badge.setAlignment(Qt.AlignCenter)
 
         self._batch_cart_items = []
         self._editing_batch_cart_idx = None
@@ -5789,7 +6460,7 @@ class MainWindow(QMainWindow):
         b_cart_foot = QHBoxLayout()
         self.lbl_batch_cart_total = QLabel("جمع کل اقلام فاکتور: 0 تومان")
         self.btn_b_cart_update = QPushButton("✏️ اعمال تغییرات")
-        self.btn_b_cart_update.setObjectName("btnSuccess")
+        self.btn_b_cart_update.setObjectName("btnEdit")
         self.btn_b_cart_update.setVisible(False)
         self.btn_b_cart_update.clicked.connect(self._update_selected_batch_cart_item)
         self.btn_b_cart_cancel = QPushButton("↩️ لغو تغییرات")
@@ -5797,13 +6468,14 @@ class MainWindow(QMainWindow):
         self.btn_b_cart_cancel.setVisible(False)
         self.btn_b_cart_cancel.clicked.connect(lambda: self._cancel_cart_item_edit("batch"))
         btn_b_cart_del = QPushButton("🗑️ حذف ردیف")
-        btn_b_cart_del.setObjectName("btnSecondary")
+        btn_b_cart_del.setObjectName("btnDanger")
         btn_b_cart_del.clicked.connect(self._remove_selected_batch_cart_item)
         b_cart_foot.addWidget(self.lbl_batch_cart_total, 1)
         b_cart_foot.addWidget(self.btn_b_cart_update)
         b_cart_foot.addWidget(self.btn_b_cart_cancel)
         b_cart_foot.addWidget(btn_b_cart_del)
         b_cart_l.addLayout(b_cart_foot)
+        self._init_invoice_extra_bar("batch", self.batch_cart_box, self._refresh_batch_cart_ui)
         self.batch_cart_box.setVisible(False)
 
         self.ed_batch_serial = SmartLineEdit("مشخصات فنی یا توضیحات خرید...")
@@ -5815,6 +6487,8 @@ class MainWindow(QMainWindow):
             selected=[],
         )
 
+        self.vc_batch_buy.classificationChanged.connect(lambda _c: self._recalc_batch_live_summary())
+        self.vc_batch_paid.classificationChanged.connect(lambda _c: self._recalc_batch_live_summary())
         self.pr_batch_buy.valueChanged.connect(self._recalc_batch_suggested)
         self.pr_batch_extra.valueChanged.connect(self._recalc_batch_suggested)
         self.cb_batch_qty.qtyChanged.connect(self._recalc_batch_suggested)
@@ -5837,12 +6511,13 @@ class MainWindow(QMainWindow):
         st_h.setContentsMargins(0, 0, 0, 0)
         st_h.setSpacing(6)
         st_h.addWidget(self.cb_batch_status, 1)
-        st_h.addWidget(self.cb_batch_subtype, 1)
-        self.btn_batch_settlement_dlg = QPushButton("💳 جزئیات")
+        self.btn_batch_settlement_dlg = QPushButton("جزئیات")
         self.btn_batch_settlement_dlg.setObjectName("btnSecondary")
-        self.btn_batch_settlement_dlg.setToolTip("باز کردن پنجره تنظیم تسویه، چک‌ها، اقساط و پرداخت ترکیبی")
+        self.btn_batch_settlement_dlg.setToolTip("باز کردن پنجره تنظیم جزئیات پرداخت، چک‌ها، اقساط و پرداخت ترکیبی")
         self.btn_batch_settlement_dlg.clicked.connect(lambda: self._open_settlement_dialog("batch"))
         st_h.addWidget(self.btn_batch_settlement_dlg)
+        st_h.addWidget(self.lbl_batch_settlement_badge, 1)
+        self._sync_quick_settlement_badge("batch")
 
         grid.addWidget(QLabel("شناسه فاکتور خرید:"), 0, 0)
         grid.addWidget(self.ed_batch_code, 0, 1)
@@ -5861,16 +6536,16 @@ class MainWindow(QMainWindow):
         grid.addWidget(QLabel("تعداد خرید:"), 2, 0)
         grid.addWidget(self.cb_batch_qty, 2, 1)
         grid.addWidget(QLabel("قیمت خرید واحد (تومان):"), 2, 2)
-        grid.addWidget(self.pr_batch_buy, 2, 3)
-        grid.addWidget(QLabel("هزینه جانبی فاکتور (تومان):"), 2, 4)
-        grid.addWidget(self.batch_extra_wrap, 2, 5)
+        grid.addWidget(self.batch_buy_wrap, 2, 3)
+        grid.addWidget(QLabel("هزینه جانبی (تومان):"), 2, 4)
+        grid.addWidget(self._batch_extra_outer, 2, 5)
 
         grid.addWidget(QLabel("قیمت فروش پیشنهادی:"), 3, 0)
         grid.addWidget(self.pr_batch_suggest, 3, 1)
         grid.addWidget(QLabel("وضعیت تسویه:"), 3, 2)
         grid.addWidget(status_wrap, 3, 3)
         grid.addWidget(QLabel("مبلغ پرداخت‌شده:"), 3, 4)
-        grid.addWidget(self.pr_batch_paid, 3, 5)
+        grid.addWidget(self.batch_paid_wrap, 3, 5)
 
         grid.addWidget(QLabel("تاریخ خرید:"), 4, 0)
         grid.addWidget(self.dt_batch_date, 4, 1)
@@ -5880,11 +6555,11 @@ class MainWindow(QMainWindow):
 
         grid.addWidget(QLabel("مشخصات فنی / توضیحات:"), 5, 0)
         grid.addWidget(self.ed_batch_serial, 5, 1, 1, 5)
-        grid.addWidget(self.batch_check_panel, 6, 0, 1, 6)
-        grid.addWidget(self.batch_inst_plan_box, 7, 0, 1, 6)
-        self.lbl_batch_diff_summary = QLabel("مبلغ کل فاکتور خرید: 0 تومان   |   تخفیف (-) / تشدید (+): 0 تومان")
+        self.lbl_batch_diff_summary = QLabel(
+            "مبلغ کل: 0 ت | پرداخت شده: 0 ت | مانده/بدهی: 0 ت | تشدید: 0 ت | تخفیف: 0 ت | طلب از تأمین‌کننده: 0 ت"
+        )
         self.lbl_batch_diff_summary.setObjectName("saleSummary")
-        grid.addWidget(self.lbl_batch_diff_summary, 8, 0, 1, 6)
+        grid.addWidget(self.lbl_batch_diff_summary, 6, 0, 1, 6)
         self.pr_batch_paid.valueChanged.connect(self._recalc_batch_live_summary)
 
         layout.addWidget(gb)
@@ -6024,6 +6699,7 @@ class MainWindow(QMainWindow):
 
     def _on_batch_prod_changed(self):
         prod = self.cb_batch_prod.currentData()
+        self._batch_ref_unit_price = 0
         if prod:
             specs = json.loads(prod.get("specs_json") or "{}")
             specs_str = self._format_specs_for_display(specs, prod.get("category"))
@@ -6031,12 +6707,19 @@ class MainWindow(QMainWindow):
             combined = f"{specs_str} - {desc}".strip(" -") if desc else specs_str
             self.ed_batch_serial.setText(combined)
             prod_serial = prod.get("serial_number")
-            if not prod_serial and prod.get("id"):
+            if prod.get("id"):
                 try:
                     with self.db.get_connection() as conn:
-                        p_row = conn.execute("SELECT serial_number FROM products WHERE id=?", (prod["id"],)).fetchone()
-                        if p_row:
-                            prod_serial = p_row["serial_number"]
+                        if not prod_serial:
+                            p_row = conn.execute("SELECT serial_number FROM products WHERE id=?", (prod["id"],)).fetchone()
+                            if p_row:
+                                prod_serial = p_row["serial_number"]
+                        last_b = conn.execute(
+                            "SELECT unit_purchase_price FROM batches WHERE product_id=? ORDER BY id DESC LIMIT 1",
+                            (prod["id"],),
+                        ).fetchone()
+                        if last_b:
+                            self._batch_ref_unit_price = int(last_b["unit_purchase_price"] or 0)
                 except Exception:
                     pass
             if prod_serial:
@@ -6064,9 +6747,11 @@ class MainWindow(QMainWindow):
                     break
 
     def _clear_batch_form(self):
+        was_editing = bool(getattr(self, "selected_batch_id", None) or getattr(self, "_editing_purchase_invoice_code", None))
         self.selected_batch_id = None
         self._selected_batch_row_version = None
         self._editing_purchase_invoice_code = None
+        self._batch_ref_unit_price = 0
         self._set_generated_code_placeholder(self.ed_batch_code, "batches", "purchase_invoice_code", "PINV-")
         self.ed_batch_inv.clear()
         self.ed_batch_inv.setPlaceholderText("شناسه فاکتور تأمین‌کننده (اختیاری)...")
@@ -6091,24 +6776,18 @@ class MainWindow(QMainWindow):
             self.btn_b_cart_update.setVisible(False)
         self.pr_batch_suggest.set_value(0)
         self.pr_batch_paid.set_value(0)
+        if hasattr(self, "_settlement_dialog_meta"):
+            self._settlement_dialog_meta.pop("batch", None)
         self.cb_batch_status.setCurrentIndex(0)
-        if hasattr(self, "cb_batch_subtype"):
-            self.cb_batch_subtype.setCurrentIndex(0)
-        if hasattr(self, "batch_check_panel"):
-            self.batch_check_panel.setVisible(False)
-        if hasattr(self, "dt_batch_chk_due"):
-            self.dt_batch_chk_due.set_date(self.get_today_date_str())
-        if hasattr(self, "cb_batch_chk_status"):
-            self.cb_batch_chk_status.setCurrentIndex(0)
-        if hasattr(self, "batch_inst_plan_box"):
-            self.batch_inst_plan_box.setVisible(False)
-        if hasattr(self, "sp_batch_inst_count"):
-            self.sp_batch_inst_count.setValue(4)
-        if hasattr(self, "chk_batch_inst_first_paid"):
-            self.chk_batch_inst_first_paid.setChecked(True)
-        if hasattr(self, "dt_batch_inst_start"):
-            self.dt_batch_inst_start.set_date(self.get_today_date_str())
-        # REQ-01: Do NOT wipe self._batch_cart_items when user clicks «پاک کردن فرم»
+        self._sync_quick_settlement_badge("batch")
+        if was_editing:
+            self._batch_cart_items = []
+            if hasattr(self, "chk_batch_inv_extra_scope"):
+                self.chk_batch_inv_extra_scope.setChecked(False)
+            if hasattr(self, "pr_batch_invoice_extra"):
+                self.pr_batch_invoice_extra.set_value(0)
+        self._set_cart_dirty_state("batch", False)
+        # REQ-01: Do NOT wipe user-staged new _batch_cart_items when user clicks «پاک کردن فرم»
         self._refresh_batch_cart_ui()
         self._populate_color_checklist(
             self.btn_batch_colors,
@@ -6120,14 +6799,20 @@ class MainWindow(QMainWindow):
 
     def _reset_batch_after_submit(self):
         self._batch_cart_items = []
+        if hasattr(self, "chk_batch_inv_extra_scope"):
+            self.chk_batch_inv_extra_scope.setChecked(False)
+        if hasattr(self, "pr_batch_invoice_extra"):
+            self.pr_batch_invoice_extra.set_value(0)
         self._clear_batch_form()
 
     def _batch_cart_grand_total(self) -> int:
-        hdr_extra = self.pr_batch_extra.get_value() if hasattr(self, "pr_batch_extra") else 0
-        if getattr(self, "_batch_cart_items", None):
+        cart = list(getattr(self, "_batch_cart_items", None) or [])
+        hdr_extra, _mode, is_inv_wide = self._resolve_form_extra_cost("batch", cart)
+        if cart:
             base_sum = sum(
                 int(item.get("unit_purchase_price") or 0) * int(item.get("initial_qty") or item.get("qty") or 0)
-                for item in self._batch_cart_items
+                + (0 if is_inv_wide else int(item.get("item_extra_cost") or 0))
+                for item in cart
             )
             return base_sum + hdr_extra
         return (self.pr_batch_buy.get_value() * self.cb_batch_qty.get_qty()) + hdr_extra
@@ -6135,13 +6820,18 @@ class MainWindow(QMainWindow):
     def _refresh_batch_cart_ui(self):
         if not hasattr(self, "tbl_batch_cart"):
             return
-        hdr_extra = self.pr_batch_extra.get_value() if hasattr(self, "pr_batch_extra") else 0
-        mode = self.cb_batch_extra_mode.currentData() if hasattr(self, "cb_batch_extra_mode") else "proportional"
+        self._sync_extra_cost_scope_ui("batch", self._batch_cart_items)
+        hdr_extra, mode, is_inv_wide = self._resolve_form_extra_cost("batch", self._batch_cart_items)
         weights = [
             int(item.get("unit_purchase_price") or 0) * int(item.get("initial_qty") or item.get("qty") or 0)
             for item in self._batch_cart_items
         ]
-        shares = allocate_extra_cost(hdr_extra, weights, mode)
+        qtys = [max(1, int(item.get("initial_qty") or item.get("qty") or 1)) for item in self._batch_cart_items]
+        shares = (
+            allocate_extra_cost(hdr_extra, weights, mode, quantities=qtys)
+            if is_inv_wide
+            else [int(item.get("item_extra_cost") or 0) for item in self._batch_cart_items]
+        )
         rows = []
         items_sum = 0
         default_pct = float(self.db.cfg.get("default_profit_pct", 20))
@@ -6149,10 +6839,10 @@ class MainWindow(QMainWindow):
             u_price = int(item.get("unit_purchase_price") or 0)
             i_qty = max(1, int(item.get("initial_qty") or item.get("qty") or 1))
             base_line = u_price * i_qty
-            items_sum += base_line
+            items_sum += base_line + (0 if is_inv_wide else share)
             item["extra_cost_total"] = share
             item["line_bill"] = base_line + share
-            u_cost = u_price + (round_integer_division(share, i_qty) if mode != "separate" else 0)
+            u_cost = u_price + (round_integer_division(share, i_qty) if (not is_inv_wide or mode != "separate") else 0)
             item_pct = item.get("profit_pct")
             if item_pct is None:
                 prev_sell = int(item.get("suggested_sell_price") or 0)
@@ -6170,7 +6860,7 @@ class MainWindow(QMainWindow):
                 item.get("serial_numbers") or "-",
                 "، ".join(item.get("colors") or []) or "-",
             ])
-        total_sum = items_sum + hdr_extra
+        total_sum = items_sum + (hdr_extra if is_inv_wide else 0)
         self._editing_batch_cart_idx = self._populate_table_preserving_cart_selection(
             self.tbl_batch_cart,
             rows,
@@ -6179,15 +6869,16 @@ class MainWindow(QMainWindow):
             getattr(self, "btn_b_cart_cancel", None),
             dirty=getattr(self, "_cart_dirty", {}).get("batch", False),
         )
+        disp_extra = hdr_extra if is_inv_wide else sum(shares)
         self.lbl_batch_cart_total.setText(
-            f"تعداد اقلام: {len(rows)} | هزینه جانبی فاکتور: {hdr_extra:,} ت | جمع کل فاکتور خرید: {total_sum:,} تومان"
+            f"تعداد اقلام: {len(rows)} | هزینه جانبی: {disp_extra:,} ت | جمع کل فاکتور خرید: {total_sum:,} تومان"
         )
         in_popup = isinstance(self.batch_cart_box.parentWidget(), QDialog)
         self.batch_cart_box.setVisible(bool(rows) and in_popup)
         if hasattr(self, "btn_batch_cart_popup"):
             self.btn_batch_cart_popup.setText(f"📋 اقلام فاکتور ({len(rows)} قلم — {total_sum:,} ت)")
             self.btn_batch_cart_popup.setVisible(bool(rows))
-        self._on_batch_status_changed(self.cb_batch_status.currentText())
+        self._recalc_batch_live_summary()
 
     def _on_batch_cart_row_selected(self):
         if self._guard_cart_selection_switch("batch", self.tbl_batch_cart, getattr(self, "_editing_batch_cart_idx", None)):
@@ -6204,6 +6895,7 @@ class MainWindow(QMainWindow):
             self._cart_loading = {}
         self._cart_loading["batch"] = True
         try:
+            self._batch_ref_unit_price = int(it.get("reference_unit_purchase_price") or it.get("unit_purchase_price") or 0)
             p_idx = next(
                 (i for i in range(self.cb_batch_prod.count())
                  if isinstance(self.cb_batch_prod.itemData(i), dict)
@@ -6218,6 +6910,13 @@ class MainWindow(QMainWindow):
             self.pr_batch_buy.blockSignals(True)
             self.pr_batch_buy.set_value(int(it.get("unit_purchase_price") or 0))
             self.pr_batch_buy.blockSignals(False)
+            is_inv_wide_b = bool(hasattr(self, "chk_batch_inv_extra_scope") and self.chk_batch_inv_extra_scope.isChecked())
+            item_ex_v = 0 if is_inv_wide_b else int(it.get("item_extra_cost") or 0)
+            self.pr_batch_extra.blockSignals(True)
+            self.pr_batch_extra.set_value(item_ex_v)
+            self.pr_batch_extra.blockSignals(False)
+            if hasattr(self, "cb_batch_extra_mode"):
+                self.cb_batch_extra_mode.setVisible((not is_inv_wide_b) and item_ex_v > 0)
             self.pr_batch_suggest.set_value(int(it.get("suggested_sell_price") or 0))
             self.ed_batch_serial_number.setText(str(it.get("serial_numbers") or ""))
             self.ed_batch_serial.setText(str(it.get("initial_specs") or it.get("notes") or ""))
@@ -6228,7 +6927,8 @@ class MainWindow(QMainWindow):
             )
         finally:
             self._cart_loading["batch"] = False
-        self._set_cart_dirty_state("batch", False)
+            self._set_cart_dirty_state("batch", False)
+        self._recalc_batch_live_summary()
 
     def _update_selected_batch_cart_item(self):
         idx = getattr(self, "_editing_batch_cart_idx", None)
@@ -6240,14 +6940,32 @@ class MainWindow(QMainWindow):
             return
         qty = self.cb_batch_qty.get_qty()
         buy_u = self.pr_batch_buy.get_value()
+        sugg_u = self.pr_batch_suggest.get_value()
         cur = self._batch_cart_items[idx]
+        is_inv_wide_b = bool(hasattr(self, "chk_batch_inv_extra_scope") and self.chk_batch_inv_extra_scope.isChecked())
+        item_ex = 0 if is_inv_wide_b else self.pr_batch_extra.get_value()
+        if sugg_u == int(cur.get("suggested_sell_price") or 0) and buy_u == int(cur.get("unit_purchase_price") or 0) and qty == int(cur.get("initial_qty") or 0):
+            new_pct = cur.get("profit_pct")
+        else:
+            mode_b = (
+                self.cb_batch_invoice_extra_mode.currentData()
+                if (is_inv_wide_b and hasattr(self, "cb_batch_invoice_extra_mode"))
+                else pricing_domain.DEFAULT_EXTRA_MODE
+            )
+            eff_extra = (0 if mode_b == "separate" else int(cur.get("extra_cost_total") or 0)) if is_inv_wide_b else item_ex
+            u_cost_est = buy_u + round_integer_division(eff_extra, max(1, qty))
+            new_pct = round(((sugg_u - u_cost_est) / u_cost_est) * 100, 2) if (u_cost_est > 0 and sugg_u > 0) else None
         self._batch_cart_items[idx] = {
             **cur,
             "product_id": int(product["id"]),
             "product_label": self._format_product_picker_label(product),
             "initial_qty": qty,
             "unit_purchase_price": buy_u,
-            "suggested_sell_price": self.pr_batch_suggest.get_value(),
+            "reference_unit_purchase_price": int(getattr(self, "_batch_ref_unit_price", 0) or buy_u),
+            "variance_choice": self.vc_batch_buy.current_choice() if hasattr(self, "vc_batch_buy") else "",
+            "item_extra_cost": item_ex,
+            "profit_pct": new_pct,
+            "suggested_sell_price": sugg_u,
             "serial_numbers": self.ed_batch_serial_number.text().strip(),
             "initial_specs": self.ed_batch_serial.text().strip(),
             "colors": self._checked_colors(self.btn_batch_colors),
@@ -6261,8 +6979,8 @@ class MainWindow(QMainWindow):
         if pinv_code and self._batch_cart_items:
             try:
                 self._update_selected_batch()
-            except Exception:
-                pass
+            except Exception as exc:
+                QMessageBox.critical(self, "خطا در بروزرسانی خرید", str(exc))
 
     def _stage_batch_item(self):
         if not self._require_license_feature("multi_item_invoices"):
@@ -6273,6 +6991,10 @@ class MainWindow(QMainWindow):
             return
         qty = self.cb_batch_qty.get_qty()
         buy_u = self.pr_batch_buy.get_value()
+        item_ext = (
+            0 if (hasattr(self, "chk_batch_inv_extra_scope") and self.chk_batch_inv_extra_scope.isChecked())
+            else self.pr_batch_extra.get_value()
+        )
         line_bill = buy_u * qty
         item_payload = {
             "batch_code": self.ed_batch_code.text().strip(),
@@ -6280,7 +7002,10 @@ class MainWindow(QMainWindow):
             "product_label": self._format_product_picker_label(product),
             "initial_qty": qty,
             "unit_purchase_price": buy_u,
-            "extra_cost_total": 0,
+            "reference_unit_purchase_price": int(getattr(self, "_batch_ref_unit_price", 0) or buy_u),
+            "variance_choice": self.vc_batch_buy.current_choice() if hasattr(self, "vc_batch_buy") else "",
+            "item_extra_cost": item_ext,
+            "extra_cost_total": item_ext,
             "suggested_sell_price": self.pr_batch_suggest.get_value(),
             "serial_numbers": self.ed_batch_serial_number.text().strip(),
             "initial_specs": self.ed_batch_serial.text().strip(),
@@ -6294,6 +7019,8 @@ class MainWindow(QMainWindow):
         self.ed_batch_serial_number.clear()
         self.cb_batch_qty.setCurrentText("1")
         self.pr_batch_buy.set_value(0)
+        if not (hasattr(self, "chk_batch_inv_extra_scope") and self.chk_batch_inv_extra_scope.isChecked()):
+            self.pr_batch_extra.set_value(0)
         self.pr_batch_suggest.set_value(0)
         self.ed_batch_serial.clear()
         self._populate_color_checklist(self.btn_batch_colors, self.catalog_config.get("colors") or [], selected=[])
@@ -6308,95 +7035,39 @@ class MainWindow(QMainWindow):
         for row_idx in rows:
             if 0 <= row_idx < len(self._batch_cart_items):
                 self._batch_cart_items.pop(row_idx)
+        self._editing_batch_cart_idx = None
+        self._set_cart_dirty_state("batch", False)
         self._refresh_batch_cart_ui()
 
-    def _on_batch_subtype_changed(self, subtype_text):
-        st_clean = self.cb_batch_status.currentText().strip()
-        sub = str(subtype_text or "").strip()
-        active = not st_clean.startswith("تسویه‌نشده")
-        is_chk = active and sub == "تسویه چکی"
-        is_inst = active and sub == "تسویه اقساطی"
-        if is_inst and not self._require_license_feature("supplier_installments"):
-            self.cb_batch_subtype.blockSignals(True)
-            self.cb_batch_subtype.setCurrentIndex(0)
-            self.cb_batch_subtype.blockSignals(False)
-            is_inst = False
-        if hasattr(self, "batch_check_panel"):
-            self.batch_check_panel.setVisible(is_chk)
-        if hasattr(self, "batch_inst_plan_box"):
-            self.batch_inst_plan_box.setVisible(is_inst)
-        if is_inst:
-            self._update_batch_installment_preview()
-
-    def _update_batch_installment_preview(self, *_):
-        if (
-            not hasattr(self, "cb_batch_status")
-            or self.cb_batch_status.currentText().strip().startswith("تسویه‌نشده")
-            or self.cb_batch_subtype.currentText().strip() != "تسویه اقساطی"
-        ):
-            return
-        total_bill = self._batch_cart_grand_total()
-        down = min(total_bill, self.pr_batch_paid.get_value())
-        financed = max(0, total_bill - down)
-        cnt = max(1, int(self.sp_batch_inst_count.value()))
-        base_amt, rem = divmod(financed, cnt)
-        last_amt = base_amt + rem
-        first_paid = hasattr(self, "chk_batch_inst_first_paid") and self.chk_batch_inst_first_paid.isChecked()
-        first_note = " (قسط اول پرداخت‌شده)" if first_paid and financed > 0 else ""
-        if financed <= 0:
-            self.lbl_batch_inst_preview.setText("باقی‌مانده‌ای برای تقسیط وجود ندارد.")
-        elif rem == 0:
-            self.lbl_batch_inst_preview.setText(f"مبلغ تقسیط: {financed:,} ت | {cnt} قسط × {base_amt:,} ت{first_note}")
-        else:
-            self.lbl_batch_inst_preview.setText(
-                f"مبلغ تقسیط: {financed:,} ت | {cnt - 1} قسط {base_amt:,} ت + قسط آخر {last_amt:,} ت{first_note}"
-            )
-
     def _on_batch_status_changed(self, st):
-        st_clean = str(st or "").strip()
-        is_unsettled = st_clean.startswith("تسویه‌نشده")
-        if hasattr(self, "cb_batch_subtype"):
-            self.cb_batch_subtype.setVisible(not is_unsettled)
-            if is_unsettled:
-                self.cb_batch_subtype.blockSignals(True)
-                self.cb_batch_subtype.setCurrentIndex(0)
-                self.cb_batch_subtype.blockSignals(False)
-        self._on_batch_subtype_changed(self.cb_batch_subtype.currentText() if hasattr(self, "cb_batch_subtype") else "تسویه نقدی")
-        is_inst = (not is_unsettled) and (self.cb_batch_subtype.currentText().strip() == "تسویه اقساطی")
-        tot = self._batch_cart_grand_total()
-        if is_inst:
-            if self.pr_batch_paid.get_value() >= tot:
-                self.pr_batch_paid.set_value(0)
-            if hasattr(self, "dt_batch_inst_start") and not self.dt_batch_inst_start.get_date():
-                self.dt_batch_inst_start.set_date(self.get_today_date_str())
-            self._update_batch_installment_preview()
-        elif st_clean.startswith("تسویه‌شده"):
-            self.pr_batch_paid.set_value(tot)
-        elif is_unsettled:
-            self.pr_batch_paid.set_value(0)
-        self._recalc_batch_live_summary()
+        self._on_quick_settlement_changed("batch", st)
 
     def _recalc_batch_suggested(self):
         buy_u = self.pr_batch_buy.get_value()
-        extra_mode = self.cb_batch_extra_mode.currentData() if hasattr(self, "cb_batch_extra_mode") else "proportional"
-        hdr_extra = self.pr_batch_extra.get_value()
         qty = self.cb_batch_qty.get_qty()
         cart = getattr(self, "_batch_cart_items", None) or []
+        hdr_extra, extra_mode, is_inv_wide = self._resolve_form_extra_cost("batch", cart)
         edit_idx = getattr(self, "_editing_batch_cart_idx", None)
-        if extra_mode == "separate" or hdr_extra <= 0:
-            extra_t = 0
-        elif cart:
-            weights = [int(it["initial_qty"]) * int(it["unit_purchase_price"]) for it in cart]
-            if edit_idx is not None and 0 <= edit_idx < len(weights):
-                weights[edit_idx] = qty * buy_u
-                shares = allocate_extra_cost(hdr_extra, weights, extra_mode)
-                extra_t = shares[edit_idx]
+        if cart:
+            if not is_inv_wide:
+                extra_t = self.pr_batch_extra.get_value() if self.pr_batch_extra.isEnabled() else 0
+            elif extra_mode == "separate" or hdr_extra <= 0:
+                extra_t = 0
             else:
-                weights.append(qty * buy_u)
-                shares = allocate_extra_cost(hdr_extra, weights, extra_mode)
-                extra_t = shares[-1]
+                weights = [int(it["initial_qty"]) * int(it["unit_purchase_price"]) for it in cart]
+                qtys = [max(1, int(it.get("initial_qty") or 1)) for it in cart]
+                if edit_idx is not None and 0 <= edit_idx < len(weights):
+                    weights[edit_idx] = qty * buy_u
+                    qtys[edit_idx] = max(1, qty)
+                    shares = allocate_extra_cost(hdr_extra, weights, extra_mode, quantities=qtys)
+                    extra_t = shares[edit_idx]
+                else:
+                    weights.append(qty * buy_u)
+                    qtys.append(max(1, qty))
+                    shares = allocate_extra_cost(hdr_extra, weights, extra_mode, quantities=qtys)
+                    extra_t = shares[-1]
         else:
-            extra_t = hdr_extra
+            extra_t = 0 if (extra_mode == "separate" or hdr_extra <= 0) else hdr_extra
         cost_u = buy_u + (round_integer_division(extra_t, qty) if qty > 0 else 0)
         prod_data = self.cb_batch_prod.currentData()
         pct = (
@@ -6411,39 +7082,47 @@ class MainWindow(QMainWindow):
             self._refresh_batch_cart_ui()
         if getattr(self, "_cart_loading", {}).get("batch"):
             return
-        if st.startswith("تسویه‌شده"):
-            self.pr_batch_paid.set_value(self._batch_cart_grand_total())
-        elif st.startswith("تسویه‌نشده"):
-            self.pr_batch_paid.set_value(0)
-        if self.cb_batch_subtype.currentText() == "تسویه اقساطی" and st != "تسویه‌نشده":
-            self._update_batch_installment_preview()
+        if not getattr(self, "_settlement_dialog_meta", {}).get("batch"):
+            if st == settlement_domain.QUICK_SETTLED:
+                self.pr_batch_paid.set_value(self._batch_cart_grand_total())
+            elif st == settlement_domain.QUICK_UNSETTLED:
+                self.pr_batch_paid.set_value(0)
+        self._sync_quick_settlement_badge("batch")
+
+    def _build_single_batch_item_from_form(self) -> Optional[dict]:
+        product = self.cb_batch_prod.currentData()
+        if not product:
+            QMessageBox.warning(self, "خطا", "لطفاً یک کالا انتخاب کنید.")
+            return None
+        buy_u = self.pr_batch_buy.get_value()
+        return {
+            "batch_code": "",
+            "product_id": int(product["id"]),
+            "initial_qty": self.cb_batch_qty.get_qty(),
+            "unit_purchase_price": buy_u,
+            "reference_unit_purchase_price": int(getattr(self, "_batch_ref_unit_price", 0) or buy_u),
+            "variance_choice": self.vc_batch_buy.current_choice() if hasattr(self, "vc_batch_buy") else "",
+            "extra_cost_total": 0,
+            "suggested_sell_price": self.pr_batch_suggest.get_value(),
+            "serial_numbers": self.ed_batch_serial_number.text().strip(),
+            "initial_specs": self.ed_batch_serial.text().strip(),
+            "colors": self._checked_colors(self.btn_batch_colors),
+            "notes": self.ed_batch_serial.text().strip(),
+        }
 
     def _save_new_batch(self):
-        hdr_extra = self.pr_batch_extra.get_value()
-        if hdr_extra > 0 and not self._require_license_feature("incidental_costs"):
-            return
         cart = list(getattr(self, "_batch_cart_items", []) or [])
+        hdr_extra, _, _ = self._resolve_form_extra_cost("batch", cart)
+        has_extra_cost = hdr_extra > 0 or any(int(c.get("item_extra_cost") or 0) > 0 for c in cart)
+        if has_extra_cost and not self._require_license_feature("incidental_costs"):
+            return
         if len(cart) > 1 and not self._require_license_feature("multi_item_invoices"):
             return
         if not cart:
-            product = self.cb_batch_prod.currentData()
-            if not product:
-                QMessageBox.warning(self, "خطا", "لطفاً یک کالا انتخاب کنید.")
+            single_b = self._build_single_batch_item_from_form()
+            if single_b is None:
                 return
-            cart = [
-                {
-                    "batch_code": "",
-                    "product_id": int(product["id"]),
-                    "initial_qty": self.cb_batch_qty.get_qty(),
-                    "unit_purchase_price": self.pr_batch_buy.get_value(),
-                    "extra_cost_total": 0,
-                    "suggested_sell_price": self.pr_batch_suggest.get_value(),
-                    "serial_numbers": self.ed_batch_serial_number.text().strip(),
-                    "initial_specs": self.ed_batch_serial.text().strip(),
-                    "colors": self._checked_colors(self.btn_batch_colors),
-                    "notes": self.ed_batch_serial.text().strip(),
-                }
-            ]
+            cart = [single_b]
 
         try:
             supplier_id = self.cb_batch_supplier.currentData()
@@ -6459,63 +7138,29 @@ class MainWindow(QMainWindow):
                 f"{purchase_date_only} {self.get_now_time_str()}".strip()
                 if purchase_date_only else self.get_now_datetime_str()
             )
-            status_val = self.cb_batch_status.currentText().strip()
-            is_unsettled = status_val.startswith("تسویه‌نشده")
-            subtype_val = (
-                self.cb_batch_subtype.currentText().strip()
-                if (not is_unsettled) and hasattr(self, "cb_batch_subtype")
-                else ""
-            )
-            is_installment = (not is_unsettled) and (subtype_val == "تسویه اقساطی")
-            if is_installment and not self._require_license_feature("supplier_installments"):
-                return
-            is_check = (not is_unsettled) and (subtype_val == "تسویه چکی")
-            if is_check and not self._require_license_feature("checks_manage"):
-                return
-            chk_due = (
-                self.dt_batch_chk_due.get_date()
-                if is_check and hasattr(self, "dt_batch_chk_due")
-                else ""
-            )
-            chk_status = (
-                (self.cb_batch_chk_status.currentData() or "pending")
-                if is_check and hasattr(self, "cb_batch_chk_status")
-                else ""
-            )
-            inst_plan_payload = None
-            if is_installment:
-                inst_plan_payload = {
-                    "down_payment": self.pr_batch_paid.get_value(),
-                    "count": int(self.sp_batch_inst_count.value()),
-                    "interval_days": int(self.sp_batch_inst_interval.value()),
-                    "start_due_date": self.dt_batch_inst_start.get_date() or purchase_date_only or self.get_today_date_str(),
-                    "cal_type": self.get_active_calendar(),
-                    "first_installment_paid": bool(
-                        hasattr(self, "chk_batch_inst_first_paid") and self.chk_batch_inst_first_paid.isChecked()
-                    ),
-                }
-            payment_type = (
-                "installment" if is_installment
-                else ("check" if is_check else ("partial" if status_val == "تسویه جزئی" else "cash"))
-            )
-            paid_val = self.pr_batch_paid.get_value()
+            sp = self._collect_form_settlement_payload("batch", purchase_date_only)
+            status_val = sp["settlement_status"]
+            subtype_val = sp["settlement_subtype"]
+            paid_val = sp["paid_amount"]
+            payment_type = sp["payment_type"]
+            chk_due = sp["check_due_date"]
+            chk_status = sp["check_status"]
+            inst_plan_payload = sp["installment_plan"]
+            settle_comps = sp["settlement_components"]
+            allow_excess = sp["allow_excess_credit"]
             op_name = str(self.active_employee.get("name") or "") if self.active_employee else "مدیر سیستم"
 
             last_line = cart[-1]
             kept_prod_id = int(last_line["product_id"])
             kept_qty = int(last_line["initial_qty"])
             kept_buy = int(last_line["unit_purchase_price"])
+            hdr_extra, hdr_extra_mode, _is_wide_b = self._resolve_form_extra_cost("batch", list(self._batch_cart_items or []))
             kept_extra = hdr_extra
             kept_suggest = int(last_line["suggested_sell_price"])
             kept_serial = str(last_line.get("serial_numbers") or "")
             kept_specs = str(last_line.get("initial_specs") or "")
             was_multi_cart = bool(self._batch_cart_items)
 
-            hdr_extra_mode = (
-                self.cb_batch_extra_mode.currentData()
-                if hasattr(self, "cb_batch_extra_mode")
-                else "proportional"
-            )
             res_mode = None
             exp_ver = None
             while True:
@@ -6535,6 +7180,9 @@ class MainWindow(QMainWindow):
                         check_due_date=chk_due,
                         check_status=chk_status,
                         installment_plan=inst_plan_payload,
+                        settlement_components=settle_comps,
+                        allow_excess_credit=allow_excess,
+                        settlement_adjustment=int(sp.get("settlement_adjustment") or 0),
                         extra_cost_total=hdr_extra,
                         extra_cost_mode=hdr_extra_mode,
                         notes=kept_specs,
@@ -6632,9 +7280,14 @@ class MainWindow(QMainWindow):
         self.pr_batch_extra.blockSignals(False)
         self.pr_batch_suggest.blockSignals(False)
         self.cb_batch_status.blockSignals(True)
-        self.cb_batch_status.setCurrentText(status)
+        self.cb_batch_status.setCurrentText(settlement_domain.to_quick_settlement_choice(status))
         self.cb_batch_status.blockSignals(False)
-        self.pr_batch_paid.set_value(paid_amount)
+        if hasattr(self, "_settlement_dialog_meta"):
+            self._settlement_dialog_meta.pop("batch", None)
+        self.pr_batch_paid.set_value(
+            0 if settlement_domain.to_quick_settlement_choice(status) == settlement_domain.QUICK_SETTLED else paid_amount
+        )
+        self._sync_quick_settlement_badge("batch")
         self.ed_batch_serial_number.setText(serial_number)
         self.ed_batch_serial.setText(specifications)
 
@@ -6672,107 +7325,116 @@ class MainWindow(QMainWindow):
         picked = next((it for it in inv_items if int(it["id"]) == int(self.selected_batch_id)), inv_items[0])
         self._selected_batch_row_version = int(picked.get("row_version") or 1)
 
-        if len(inv_items) > 1:
-            self._editing_batch_cart_idx = next(
-                (i for i, it in enumerate(inv_items) if int(it["id"]) == int(self.selected_batch_id)),
-                0,
-            )
-            self._batch_cart_items = [
-                {
-                    "batch_code": str(it.get("batch_code") or ""),
-                    "product_id": int(it["product_id"]),
-                    "product_label": self._format_product_picker_label(it),
-                    "initial_qty": int(it["initial_qty"]),
-                    "unit_purchase_price": int(it["unit_purchase_price"]),
-                    "extra_cost_total": int(it.get("extra_cost_total") or 0),
-                    "profit_pct": float(it.get("profit_pct") or 0),
-                    "suggested_sell_price": int(it["suggested_sell_price"]),
-                    "serial_numbers": str(it.get("serial_numbers") or ""),
-                    "initial_specs": str(it.get("initial_specs") or it.get("notes") or ""),
-                    "colors": self._decode_colors(it.get("colors_json")),
-                    "notes": str(it.get("notes") or ""),
-                    "line_bill": int(it["unit_purchase_price"]) * int(it["initial_qty"]) + int(it.get("extra_cost_total") or 0),
-                }
-                for it in inv_items
-            ]
-        else:
-            self._editing_batch_cart_idx = None
-            self._batch_cart_items = []
+        if not hasattr(self, "_cart_loading"):
+            self._cart_loading = {}
+        self._cart_loading["batch"] = True
+        try:
+            if len(inv_items) > 1:
+                self._editing_batch_cart_idx = next(
+                    (i for i, it in enumerate(inv_items) if int(it["id"]) == int(self.selected_batch_id)),
+                    0,
+                )
+                is_inv_wide_b = (str(detail.get("extra_cost_scope") or "").strip() == "invoice")
+                self._batch_cart_items = [
+                    {
+                        "batch_code": str(it.get("batch_code") or ""),
+                        "product_id": int(it["product_id"]),
+                        "product_label": self._format_product_picker_label(it),
+                        "initial_qty": int(it["initial_qty"]),
+                        "unit_purchase_price": int(it["unit_purchase_price"]),
+                        "reference_unit_purchase_price": int(it.get("reference_unit_purchase_price") or it["unit_purchase_price"] or 0),
+                        "extra_cost_total": int(it.get("extra_cost_total") or 0),
+                        "item_extra_cost": 0 if is_inv_wide_b else int(it.get("extra_cost_total") or 0),
+                        "profit_pct": float(it.get("profit_pct") or 0),
+                        "suggested_sell_price": int(it["suggested_sell_price"]),
+                        "serial_numbers": str(it.get("serial_numbers") or ""),
+                        "initial_specs": str(it.get("initial_specs") or it.get("notes") or ""),
+                        "colors": self._decode_colors(it.get("colors_json")),
+                        "notes": str(it.get("notes") or ""),
+                        "line_bill": int(it["unit_purchase_price"]) * int(it["initial_qty"]) + int(it.get("extra_cost_total") or 0),
+                    }
+                    for it in inv_items
+                ]
+                if hasattr(self, "chk_batch_inv_extra_scope"):
+                    self.chk_batch_inv_extra_scope.blockSignals(True)
+                    self.chk_batch_inv_extra_scope.setChecked(is_inv_wide_b)
+                    self.chk_batch_inv_extra_scope.blockSignals(False)
+                if hasattr(self, "pr_batch_invoice_extra"):
+                    self.pr_batch_invoice_extra.blockSignals(True)
+                    self.pr_batch_invoice_extra.set_value(int(detail.get("extra_cost_total") or 0) if is_inv_wide_b else 0)
+                    self.pr_batch_invoice_extra.blockSignals(False)
+                if is_inv_wide_b and hasattr(self, "cb_batch_invoice_extra_mode"):
+                    idx_iem = self.cb_batch_invoice_extra_mode.findData(detail.get("extra_cost_mode") or "proportional")
+                    self.cb_batch_invoice_extra_mode.setCurrentIndex(idx_iem if idx_iem >= 0 else 0)
+            else:
+                self._editing_batch_cart_idx = None
+                self._batch_cart_items = []
+                if hasattr(self, "chk_batch_inv_extra_scope"):
+                    self.chk_batch_inv_extra_scope.blockSignals(True)
+                    self.chk_batch_inv_extra_scope.setChecked(False)
+                    self.chk_batch_inv_extra_scope.blockSignals(False)
+                if hasattr(self, "pr_batch_invoice_extra"):
+                    self.pr_batch_invoice_extra.blockSignals(True)
+                    self.pr_batch_invoice_extra.set_value(0)
+                    self.pr_batch_invoice_extra.blockSignals(False)
 
-        self.ed_batch_code.setText(detail.get("purchase_invoice_code") or picked.get("batch_code") or "")
-        self.ed_batch_inv.setText(detail.get("invoice_number") or "")
-        raw_pd = str(detail.get("purchase_date") or "").strip()
-        self.dt_batch_date.set_date(raw_pd.split(" ", 1)[0] if raw_pd else "")
-        self.cb_batch_qty.setCurrentText(str(int(picked.get("initial_qty") or 1)))
-        self.pr_batch_buy.set_value(int(picked.get("unit_purchase_price") or 0))
-        self.pr_batch_extra.set_value(int(detail.get("extra_cost_total") or 0))
-        if hasattr(self, "cb_batch_extra_mode"):
-            idx_em = self.cb_batch_extra_mode.findData(detail.get("extra_cost_mode") or "proportional")
-            self.cb_batch_extra_mode.blockSignals(True)
-            self.cb_batch_extra_mode.setCurrentIndex(idx_em if idx_em >= 0 else 0)
-            self.cb_batch_extra_mode.setVisible(int(detail.get("extra_cost_total") or 0) > 0)
-            self.cb_batch_extra_mode.blockSignals(False)
-        self.pr_batch_suggest.set_value(int(picked.get("suggested_sell_price") or 0))
-        st_lbl = normalize_settlement_status_label(
-            detail.get("settlement_status") or "تسویه‌شده",
-            detail.get("payment_type") or "",
-            detail.get("paid_amount") or 0,
-            detail.get("invoice_total") or 0,
-        )
-        self.cb_batch_status.blockSignals(True)
-        self.cb_batch_status.setCurrentText(st_lbl)
-        self.cb_batch_status.blockSignals(False)
-        self._on_batch_status_changed(st_lbl)
-        sub_lbl = detail.get("settlement_subtype") or (
-            "تسویه اقساطی" if detail.get("payment_type") == "installment"
-            else ("تسویه چکی" if detail.get("payment_type") == "check" else "تسویه نقدی")
-        )
-        if hasattr(self, "cb_batch_subtype"):
-            self.cb_batch_subtype.setCurrentText(sub_lbl)
-        if hasattr(self, "dt_batch_chk_due") and detail.get("check_due_date"):
-            self.dt_batch_chk_due.set_date(detail["check_due_date"])
-        if hasattr(self, "cb_batch_chk_status") and detail.get("check_status"):
-            idx_cs = self.cb_batch_chk_status.findData(detail["check_status"])
-            if idx_cs >= 0:
-                self.cb_batch_chk_status.setCurrentIndex(idx_cs)
-        self.pr_batch_paid.set_value(int(detail.get("paid_amount") or 0))
-        batch_serial_text = str(picked.get("initial_specs") or picked.get("notes") or "")
-        self.ed_batch_serial_number.setText(picked.get("serial_numbers") or "")
-        product_index = next(
-            (
-                index for index in range(self.cb_batch_prod.count())
-                if isinstance(self.cb_batch_prod.itemData(index), dict)
-                and int(self.cb_batch_prod.itemData(index).get("id", 0))
-                == int(picked["product_id"])
-            ),
-            -1,
-        )
-        if product_index < 0:
-            product_data = {
-                "id": int(picked["product_id"]), "code": picked.get("product_code") or "",
-                "name": picked.get("product_name") or "", "category": picked.get("product_category") or "",
-                "sub_category": picked.get("product_sub_category") or "", "brand": picked.get("product_brand") or "",
-                "model": picked.get("product_model") or "", "specs_json": "{}",
-                "description": "",
-            }
-            product_index = self.cb_batch_prod.count()
-            self.cb_batch_prod.addItem(
-                bidi_isolate_text(self._format_product_picker_label(product_data)),
-                product_data,
+            self._batch_ref_unit_price = int(picked.get("reference_unit_purchase_price") or picked.get("unit_purchase_price") or 0)
+            self.ed_batch_code.setText(detail.get("purchase_invoice_code") or picked.get("batch_code") or "")
+            self.ed_batch_inv.setText(detail.get("invoice_number") or "")
+            raw_pd = str(detail.get("purchase_date") or "").strip()
+            self.dt_batch_date.set_date(raw_pd.split(" ", 1)[0] if raw_pd else "")
+            self.cb_batch_qty.setCurrentText(str(int(picked.get("initial_qty") or 1)))
+            self.pr_batch_buy.set_value(int(picked.get("unit_purchase_price") or 0))
+            line_ex = int(picked.get("extra_cost_total") or 0) if len(inv_items) > 1 else int(detail.get("extra_cost_total") or 0)
+            self.pr_batch_extra.set_value(line_ex)
+            if hasattr(self, "cb_batch_extra_mode"):
+                idx_em = self.cb_batch_extra_mode.findData(detail.get("extra_cost_mode") or "proportional")
+                self.cb_batch_extra_mode.blockSignals(True)
+                self.cb_batch_extra_mode.setCurrentIndex(idx_em if idx_em >= 0 else 0)
+                self.cb_batch_extra_mode.setVisible(line_ex > 0)
+                self.cb_batch_extra_mode.blockSignals(False)
+            self.pr_batch_suggest.set_value(int(picked.get("suggested_sell_price") or 0))
+            self._apply_loaded_bundle_to_form("batch", detail)
+            batch_serial_text = str(picked.get("initial_specs") or picked.get("notes") or "")
+            self.ed_batch_serial_number.setText(picked.get("serial_numbers") or "")
+            product_index = next(
+                (
+                    index for index in range(self.cb_batch_prod.count())
+                    if isinstance(self.cb_batch_prod.itemData(index), dict)
+                    and int(self.cb_batch_prod.itemData(index).get("id", 0))
+                    == int(picked["product_id"])
+                ),
+                -1,
             )
-        self.cb_batch_prod.blockSignals(True)
-        self.cb_batch_prod.setCurrentIndex(product_index)
-        self.cb_batch_prod.blockSignals(False)
-        self.ed_batch_serial.setText(batch_serial_text)
-        supplier_index = self.cb_batch_supplier.findData(detail.get("supplier_id"))
-        buyer_index = self.cb_batch_buyer.findData(detail.get("buyer_employee_id"))
-        self.cb_batch_supplier.setCurrentIndex(supplier_index if supplier_index >= 0 else -1)
-        self.cb_batch_buyer.setCurrentIndex(buyer_index if buyer_index >= 0 else -1)
-        self._populate_color_checklist(
-            self.btn_batch_colors,
-            self.catalog_config.get("colors") or [],
-            self._decode_colors(picked.get("colors_json")),
-        )
+            if product_index < 0:
+                product_data = {
+                    "id": int(picked["product_id"]), "code": picked.get("product_code") or "",
+                    "name": picked.get("product_name") or "", "category": picked.get("product_category") or "",
+                    "sub_category": picked.get("product_sub_category") or "", "brand": picked.get("product_brand") or "",
+                    "model": picked.get("product_model") or "", "specs_json": "{}",
+                    "description": "",
+                }
+                product_index = self.cb_batch_prod.count()
+                self.cb_batch_prod.addItem(
+                    bidi_isolate_text(self._format_product_picker_label(product_data)),
+                    product_data,
+                )
+            self.cb_batch_prod.blockSignals(True)
+            self.cb_batch_prod.setCurrentIndex(product_index)
+            self.cb_batch_prod.blockSignals(False)
+            self.ed_batch_serial.setText(batch_serial_text)
+            supplier_index = self.cb_batch_supplier.findData(detail.get("supplier_id"))
+            buyer_index = self.cb_batch_buyer.findData(detail.get("buyer_employee_id"))
+            self.cb_batch_supplier.setCurrentIndex(supplier_index if supplier_index >= 0 else -1)
+            self.cb_batch_buyer.setCurrentIndex(buyer_index if buyer_index >= 0 else -1)
+            self._populate_color_checklist(
+                self.btn_batch_colors,
+                self.catalog_config.get("colors") or [],
+                self._decode_colors(picked.get("colors_json")),
+            )
+        finally:
+            self._cart_loading["batch"] = False
+            self._set_cart_dirty_state("batch", False)
         self._refresh_batch_cart_ui()
 
     def _update_selected_batch(self):
@@ -6786,67 +7448,53 @@ class MainWindow(QMainWindow):
             )
             specifications = self.ed_batch_serial.text().strip()
             batch_serial = self.ed_batch_serial_number.text().strip()
-            hdr_extra = self.pr_batch_extra.get_value()
-            if hdr_extra > 0 and not self._require_license_feature("incidental_costs"):
+            hdr_extra_chk, _, is_inv_wide_b = self._resolve_form_extra_cost("batch", list(getattr(self, "_batch_cart_items", []) or []))
+            hdr_extra = 0 if is_inv_wide_b else self.pr_batch_extra.get_value()
+            if (hdr_extra_chk > 0 or hdr_extra > 0 or any(int(c.get("item_extra_cost") or 0) > 0 for c in (getattr(self, "_batch_cart_items", None) or []))) and not self._require_license_feature("incidental_costs"):
                 return
             pinv_code = getattr(self, "_editing_purchase_invoice_code", None) or self.ed_batch_code.text().strip()
-            if getattr(self, "_batch_cart_items", None) and pinv_code:
-                if len(self._batch_cart_items) > 1 and not self._require_license_feature("multi_item_invoices"):
+            purchase_date_only = self.dt_batch_date.get_date()
+            sp = self._collect_form_settlement_payload("batch", purchase_date_only)
+            has_batch_meta = bool(getattr(self, "_settlement_dialog_meta", {}).get("batch"))
+            raw_batch_cart = list(getattr(self, "_batch_cart_items", []) or [])
+            if (raw_batch_cart or sp["_has_schedule"] or has_batch_meta) and pinv_code:
+                edit_items = list(raw_batch_cart)
+                if not edit_items:
+                    single_b = self._build_single_batch_item_from_form()
+                    if single_b is None:
+                        return
+                    edit_items = [single_b]
+                if len(edit_items) > 1 and not self._require_license_feature("multi_item_invoices"):
                     return
-                purchase_date_only = self.dt_batch_date.get_date()
                 purchase_dt = (
                     f"{purchase_date_only} {self.get_now_time_str()}".strip()
                     if purchase_date_only else self.get_now_datetime_str()
                 )
-                status_val = self.cb_batch_status.currentText().strip()
-                is_unsettled = status_val.startswith("تسویه‌نشده")
-                subtype_val = (
-                    self.cb_batch_subtype.currentText().strip()
-                    if (not is_unsettled) and hasattr(self, "cb_batch_subtype")
-                    else ""
-                )
-                is_inst = (not is_unsettled) and (subtype_val == "تسویه اقساطی")
-                if is_inst and not self._require_license_feature("supplier_installments"):
-                    return
-                is_chk = (not is_unsettled) and (subtype_val == "تسویه چکی")
-                if is_chk and not self._require_license_feature("checks_manage"):
-                    return
-                inst_plan = (
-                    {
-                        "down_payment": self.pr_batch_paid.get_value(),
-                        "count": int(self.sp_batch_inst_count.value()),
-                        "interval_days": int(self.sp_batch_inst_interval.value()),
-                        "start_due_date": self.dt_batch_inst_start.get_date() or purchase_date_only or self.get_today_date_str(),
-                        "cal_type": self.get_active_calendar(),
-                        "first_installment_paid": bool(hasattr(self, "chk_batch_inst_first_paid") and self.chk_batch_inst_first_paid.isChecked()),
-                    }
-                    if is_inst else None
-                )
                 op_name = str(self.active_employee.get("name") or "") if self.active_employee else "مدیر سیستم"
+                hdr_up_extra, hdr_up_mode, _ = self._resolve_form_extra_cost("batch", raw_batch_cart)
                 ukwargs = {
                     "supplier_id": supplier_id,
                     "supplier_name": supplier_name or None,
                     "buyer_employee_id": self.cb_batch_buyer.currentData(),
                     "purchase_date": purchase_dt,
-                    "settlement_status": status_val,
-                    "settlement_subtype": subtype_val,
-                    "paid_amount": self.pr_batch_paid.get_value(),
-                    "payment_type": ("installment" if is_inst else ("check" if is_chk else ("partial" if status_val == "تسویه جزئی" else "cash"))),
-                    "check_due_date": self.dt_batch_chk_due.get_date() if (is_chk and hasattr(self, "dt_batch_chk_due")) else "",
-                    "check_status": (self.cb_batch_chk_status.currentData() or "pending") if (is_chk and hasattr(self, "cb_batch_chk_status")) else "",
-                    "installment_plan": inst_plan,
-                    "extra_cost_total": hdr_extra,
-                    "extra_cost_mode": (
-                        self.cb_batch_extra_mode.currentData()
-                        if hasattr(self, "cb_batch_extra_mode")
-                        else "proportional"
-                    ),
+                    "settlement_status": sp["settlement_status"],
+                    "settlement_subtype": sp["settlement_subtype"],
+                    "paid_amount": sp["paid_amount"],
+                    "payment_type": sp["payment_type"],
+                    "check_due_date": sp["check_due_date"],
+                    "check_status": sp["check_status"],
+                    "installment_plan": sp["installment_plan"],
+                    "settlement_components": sp["settlement_components"],
+                    "allow_excess_credit": sp["allow_excess_credit"],
+                    "settlement_adjustment": int(sp.get("settlement_adjustment") or 0),
+                    "extra_cost_total": hdr_up_extra,
+                    "extra_cost_mode": hdr_up_mode,
                     "notes": specifications,
                     "operator_name": op_name,
                     "expected_existing_version": getattr(self, "_selected_batch_invoice_version", None),
                 }
                 try:
-                    self.db.update_purchase_invoice(pinv_code, self.ed_batch_inv.text().strip(), self._batch_cart_items, **ukwargs)
+                    self.db.update_purchase_invoice(pinv_code, self.ed_batch_inv.text().strip(), edit_items, **ukwargs)
                 except ConcurrencyConflictError as conflict:
                     choice = self._ask_concurrency_resolution(
                         "تعارض ویرایش هم‌زمان فاکتور خرید",
@@ -6858,12 +7506,12 @@ class MainWindow(QMainWindow):
                         return
                     if choice == "overwrite":
                         ukwargs["expected_existing_version"] = conflict.actual_version
-                        self.db.update_purchase_invoice(pinv_code, self.ed_batch_inv.text().strip(), self._batch_cart_items, **ukwargs)
+                        self.db.update_purchase_invoice(pinv_code, self.ed_batch_inv.text().strip(), edit_items, **ukwargs)
                     else:
                         return
                 self._reset_batch_after_submit()
                 self.refresh_all_data()
-                QMessageBox.information(self, "ذخیره شد", "فاکتور خرید چندقلمی با موفقیت اصلاح شد.")
+                QMessageBox.information(self, "ذخیره شد", "فاکتور خرید با موفقیت اصلاح شد.")
                 return
 
             args = (
@@ -6876,10 +7524,10 @@ class MainWindow(QMainWindow):
                 self.pr_batch_buy.get_value(),
                 hdr_extra,
                 self.pr_batch_suggest.get_value(),
-                self.pr_batch_paid.get_value(),
+                int(sp["paid_amount"] if sp.get("paid_amount") is not None else self.pr_batch_paid.get_value()),
                 batch_serial,
                 specifications,
-                self.cb_batch_status.currentText(),
+                str(sp.get("settlement_status") or self.cb_batch_status.currentText()),
             )
             kwargs = {
                 "colors": self._checked_colors(self.btn_batch_colors),
@@ -6916,6 +7564,7 @@ class MainWindow(QMainWindow):
                 else:
                     return
             self.refresh_all_data()
+            self._clear_batch_form()
             QMessageBox.information(
                 self, "ذخیره شد", "محموله خرید با موفقیت اصلاح شد."
             )
@@ -7083,12 +7732,29 @@ class MainWindow(QMainWindow):
             "قیمت پیشنهادی از بخش ثبت خرید و محموله‌ها دریافت می‌شود و در فاکتور فروش قابل تغییر نیست."
         )
         self.pr_sale_actual = PriceInput(self.db)
+        self.sale_actual_wrap, self.vc_sale_actual = self._wrap_price_with_variance(
+            self.pr_sale_actual, context=pricing_domain.CONTEXT_CUSTOMER, scope="unit"
+        )
         self.pr_sale_extra = PriceInput(self.db)
-        self.pr_sale_extra.setToolTip("هزینه جانبی در سطح کل فاکتور فروش (ارسال، بسته‌بندی و ...) — روی اقلام تکرار نمی‌شود.")
+        self.pr_sale_extra.setToolTip("هزینه جانبی در سطح کل فاکتور یا همین ردیف (ارسال، بسته‌بندی و ...).")
         self.sale_extra_wrap, self.cb_sale_extra_mode = self._build_extra_cost_control(
             self.pr_sale_extra, self._refresh_sale_cart_ui
         )
+        self.lbl_sale_extra_hint = QLabel("")
+        self.lbl_sale_extra_hint.setStyleSheet("font-size: 11px; color: #b45309;")
+        self.lbl_sale_extra_hint.setWordWrap(True)
+        self.lbl_sale_extra_hint.setVisible(False)
+        s_ext_outer = QWidget()
+        s_ext_v = QVBoxLayout(s_ext_outer)
+        s_ext_v.setContentsMargins(0, 0, 0, 0)
+        s_ext_v.setSpacing(2)
+        s_ext_v.addWidget(self.sale_extra_wrap)
+        s_ext_v.addWidget(self.lbl_sale_extra_hint)
+        self._sale_extra_outer = s_ext_outer
         self.pr_sale_paid = PriceInput(self.db)
+        self.sale_paid_wrap, self.vc_sale_paid = self._wrap_price_with_variance(
+            self.pr_sale_paid, context=pricing_domain.CONTEXT_CUSTOMER, scope="total", is_settlement_field=True
+        )
         self.pr_sale_paid.valueChanged.connect(self._on_sale_paid_edited)
         for _sig in (
             self.cb_sale_prod.currentIndexChanged,
@@ -7101,29 +7767,12 @@ class MainWindow(QMainWindow):
         ):
             _sig.connect(lambda *_: self._mark_cart_dirty("sale"))
 
-        # REQ-05: وضعیت تسویه یکپارچه (تسویه‌شده [نقدی/چکی] | تسویه جزئی | تسویه‌نشده | فروش اقساطی)
+        # وضعیت تسویه (فقط دو گزینه اصلی + دکمه جزئیات)
         self.cb_sale_status = QComboBox()
-        self.cb_sale_status.addItems(["تسویه‌شده", "تسویه جزئی", "تسویه‌نشده"])
+        self.cb_sale_status.addItems(list(settlement_domain.QUICK_SETTLEMENT_OPTIONS))
         self.cb_sale_status.currentTextChanged.connect(self._on_sale_status_changed)
-
-        self.cb_sale_subtype = QComboBox()
-        self.cb_sale_subtype.addItems(["تسویه نقدی", "تسویه چکی", "تسویه اقساطی"])
-        self.cb_sale_subtype.currentTextChanged.connect(self._on_sale_subtype_changed)
-
-        self.sale_check_panel = QWidget()
-        s_chk_l = QHBoxLayout(self.sale_check_panel)
-        s_chk_l.setContentsMargins(0, 2, 0, 2)
-        s_chk_l.setSpacing(8)
-        self.dt_sale_chk_due = JalaliDateEdit(default_today=True)
-        self.cb_sale_chk_status = QComboBox()
-        for lbl_st, code_st in (("در انتظار وصول", "pending"), ("وصول شده", "cleared"), ("برگشتی", "bounced")):
-            self.cb_sale_chk_status.addItem(lbl_st, code_st)
-        s_chk_l.addWidget(QLabel("تاریخ سررسید چک:"))
-        s_chk_l.addWidget(self.dt_sale_chk_due)
-        s_chk_l.addWidget(QLabel("وضعیت چک:"))
-        s_chk_l.addWidget(self.cb_sale_chk_status)
-        s_chk_l.addStretch(1)
-        self.sale_check_panel.setVisible(False)
+        self.lbl_sale_settlement_badge = QLabel("")
+        self.lbl_sale_settlement_badge.setAlignment(Qt.AlignCenter)
 
         self.pr_sale_actual.valueChanged.connect(self._recalc_sale_live)
         self.pr_sale_extra.valueChanged.connect(self._recalc_sale_live)
@@ -7179,18 +7828,20 @@ class MainWindow(QMainWindow):
         self.dt_sale_date.dateChanged.connect(self._on_sale_date_changed)
         self.cb_war_months.currentIndexChanged.connect(self._recalc_warranty_end)
         self.cb_war_months.currentTextChanged.connect(self._recalc_warranty_end)
+        self.cb_war_months.editTextChanged.connect(self._recalc_warranty_end)
 
         sale_status_wrap = QWidget()
         ss_h = QHBoxLayout(sale_status_wrap)
         ss_h.setContentsMargins(0, 0, 0, 0)
         ss_h.setSpacing(6)
         ss_h.addWidget(self.cb_sale_status, 1)
-        ss_h.addWidget(self.cb_sale_subtype, 1)
-        self.btn_sale_settlement_dlg = QPushButton("💳 جزئیات")
+        self.btn_sale_settlement_dlg = QPushButton("جزئیات")
         self.btn_sale_settlement_dlg.setObjectName("btnSecondary")
-        self.btn_sale_settlement_dlg.setToolTip("باز کردن پنجره تنظیم تسویه، چک‌ها، اقساط و پرداخت ترکیبی")
+        self.btn_sale_settlement_dlg.setToolTip("باز کردن پنجره تنظیم جزئیات تسویه، چک‌ها، اقساط و پرداخت ترکیبی")
         self.btn_sale_settlement_dlg.clicked.connect(lambda: self._open_settlement_dialog("sale"))
         ss_h.addWidget(self.btn_sale_settlement_dlg)
+        ss_h.addWidget(self.lbl_sale_settlement_badge, 1)
+        self._sync_quick_settlement_badge("sale")
 
         grid.addWidget(QLabel("شناسه فاکتور فروش:"), 0, 0)
         grid.addWidget(self.ed_sale_inv, 0, 1)
@@ -7207,14 +7858,14 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.cb_sale_qty, 1, 5)
 
         grid.addWidget(QLabel("قیمت فروش واحد:"), 2, 0)
-        grid.addWidget(self.pr_sale_actual, 2, 1)
+        grid.addWidget(self.sale_actual_wrap, 2, 1)
         grid.addWidget(QLabel("قیمت پیشنهادی واحد:"), 2, 2)
         grid.addWidget(self.pr_sale_suggest, 2, 3)
         grid.addWidget(QLabel("وضعیت تسویه:"), 2, 4)
         grid.addWidget(sale_status_wrap, 2, 5)
 
         grid.addWidget(QLabel("مبلغ دریافتی:"), 3, 0)
-        grid.addWidget(self.pr_sale_paid, 3, 1)
+        grid.addWidget(self.sale_paid_wrap, 3, 1)
         grid.addWidget(QLabel("نام مشتری:"), 3, 2)
         grid.addWidget(self.cb_sale_customer, 3, 3)
         grid.addWidget(QLabel("شماره تماس مشتری:"), 3, 4)
@@ -7238,38 +7889,8 @@ class MainWindow(QMainWindow):
 
         grid.addWidget(QLabel("مشخصات فنی فروخته‌شده:"), 6, 0)
         grid.addWidget(self.ed_sale_specs, 6, 1, 1, 3)
-        grid.addWidget(QLabel("هزینه جانبی فاکتور (تومان):"), 6, 4)
-        grid.addWidget(self.sale_extra_wrap, 6, 5)
-
-        self.inst_plan_box = QWidget()
-        inst_l = QHBoxLayout(self.inst_plan_box)
-        inst_l.setContentsMargins(0, 2, 0, 2)
-        inst_l.setSpacing(8)
-        self.sp_inst_count = QSpinBox()
-        self.sp_inst_count.setRange(1, 60)
-        self.sp_inst_count.setValue(4)
-        self.sp_inst_count.valueChanged.connect(self._update_installment_preview)
-        self.sp_inst_interval = QSpinBox()
-        self.sp_inst_interval.setRange(1, 365)
-        self.sp_inst_interval.setValue(30)
-        self.sp_inst_interval.valueChanged.connect(self._update_installment_preview)
-        self.dt_inst_start = JalaliDateEdit(default_today=True)
-        self.dt_inst_start.dateChanged.connect(self._update_installment_preview)
-        self.chk_inst_first_paid = QCheckBox("قسط اول هنگام خرید پرداخت شد")
-        self.chk_inst_first_paid.setChecked(True)
-        self.chk_inst_first_paid.toggled.connect(self._update_installment_preview)
-        self.pr_sale_paid.valueChanged.connect(self._update_installment_preview)
-        self.lbl_inst_preview = QLabel("")
-        self.lbl_inst_preview.setObjectName("settingsHint")
-        inst_l.addWidget(QLabel("تعداد اقساط:"))
-        inst_l.addWidget(self.sp_inst_count)
-        inst_l.addWidget(QLabel("فاصله (روز):"))
-        inst_l.addWidget(self.sp_inst_interval)
-        inst_l.addWidget(QLabel("سررسید قسط اول:"))
-        inst_l.addWidget(self.dt_inst_start)
-        inst_l.addWidget(self.chk_inst_first_paid)
-        inst_l.addWidget(self.lbl_inst_preview, 1)
-        self.inst_plan_box.setVisible(False)
+        grid.addWidget(QLabel("هزینه جانبی (تومان):"), 6, 4)
+        grid.addWidget(self._sale_extra_outer, 6, 5)
 
         self._sale_cart_items = []
         self._editing_sale_cart_idx = None
@@ -7302,11 +7923,10 @@ class MainWindow(QMainWindow):
         s_cart_foot.addWidget(self.btn_s_cart_cancel)
         s_cart_foot.addWidget(btn_s_cart_del)
         s_cart_l.addLayout(s_cart_foot)
+        self._init_invoice_extra_bar("sale", self.sale_cart_box, self._refresh_sale_cart_ui)
         self.sale_cart_box.setVisible(False)
 
-        grid.addWidget(self.sale_check_panel, 7, 0, 1, 6)
-        grid.addWidget(self.inst_plan_box, 8, 0, 1, 6)
-        grid.addWidget(self.lbl_sale_summary, 9, 0, 1, 6)
+        grid.addWidget(self.lbl_sale_summary, 7, 0, 1, 6)
 
         layout.addWidget(gb)
 
@@ -7364,7 +7984,8 @@ class MainWindow(QMainWindow):
                 "تعداد",
                 "قیمت پیشنهادی واحد",
                 "قیمت فروش واحد",
-                "تخفیف (-) / تشدید (+)",
+                "تخفیف (تومان)",
+                "تشدید (تومان)",
                 "بهای تمام‌شده واحد",
                 "سود هر واحد",
                 "سود کل",
@@ -7689,8 +8310,10 @@ class MainWindow(QMainWindow):
                 self._on_sale_batch_changed()
 
     def _clear_sale_form(self):
+        was_editing = bool(getattr(self, "selected_sale_id", None) or getattr(self, "_editing_sale_invoice_number", None))
         self.selected_sale_id = None
         self._selected_sale_row_version = None
+        self._selected_sale_invoice_version = None
         self._editing_sale_invoice_number = None
         self._selected_sale_customer_id = None
         self._set_generated_code_placeholder(self.ed_sale_inv, "sales", "invoice_number", "INV-")
@@ -7721,30 +8344,30 @@ class MainWindow(QMainWindow):
         if hasattr(self, "btn_s_cart_update"):
             self.btn_s_cart_update.setVisible(False)
         self.pr_sale_paid.set_value(0)
+        if hasattr(self, "_settlement_dialog_meta"):
+            self._settlement_dialog_meta.pop("sale", None)
         self.cb_sale_status.setCurrentIndex(0)
-        if hasattr(self, "cb_sale_subtype"):
-            self.cb_sale_subtype.setCurrentIndex(0)
-        if hasattr(self, "sale_check_panel"):
-            self.sale_check_panel.setVisible(False)
-        if hasattr(self, "dt_sale_chk_due"):
-            self.dt_sale_chk_due.set_date(self.get_today_date_str())
-        if hasattr(self, "cb_sale_chk_status"):
-            self.cb_sale_chk_status.setCurrentIndex(0)
-        if hasattr(self, "inst_plan_box"):
-            self.inst_plan_box.setVisible(False)
-        if hasattr(self, "sp_inst_count"):
-            self.sp_inst_count.setValue(4)
-        if hasattr(self, "chk_inst_first_paid"):
-            self.chk_inst_first_paid.setChecked(True)
-        if hasattr(self, "dt_inst_start"):
-            self.dt_inst_start.set_date(self.get_today_date_str())
-        # REQ-01: Never wipe staged _sale_cart_items inside «پاک کردن فرم»
+        self._sync_quick_settlement_badge("sale")
+        if was_editing:
+            self._sale_cart_items = []
+        # REQ-01: Never wipe user-staged new _sale_cart_items inside «پاک کردن فرم»
         self._refresh_sale_cart_ui()
         self.ed_war_company.clear()
+        self.cb_war_months.blockSignals(True)
         self.cb_war_months.setCurrentIndex(0)
+        self.cb_war_months.blockSignals(False)
         self._synced_sale_war_start = None
+        self.dt_war_start.blockSignals(True)
         self.dt_war_start.set_date("")
+        self.dt_war_start.blockSignals(False)
+        self.dt_war_end.blockSignals(True)
         self.dt_war_end.set_date("")
+        self.dt_war_end.blockSignals(False)
+        if was_editing and hasattr(self, "chk_sale_inv_extra_scope"):
+            self.chk_sale_inv_extra_scope.setChecked(False)
+        if was_editing and hasattr(self, "pr_sale_invoice_extra"):
+            self.pr_sale_invoice_extra.set_value(0)
+        self._set_cart_dirty_state("sale", False)
         if hasattr(self, "dt_sale_date"):
             self.dt_sale_date.set_date(self.get_today_date_str())
         self.ed_sale_serial.clear()
@@ -7759,6 +8382,10 @@ class MainWindow(QMainWindow):
 
     def _reset_sale_after_submit(self):
         self._sale_cart_items = []
+        if hasattr(self, "chk_sale_inv_extra_scope"):
+            self.chk_sale_inv_extra_scope.setChecked(False)
+        if hasattr(self, "pr_sale_invoice_extra"):
+            self.pr_sale_invoice_extra.set_value(0)
         self._clear_sale_form()
 
     def _on_sale_customer_combo_activated(self, index: int):
@@ -7777,23 +8404,33 @@ class MainWindow(QMainWindow):
         self._selected_sale_customer_id = None
 
     def _sale_cart_grand_total(self) -> int:
-        hdr_extra = self.pr_sale_extra.get_value() if hasattr(self, "pr_sale_extra") else 0
-        if getattr(self, "_sale_cart_items", None):
-            return sum(int(item.get("line_total", item.get("line_amount", 0)) or 0) for item in self._sale_cart_items) + hdr_extra
+        cart = list(getattr(self, "_sale_cart_items", None) or [])
+        hdr_extra, _mode, is_inv_wide = self._resolve_form_extra_cost("sale", cart)
+        if cart:
+            return sum(
+                int(item.get("line_total", item.get("line_amount", 0)) or 0)
+                + (0 if is_inv_wide else int(item.get("item_extra_cost") or 0))
+                for item in cart
+            ) + hdr_extra
         return (self.pr_sale_actual.get_value() * self.cb_sale_qty.get_qty()) + hdr_extra
 
     def _refresh_sale_cart_ui(self):
         if not hasattr(self, "tbl_sale_cart"):
             return
-        hdr_extra = self.pr_sale_extra.get_value() if hasattr(self, "pr_sale_extra") else 0
-        mode = self.cb_sale_extra_mode.currentData() if hasattr(self, "cb_sale_extra_mode") else "proportional"
+        self._sync_extra_cost_scope_ui("sale", self._sale_cart_items)
+        hdr_extra, mode, is_inv_wide = self._resolve_form_extra_cost("sale", self._sale_cart_items)
         weights = [int(it.get("line_total") or (int(it.get("actual_unit_price") or 0) * int(it.get("qty") or 1))) for it in self._sale_cart_items]
-        shares = allocate_extra_cost(hdr_extra, weights, mode)
+        qtys = [max(1, int(it.get("qty") or 1)) for it in self._sale_cart_items]
+        shares = (
+            allocate_extra_cost(hdr_extra, weights, mode, quantities=qtys)
+            if is_inv_wide
+            else [int(it.get("item_extra_cost") or 0) for it in self._sale_cart_items]
+        )
         rows = []
         items_sum = 0
         for idx, (item, share) in enumerate(zip(self._sale_cart_items, shares), 1):
             base_line = int(item["line_total"])
-            items_sum += base_line
+            items_sum += base_line + (0 if is_inv_wide else share)
             item["extra_cost_share"] = share
             rows.append([
                 idx,
@@ -7806,7 +8443,7 @@ class MainWindow(QMainWindow):
                 item.get("serial_number") or "-",
                 "، ".join(item.get("colors") or []) or "-",
             ])
-        tot_sum = items_sum + hdr_extra
+        tot_sum = items_sum + (hdr_extra if is_inv_wide else 0)
         self._editing_sale_cart_idx = self._populate_table_preserving_cart_selection(
             self.tbl_sale_cart,
             rows,
@@ -7815,8 +8452,9 @@ class MainWindow(QMainWindow):
             getattr(self, "btn_s_cart_cancel", None),
             dirty=getattr(self, "_cart_dirty", {}).get("sale", False),
         )
+        disp_extra = hdr_extra if is_inv_wide else sum(shares)
         self.lbl_sale_cart_total.setText(
-            f"تعداد اقلام: {len(rows)} | هزینه جانبی فاکتور: {hdr_extra:,} ت | جمع کل فاکتور فروش: {tot_sum:,} تومان"
+            f"تعداد اقلام: {len(rows)} | هزینه جانبی: {disp_extra:,} ت | جمع کل فاکتور فروش: {tot_sum:,} تومان"
         )
         in_popup = isinstance(self.sale_cart_box.parentWidget(), QDialog)
         self.sale_cart_box.setVisible(bool(rows) and in_popup)
@@ -7862,7 +8500,15 @@ class MainWindow(QMainWindow):
                 self.cb_sale_batch.setCurrentIndex(b_idx)
                 self.cb_sale_batch.blockSignals(False)
                 self._on_sale_batch_changed()
+                b_data = self.cb_sale_batch.currentData() or {}
+                self.cb_sale_qty.set_max_qty(max(int(b_data.get("remaining_qty") or 1), int(it.get("qty") or 1)))
+            else:
+                self.cb_sale_qty.set_max_qty(max(1, int(it.get("qty") or 1)))
             self.cb_sale_qty.setCurrentText(str(int(it.get("qty") or 1)))
+            if hasattr(self, "pr_sale_extra") and not (hasattr(self, "chk_sale_inv_extra_scope") and self.chk_sale_inv_extra_scope.isChecked()):
+                self.pr_sale_extra.blockSignals(True)
+                self.pr_sale_extra.set_value(int(it.get("item_extra_cost") or 0))
+                self.pr_sale_extra.blockSignals(False)
             self.pr_sale_suggest.set_value(int(it.get("suggested_unit_price") or 0))
             self.pr_sale_actual.set_value(int(it.get("actual_unit_price") or 0))
             self.ed_sale_serial.setText(str(it.get("serial_number") or ""))
@@ -7871,15 +8517,25 @@ class MainWindow(QMainWindow):
             sel_c = list(it.get("colors") or [])
             self._populate_color_checklist(self.btn_sale_colors, list(dict.fromkeys(avail_c + sel_c)), selected=sel_c)
             self.ed_war_company.setText(str(it.get("warranty_company") or ""))
-            self.dt_war_start.set_date(str(it.get("warranty_start") or ""))
             w_days = int(it.get("warranty_days") or (int(it.get("warranty_months") or 0) * 30))
+            self.cb_war_months.blockSignals(True)
+            self.dt_war_start.blockSignals(True)
+            self.dt_war_end.blockSignals(True)
             if w_days:
                 w_idx = self.cb_war_months.findData(w_days)
                 if w_idx >= 0:
                     self.cb_war_months.setCurrentIndex(w_idx)
+                else:
+                    self.cb_war_months.setCurrentText(f"{w_days} روز")
+                self.dt_war_start.set_date(str(it.get("warranty_start") or ""))
+                self.dt_war_end.set_date(str(it.get("warranty_end") or ""))
             else:
                 self.cb_war_months.setCurrentIndex(0)
-            self.dt_war_end.set_date(str(it.get("warranty_end") or ""))
+                self.dt_war_start.set_date("")
+                self.dt_war_end.set_date("")
+            self.cb_war_months.blockSignals(False)
+            self.dt_war_start.blockSignals(False)
+            self.dt_war_end.blockSignals(False)
         finally:
             self._cart_loading["sale"] = False
         self._set_cart_dirty_state("sale", False)
@@ -7918,15 +8574,18 @@ class MainWindow(QMainWindow):
             "suggested_unit_price": sug_u,
             "actual_unit_price": act_u,
             "line_total": act_u * qty_to_sell,
+            "variance_choice": self.vc_sale_actual.current_choice() if hasattr(self, "vc_sale_actual") else "",
+            "item_extra_cost": (
+                0 if (hasattr(self, "chk_sale_inv_extra_scope") and self.chk_sale_inv_extra_scope.isChecked())
+                else self.pr_sale_extra.get_value()
+            ),
             "unit_cost_price": int(batch.get("unit_cost_price") or 0),
             "serial_number": self.ed_sale_serial.text().strip(),
             "specifications": self.ed_sale_specs.text().strip(),
             "colors": sale_colors,
-            "warranty_company": self.ed_war_company.text().strip(),
-            "warranty_start": self.dt_war_start.get_date(),
-            "warranty_months": war_days // 30,
-            "warranty_days": war_days,
-            "warranty_end": self.dt_war_end.get_date(),
+            **self._extract_warranty_payload(
+                self.ed_war_company, self.dt_war_start, self.cb_war_months, self.dt_war_end, self._get_warranty_days
+            ),
             "expected_batch_row_version": batch.get("row_version"),
         }
         self._editing_sale_cart_idx = None
@@ -7936,8 +8595,8 @@ class MainWindow(QMainWindow):
         if inv_no and self._sale_cart_items:
             try:
                 self._update_selected_sale()
-            except Exception:
-                pass
+            except Exception as exc:
+                QMessageBox.critical(self, "خطا در بروزرسانی فروش", str(exc))
 
     def _stage_sale_item(self):
         if not self._require_license_feature("multi_item_invoices"):
@@ -7970,19 +8629,24 @@ class MainWindow(QMainWindow):
             "suggested_unit_price": sug_u,
             "actual_unit_price": act_u,
             "line_total": act_u * qty_to_sell,
+            "variance_choice": self.vc_sale_actual.current_choice() if hasattr(self, "vc_sale_actual") else "",
+            "item_extra_cost": (
+                0 if (hasattr(self, "chk_sale_inv_extra_scope") and self.chk_sale_inv_extra_scope.isChecked())
+                else self.pr_sale_extra.get_value()
+            ),
             "unit_cost_price": int(batch.get("unit_cost_price") or 0),
             "serial_number": self.ed_sale_serial.text().strip(),
             "specifications": self.ed_sale_specs.text().strip(),
             "colors": sale_colors,
-            "warranty_company": self.ed_war_company.text().strip(),
-            "warranty_start": self.dt_war_start.get_date(),
-            "warranty_months": war_days // 30,
-            "warranty_days": war_days,
-            "warranty_end": self.dt_war_end.get_date(),
+            **self._extract_warranty_payload(
+                self.ed_war_company, self.dt_war_start, self.cb_war_months, self.dt_war_end, self._get_warranty_days
+            ),
             "expected_batch_row_version": batch.get("row_version"),
         })
         self.ed_sale_serial.clear()
         self.cb_sale_qty.setCurrentText("1")
+        if not (hasattr(self, "chk_sale_inv_extra_scope") and self.chk_sale_inv_extra_scope.isChecked()):
+            self.pr_sale_extra.set_value(0)
         avail_colors = self._decode_colors((batch or {}).get("colors_json"))
         self._populate_color_checklist(self.btn_sale_colors, avail_colors, selected=[])
         self._refresh_sale_cart_ui()
@@ -7996,80 +8660,18 @@ class MainWindow(QMainWindow):
         for r in rows:
             if 0 <= r < len(self._sale_cart_items):
                 self._sale_cart_items.pop(r)
+        self._editing_sale_cart_idx = None
+        self._set_cart_dirty_state("sale", False)
         self._refresh_sale_cart_ui()
 
-    def _on_sale_subtype_changed(self, subtype_text):
-        st_clean = self.cb_sale_status.currentText().strip()
-        sub = str(subtype_text or "").strip()
-        active = not st_clean.startswith("تسویه‌نشده")
-        is_chk = active and sub == "تسویه چکی"
-        is_inst = active and sub == "تسویه اقساطی"
-        if is_inst and not self._require_license_feature("installments"):
-            self.cb_sale_subtype.blockSignals(True)
-            self.cb_sale_subtype.setCurrentIndex(0)
-            self.cb_sale_subtype.blockSignals(False)
-            is_inst = False
-        if hasattr(self, "sale_check_panel"):
-            self.sale_check_panel.setVisible(is_chk)
-        if hasattr(self, "inst_plan_box"):
-            self.inst_plan_box.setVisible(is_inst)
-        if is_inst:
-            self._update_installment_preview()
-
-    def _update_installment_preview(self, *_):
-        if (
-            self.cb_sale_status.currentText().strip().startswith("تسویه‌نشده")
-            or self.cb_sale_subtype.currentText().strip() != "تسویه اقساطی"
-        ):
-            return
-        total_bill = self._sale_cart_grand_total()
-        down = min(total_bill, self.pr_sale_paid.get_value())
-        financed = max(0, total_bill - down)
-        cnt = max(1, int(self.sp_inst_count.value()))
-        base_amt, rem = divmod(financed, cnt)
-        last_amt = base_amt + rem
-        first_paid = hasattr(self, "chk_inst_first_paid") and self.chk_inst_first_paid.isChecked()
-        first_note = " (قسط اول پرداخت‌شده)" if first_paid and financed > 0 else ""
-        if financed <= 0:
-            self.lbl_inst_preview.setText("باقی‌مانده‌ای برای تقسیط وجود ندارد.")
-        elif rem == 0:
-            self.lbl_inst_preview.setText(f"مبلغ تقسیط: {financed:,} ت | {cnt} قسط × {base_amt:,} ت{first_note}")
-        else:
-            self.lbl_inst_preview.setText(
-                f"مبلغ تقسیط: {financed:,} ت | {cnt - 1} قسط {base_amt:,} ت + قسط آخر {last_amt:,} ت{first_note}"
-            )
-
     def _on_sale_paid_edited(self, *_):
-        if self.cb_sale_status.currentText().strip().startswith("تسویه‌شده"):
+        if self.cb_sale_status.currentText().strip() == settlement_domain.QUICK_SETTLED:
             self._sale_paid_manual = True
+        self._sync_quick_settlement_badge("sale")
         self._recalc_sale_live()
 
     def _on_sale_status_changed(self, st):
-        self._sale_paid_manual = False
-        st_clean = str(st or "").strip()
-        is_unsettled = st_clean.startswith("تسویه‌نشده")
-        if hasattr(self, "cb_sale_subtype"):
-            self.cb_sale_subtype.setVisible(not is_unsettled)
-            if is_unsettled:
-                self.cb_sale_subtype.blockSignals(True)
-                self.cb_sale_subtype.setCurrentIndex(0)
-                self.cb_sale_subtype.blockSignals(False)
-        self._on_sale_subtype_changed(self.cb_sale_subtype.currentText() if hasattr(self, "cb_sale_subtype") else "تسویه نقدی")
-        is_inst = (not is_unsettled) and (self.cb_sale_subtype.currentText().strip() == "تسویه اقساطی")
-        if hasattr(self, "inst_plan_box"):
-            self.inst_plan_box.setVisible(is_inst)
-        tot = self._sale_cart_grand_total()
-        if is_inst:
-            if self.pr_sale_paid.get_value() >= tot:
-                self.pr_sale_paid.set_value(0)
-            if hasattr(self, "dt_inst_start") and not self.dt_inst_start.get_date():
-                self.dt_inst_start.set_date(self.get_today_date_str())
-            self._update_installment_preview()
-        elif st_clean.startswith("تسویه‌شده"):
-            self.pr_sale_paid.set_value(tot)
-        elif is_unsettled:
-            self.pr_sale_paid.set_value(0)
-        self._recalc_sale_live()
+        self._on_quick_settlement_changed("sale", st)
 
     def _recalc_sale_live(self):
         b = self.cb_sale_batch.currentData()
@@ -8079,43 +8681,87 @@ class MainWindow(QMainWindow):
         qty = self.cb_sale_qty.get_qty()
 
         cur_status = self.cb_sale_status.currentText().strip()
-        cur_sub = self.cb_sale_subtype.currentText().strip() if hasattr(self, "cb_sale_subtype") else ""
         total_bill = self._sale_cart_grand_total()
-        if (not cur_status.startswith("تسویه‌نشده")) and cur_sub == "تسویه اقساطی":
-            self._update_installment_preview()
-        elif cur_status.startswith("تسویه‌شده"):
-            if not getattr(self, "_sale_paid_manual", False):
+        has_meta = bool(getattr(self, "_settlement_dialog_meta", {}).get("sale"))
+        if not has_meta:
+            if cur_status == settlement_domain.QUICK_SETTLED:
+                if not getattr(self, "_sale_paid_manual", False):
+                    self.pr_sale_paid.blockSignals(True)
+                    self.pr_sale_paid.set_value(total_bill)
+                    self.pr_sale_paid.blockSignals(False)
+            elif cur_status == settlement_domain.QUICK_UNSETTLED:
                 self.pr_sale_paid.blockSignals(True)
-                self.pr_sale_paid.set_value(total_bill)
+                self.pr_sale_paid.set_value(0)
                 self.pr_sale_paid.blockSignals(False)
-        elif cur_status.startswith("تسویه‌نشده"):
-            self.pr_sale_paid.blockSignals(True)
-            self.pr_sale_paid.set_value(0)
-            self.pr_sale_paid.blockSignals(False)
+        self._sync_quick_settlement_badge("sale")
+
+        if hasattr(self, "vc_sale_actual"):
+            vc_u = self.vc_sale_actual.set_comparison(act_u, sug_u, qty=qty)
+        else:
+            vc_u = pricing_domain.classify_variance(act_u, sug_u, qty=qty, context=pricing_domain.CONTEXT_CUSTOMER)
+        paid_val = self.pr_sale_paid.get_value() if hasattr(self, "pr_sale_paid") else total_bill
+        if hasattr(self, "vc_sale_paid"):
+            paid_ref = 0 if (cur_status == settlement_domain.QUICK_UNSETTLED and not has_meta) else total_bill
+            vc_p = self.vc_sale_paid.set_comparison(paid_val, paid_ref)
+        else:
+            vc_p = None
 
         if getattr(self, "_sale_cart_items", None):
-            profit_total = sum(
-                (int(it.get("actual_unit_price") or 0) - int(it.get("unit_cost_price") or 0)) * int(it.get("qty") or 1)
-                for it in self._sale_cart_items
-            )
-            diff_total = sum(
-                (int(it.get("actual_unit_price") or 0) - int(it.get("suggested_unit_price") or 0)) * int(it.get("qty") or 1)
-                for it in self._sale_cart_items
-            )
-            signed_diff = f"{diff_total:+,}" if diff_total else "0"
+            profit_total = 0
+            markup_tot = 0
+            disc_tot = 0
+            for it in self._sale_cart_items:
+                lp_it = pricing_domain.compute_line_pricing(
+                    int(it.get("suggested_unit_price") or 0),
+                    int(it.get("actual_unit_price") or 0),
+                    max(1, int(it.get("qty") or 1)),
+                    int(it.get("unit_cost_price") or 0),
+                    variance_choice=str(it.get("variance_choice") or ""),
+                    context=pricing_domain.CONTEXT_CUSTOMER,
+                )
+                profit_total += int(lp_it["total_profit"])
+                markup_tot += int(lp_it["total_markup"])
+                disc_tot += int(lp_it["total_discount"])
+            diff_total = markup_tot - disc_tot
         else:
-            profit_total = (act_u - cost_u) * qty
-            signed_diff = format_Signed_diff(act_u, sug_u, qty)
-            diff_total = (act_u - sug_u) * qty
-        signed_diff_display = "\u200e" + signed_diff if signed_diff.startswith(("+", "-")) else signed_diff
+            lp = pricing_domain.compute_line_pricing(
+                sug_u, act_u, qty, cost_u,
+                variance_choice=vc_u.selected_classification,
+                context=pricing_domain.CONTEXT_CUSTOMER,
+            )
+            profit_total = int(lp["total_profit"])
+            markup_tot = int(lp["total_markup"])
+            disc_tot = int(lp["total_discount"])
+            diff_total = markup_tot - disc_tot
+
+        if vc_p is not None and vc_p.is_control_visible:
+            markup_tot += vc_p.markup_amount
+            disc_tot += vc_p.discount_amount
+            credit_tot = vc_p.credit_amount
+            debt_tot = 0 if vc_p.discount_amount > 0 else (vc_p.debt_amount or max(0, total_bill - paid_val))
+        else:
+            credit_tot = max(0, paid_val - total_bill)
+            debt_tot = max(0, total_bill - paid_val)
 
         self.lbl_sale_summary.setText(
-            f"تخفیف (-) / تشدید (+): {signed_diff_display} تومان   |   مبلغ کل فاکتور: {total_bill:,} تومان   |   سود فروش: {profit_total:,} تومان"
+            f"تشدید: {markup_tot:,} ت | تخفیف: {disc_tot:,} ت | مبلغ کل: {total_bill:,} ت | "
+            f"پرداخت شده: {paid_val:,} ت | مانده/بدهی: {debt_tot:,} ت | طلب مشتری: {credit_tot:,} ت | سود: {profit_total:,} ت"
         )
-        if diff_total < 0 or profit_total < 0:
-            self.lbl_sale_summary.setStyleSheet("color: #dc2626; font-weight: bold;")
-        elif diff_total > 0 or profit_total > 0:
-            self.lbl_sale_summary.setStyleSheet("color: #059669; font-weight: bold;")
+        dark_mode = str(self.db.cfg.get("theme", "light")).strip().lower() == "dark" if getattr(self, "db", None) else False
+        if disc_tot > 0 or debt_tot > 0 or profit_total < 0:
+            fg_neg = pricing_domain.get_price_debt_color_spec(
+                pricing_domain.CATEGORY_DISCOUNT if disc_tot > 0 else pricing_domain.CATEGORY_DEBT,
+                context=pricing_domain.CONTEXT_CUSTOMER,
+                dark_mode=dark_mode,
+            )["fg"]
+            self.lbl_sale_summary.setStyleSheet(f"color: {fg_neg}; font-weight: bold;")
+        elif markup_tot > 0 or profit_total > 0:
+            fg_pos = pricing_domain.get_price_debt_color_spec(
+                pricing_domain.CATEGORY_MARKUP,
+                context=pricing_domain.CONTEXT_CUSTOMER,
+                dark_mode=dark_mode,
+            )["fg"]
+            self.lbl_sale_summary.setStyleSheet(f"color: {fg_pos}; font-weight: bold;")
         else:
             self.lbl_sale_summary.setStyleSheet("font-weight: bold;")
 
@@ -8162,10 +8808,45 @@ class MainWindow(QMainWindow):
             self._synced_sale_war_start = new_date
         self._recalc_warranty_end()
 
+    def _extract_warranty_payload(self, company_edit, start_dt, months_combo, end_dt, days_fn) -> dict:
+        """Return canonical warranty fields; auto-clear start/end dates whenever duration is «بدون گارانتی»."""
+        war_days = max(0, int(days_fn() or 0))
+        company = company_edit.text().strip() if company_edit is not None else ""
+        if war_days == 0:
+            if start_dt is not None and start_dt.get_date():
+                start_dt.blockSignals(True)
+                start_dt.set_date("")
+                start_dt.blockSignals(False)
+            if end_dt is not None and end_dt.get_date():
+                end_dt.blockSignals(True)
+                end_dt.set_date("")
+                end_dt.blockSignals(False)
+            return {
+                "warranty_company": company,
+                "warranty_start": "",
+                "warranty_months": 0,
+                "warranty_days": 0,
+                "warranty_end": "",
+            }
+        return {
+            "warranty_company": company,
+            "warranty_start": start_dt.get_date() if start_dt is not None else "",
+            "warranty_months": war_days // 30,
+            "warranty_days": war_days,
+            "warranty_end": end_dt.get_date() if end_dt is not None else "",
+        }
+
     def _recalc_warranty_end(self, *_):
         days = self._get_warranty_days()
         if not days:
+            self._synced_sale_war_start = None
+            if hasattr(self, "dt_war_start"):
+                self.dt_war_start.blockSignals(True)
+                self.dt_war_start.set_date("")
+                self.dt_war_start.blockSignals(False)
+            self.dt_war_end.blockSignals(True)
             self.dt_war_end.set_date("")
+            self.dt_war_end.blockSignals(False)
             return
         base_date = self.dt_war_start.get_date()
         if not base_date and hasattr(self, "dt_sale_date"):
@@ -8183,6 +8864,10 @@ class MainWindow(QMainWindow):
         )
 
     def _save_new_sale(self):
+        if not self._require_license_feature("sales"):
+            return
+        if not self._require_license_write_allowed():
+            return
         cart = list(getattr(self, "_sale_cart_items", []) or [])
         if not cart:
             prod = self.cb_sale_prod.currentData()
@@ -8214,14 +8899,13 @@ class MainWindow(QMainWindow):
                 "qty": qty_to_sell,
                 "suggested_unit_price": self.pr_sale_suggest.get_value(),
                 "actual_unit_price": self.pr_sale_actual.get_value(),
+                "variance_choice": self.vc_sale_actual.current_choice() if hasattr(self, "vc_sale_actual") else "",
                 "serial_number": self.ed_sale_serial.text().strip(),
                 "specifications": self.ed_sale_specs.text().strip(),
                 "colors": sale_colors,
-                "warranty_company": self.ed_war_company.text().strip(),
-                "warranty_start": self.dt_war_start.get_date(),
-                "warranty_months": war_days // 30,
-                "warranty_days": war_days,
-                "warranty_end": self.dt_war_end.get_date(),
+                **self._extract_warranty_payload(
+                    self.ed_war_company, self.dt_war_start, self.cb_war_months, self.dt_war_end, self._get_warranty_days
+                ),
                 "expected_batch_row_version": batch.get("row_version"),
             }]
             kept_all_prods = bool(prod.get("_all_products"))
@@ -8255,39 +8939,24 @@ class MainWindow(QMainWindow):
         kept_phone = self.ed_sale_phone.text().strip()
         selected_cust_id = getattr(self, "_selected_sale_customer_id", None)
 
-        is_unsettled = kept_status.startswith("تسویه‌نشده")
-        subtype_val = (
-            self.cb_sale_subtype.currentText().strip()
-            if (not is_unsettled) and hasattr(self, "cb_sale_subtype")
-            else ""
-        )
-        is_installment = (not is_unsettled) and (subtype_val == "تسویه اقساطی")
-        if is_installment and not self._require_license_feature("installments"):
-            return
         if any(int(it.get("actual_unit_price", 0)) != int(it.get("suggested_unit_price", 0)) for it in cart):
             if not self._require_license_feature("price_edit"):
                 return
-        is_check = (not is_unsettled) and (subtype_val == "تسویه چکی")
-        if is_check and not self._require_license_feature("checks_manage"):
+        try:
+            sp = self._collect_form_settlement_payload("sale", sale_d)
+        except PermissionError as exc:
+            QMessageBox.warning(self, "محدودیت لایسنس", str(exc))
             return
-        chk_due = self.dt_sale_chk_due.get_date() if (is_check and hasattr(self, "dt_sale_chk_due")) else ""
-        chk_status = (self.cb_sale_chk_status.currentData() or "pending") if (is_check and hasattr(self, "cb_sale_chk_status")) else ""
-
-        inst_plan_payload = None
-        if is_installment:
-            inst_plan_payload = {
-                "down_payment": self.pr_sale_paid.get_value(),
-                "count": int(self.sp_inst_count.value()),
-                "interval_days": int(self.sp_inst_interval.value()),
-                "start_due_date": self.dt_inst_start.get_date() or sale_d or self.get_today_date_str(),
-                "cal_type": self.get_active_calendar(),
-                "first_installment_paid": bool(
-                    hasattr(self, "chk_inst_first_paid") and self.chk_inst_first_paid.isChecked()
-                ),
-            }
-        db_settlement_status = kept_status
-        hdr_extra = self.pr_sale_extra.get_value() if hasattr(self, "pr_sale_extra") else 0
-        hdr_extra_mode = self.cb_sale_extra_mode.currentData() if hasattr(self, "cb_sale_extra_mode") else "proportional"
+        db_settlement_status = sp["settlement_status"]
+        subtype_val = sp["settlement_subtype"]
+        kept_paid = sp["paid_amount"]
+        chk_due = sp["check_due_date"]
+        chk_status = sp["check_status"]
+        inst_plan_payload = sp["installment_plan"]
+        settle_comps = sp["settlement_components"]
+        allow_excess = sp["allow_excess_credit"]
+        has_schedule = sp["_has_schedule"]
+        hdr_extra, hdr_extra_mode, _is_wide_sale = self._resolve_form_extra_cost("sale", list(getattr(self, "_sale_cart_items", []) or []))
         if hdr_extra > 0 and not self._require_license_feature("incidental_costs"):
             return
         op_name = str(self.active_employee.get("name") or "") if self.active_employee else "مدیر سیستم"
@@ -8309,10 +8978,13 @@ class MainWindow(QMainWindow):
                         settlement_status=db_settlement_status,
                         settlement_subtype=subtype_val,
                         paid_amount=kept_paid,
-                        payment_type=("installment" if is_installment else ("check" if is_check else ("partial" if kept_status == "تسویه جزئی" else "cash"))),
+                        payment_type=sp["payment_type"],
                         check_due_date=chk_due,
                         check_status=chk_status,
                         installment_plan=inst_plan_payload,
+                        settlement_components=settle_comps,
+                        allow_excess_credit=allow_excess,
+                        settlement_adjustment=int(sp.get("settlement_adjustment") or 0),
                         extra_cost_total=hdr_extra,
                         extra_cost_mode=hdr_extra_mode,
                         operator_name=op_name,
@@ -8348,7 +9020,7 @@ class MainWindow(QMainWindow):
                             ln["expected_batch_row_version"] = conflict.actual_version
 
             self.refresh_all_data()
-            if was_multi_cart or is_installment or is_check:
+            if was_multi_cart or has_schedule:
                 self._reset_sale_after_submit()
             else:
                 self._restore_persistent_sale_form(
@@ -8360,7 +9032,7 @@ class MainWindow(QMainWindow):
                     actual_price=kept_actual,
                     suggest_price=kept_suggest,
                     paid_amount=kept_paid,
-                    status=kept_status,
+                    status=settlement_domain.to_quick_settlement_choice(kept_status),
                     customer_name=kept_customer,
                     customer_phone=kept_phone,
                     war_company=kept_war_company,
@@ -8432,9 +9104,12 @@ class MainWindow(QMainWindow):
             self.ed_sale_specs.setText(specifications)
 
         self.cb_sale_status.blockSignals(True)
-        self.cb_sale_status.setCurrentText(status)
+        self.cb_sale_status.setCurrentText(settlement_domain.to_quick_settlement_choice(status))
         self.cb_sale_status.blockSignals(False)
-        self.pr_sale_paid.set_value(paid_amount)
+        self.pr_sale_paid.set_value(
+            0 if settlement_domain.to_quick_settlement_choice(status) == settlement_domain.QUICK_SETTLED else paid_amount
+        )
+        self._sync_quick_settlement_badge("sale")
 
         self.cb_sale_customer.blockSignals(True)
         self.ed_sale_customer.setText(customer_name)
@@ -8496,200 +9171,235 @@ class MainWindow(QMainWindow):
         self._selected_sale_row_version = int(sale.get("row_version") or 1)
         self._selected_sale_customer_id = detail.get("customer_id")
 
-        if len(inv_items) > 1:
-            self._editing_sale_cart_idx = next(
-                (i for i, it in enumerate(inv_items) if int(it["id"]) == int(self.selected_sale_id)),
-                0,
-            )
-            self._sale_cart_items = [
-                {
-                    "product_id": int(it["product_id"]),
-                    "product_label": self._format_product_picker_label(it),
-                    "batch_id": int(it["batch_id"]),
-                    "batch_code": str(it.get("purchase_invoice_code") or it.get("batch_code") or ""),
-                    "qty": int(it["qty"]),
-                    "suggested_unit_price": int(it["suggested_unit_price"]),
-                    "actual_unit_price": int(it["actual_unit_price"]),
-                    "line_total": int(it["total_amount"]),
-                    "unit_cost_price": int(it.get("unit_cost_price") or 0),
-                    "serial_number": str(it.get("serial_number") or ""),
-                    "specifications": str(it.get("specifications") or ""),
-                    "colors": self._decode_colors(it.get("colors_json")),
-                    "warranty_company": str(it.get("warranty_company") or ""),
-                    "warranty_start": str(it.get("warranty_start") or ""),
-                    "warranty_months": int(it.get("warranty_months") or 0),
-                    "warranty_days": int(it.get("warranty_days") or 0),
-                    "warranty_end": str(it.get("warranty_end") or ""),
-                    "notes": str(it.get("notes") or ""),
-                }
-                for it in inv_items
-            ]
-        else:
-            self._sale_cart_items = []
-
-        # Restore selectors in dependency order: product -> batches -> batch -> seller.
-        product_index = next(
-            (
-                index for index in range(self.cb_sale_prod.count())
-                if isinstance(self.cb_sale_prod.itemData(index), dict)
-                and int(self.cb_sale_prod.itemData(index).get("id", 0))
-                == int(sale["product_id"])
-            ),
-            -1,
-        )
-        if product_index < 0:
-            product_data = {
-                "id": int(sale["product_id"]), "code": sale.get("product_code") or "",
-                "name": sale.get("product_name") or "", "category": sale.get("product_category") or "",
-                "sub_category": sale.get("product_sub_category") or "", "brand": sale.get("product_brand") or "",
-                "model": sale.get("product_model") or "", "specs_json": "{}",
-                "description": "",
-            }
-            product_index = self.cb_sale_prod.count()
-            self.cb_sale_prod.addItem(
-                bidi_isolate_text(self._format_product_picker_label(product_data)),
-                product_data,
-            )
-        self.cb_sale_prod.blockSignals(True)
-        self.cb_sale_prod.setCurrentIndex(product_index)
-        self.cb_sale_prod.blockSignals(False)
-        self._on_sale_prod_changed(include_batch_id=int(sale["batch_id"]))
-
-        batch_index = next(
-            (
-                index for index in range(self.cb_sale_batch.count())
-                if isinstance(self.cb_sale_batch.itemData(index), dict)
-                and int(self.cb_sale_batch.itemData(index).get("id", 0))
-                == int(sale["batch_id"])
-            ),
-            -1,
-        )
-        if batch_index >= 0:
-            self.cb_sale_batch.setCurrentIndex(batch_index)
-
-        seller_id = detail.get("seller_employee_id")
-        seller_index = self.cb_sale_seller.findData(seller_id)
-        self.cb_sale_seller.setCurrentIndex(seller_index if seller_index >= 0 else -1)
-
-        self.ed_sale_inv.setText(detail.get("invoice_number") or "")
-        if hasattr(self, "cb_sale_customer"):
-            self.cb_sale_customer.blockSignals(True)
-            self.ed_sale_customer.setText(detail.get("customer_name") or "")
-            self.cb_sale_customer.blockSignals(False)
-        else:
-            self.ed_sale_customer.setText(detail.get("customer_name") or "")
-        self.ed_sale_phone.setText(detail.get("customer_phone") or "")
-        self.cb_sale_qty.setCurrentText(str(sale["qty"]))
-        self.pr_sale_suggest.set_value(int(sale["suggested_unit_price"] or 0))
-        self.pr_sale_actual.set_value(int(sale["actual_unit_price"] or 0))
-        if hasattr(self, "pr_sale_extra"):
-            self.pr_sale_extra.blockSignals(True)
-            self.pr_sale_extra.set_value(int(detail.get("extra_cost_total") or 0))
-            self.pr_sale_extra.blockSignals(False)
-        if hasattr(self, "cb_sale_extra_mode"):
-            idx_em = self.cb_sale_extra_mode.findData(detail.get("extra_cost_mode") or "proportional")
-            self.cb_sale_extra_mode.blockSignals(True)
-            self.cb_sale_extra_mode.setCurrentIndex(idx_em if idx_em >= 0 else 0)
-            self.cb_sale_extra_mode.setVisible(int(detail.get("extra_cost_total") or 0) > 0)
-            self.cb_sale_extra_mode.blockSignals(False)
-        st_text = normalize_settlement_status_label(
-            detail.get("settlement_status") or "تسویه‌شده",
-            detail.get("payment_type") or "",
-            detail.get("paid_amount") or 0,
-            detail.get("invoice_total") or 0,
-        )
-        self.cb_sale_status.blockSignals(True)
-        self.cb_sale_status.setCurrentText(st_text)
-        self.cb_sale_status.blockSignals(False)
-        self._on_sale_status_changed(st_text)
-        sub_text = detail.get("settlement_subtype") or (
-            "تسویه اقساطی" if detail.get("payment_type") == "installment"
-            else ("تسویه چکی" if detail.get("payment_type") == "check" else "تسویه نقدی")
-        )
-        if hasattr(self, "cb_sale_subtype"):
-            self.cb_sale_subtype.setCurrentText(sub_text)
-        if hasattr(self, "dt_sale_chk_due") and detail.get("check_due_date"):
-            self.dt_sale_chk_due.set_date(detail["check_due_date"])
-        if hasattr(self, "cb_sale_chk_status") and detail.get("check_status"):
-            idx_cs = self.cb_sale_chk_status.findData(detail["check_status"])
-            if idx_cs >= 0:
-                self.cb_sale_chk_status.setCurrentIndex(idx_cs)
-        self.pr_sale_paid.set_value(int(detail.get("paid_amount") or 0))
-        self.ed_sale_serial.setText(sale.get("serial_number") or "")
-        self.ed_sale_specs.setText(sale.get("specifications") or "")
-
-        avail_colors = self._decode_colors((self.cb_sale_batch.currentData() or {}).get("colors_json"))
-        sold_colors = self._decode_colors(sale.get("colors_json"))
-        self._populate_color_checklist(
-            self.btn_sale_colors, list(dict.fromkeys(avail_colors + sold_colors)),
-            selected=sold_colors,
-        )
-
-        self.ed_war_company.setText(sale.get("warranty_company") or "")
-        if hasattr(self, "dt_sale_date"):
-            raw_sale_dt = str(detail.get("sale_datetime") or "").strip()
-            sale_date_part = raw_sale_dt.split(" ", 1)[0] if raw_sale_dt else ""
-            self.dt_sale_date.blockSignals(True)
-            self.dt_sale_date.set_date(sale_date_part)
-            self.dt_sale_date.blockSignals(False)
-            self._synced_sale_war_start = sale_date_part or None
-        self.dt_war_start.set_date(sale.get("warranty_start") or "")
-        duration_days = int(sale.get("warranty_days") or (int(sale.get("warranty_months") or 0) * 30))
-        if duration_days:
-            index = self.cb_war_months.findData(duration_days)
-            if index < 0:
-                choices = [
-                    (abs(int(self.cb_war_months.itemData(i)) - duration_days), i)
-                    for i in range(1, self.cb_war_months.count())
-                    if self.cb_war_months.itemData(i) is not None
+        if not hasattr(self, "_cart_loading"):
+            self._cart_loading = {}
+        self._cart_loading["sale"] = True
+        try:
+            if len(inv_items) > 1:
+                self._editing_sale_cart_idx = next(
+                    (i for i, it in enumerate(inv_items) if int(it["id"]) == int(self.selected_sale_id)),
+                    0,
+                )
+                is_inv_wide_s = (str(detail.get("extra_cost_scope") or "invoice").strip() == "invoice" and int(detail.get("extra_cost_total") or 0) > 0)
+                self._sale_cart_items = [
+                    {
+                        "product_id": int(it["product_id"]),
+                        "product_label": self._format_product_picker_label(it),
+                        "batch_id": int(it["batch_id"]),
+                        "batch_code": str(it.get("purchase_invoice_code") or it.get("batch_code") or ""),
+                        "qty": int(it["qty"]),
+                        "suggested_unit_price": int(it["suggested_unit_price"]),
+                        "actual_unit_price": int(it["actual_unit_price"]),
+                        "line_total": int(it["total_amount"]),
+                        "unit_cost_price": int(it.get("unit_cost_price") or 0),
+                        "item_extra_cost": 0 if is_inv_wide_s else int(it.get("extra_cost_share") or 0),
+                        "serial_number": str(it.get("serial_number") or ""),
+                        "specifications": str(it.get("specifications") or ""),
+                        "colors": self._decode_colors(it.get("colors_json")),
+                        "warranty_company": str(it.get("warranty_company") or ""),
+                        "warranty_start": str(it.get("warranty_start") or ""),
+                        "warranty_months": int(it.get("warranty_months") or 0),
+                        "warranty_days": int(it.get("warranty_days") or 0),
+                        "warranty_end": str(it.get("warranty_end") or ""),
+                        "notes": str(it.get("notes") or ""),
+                    }
+                    for it in inv_items
                 ]
-                if choices:
-                    index = min(choices)[1]
-            if index >= 0:
-                self.cb_war_months.setCurrentIndex(index)
-        else:
-            self.cb_war_months.setCurrentIndex(0)
-        self.dt_war_end.set_date(sale.get("warranty_end") or "")
+                if hasattr(self, "chk_sale_inv_extra_scope"):
+                    self.chk_sale_inv_extra_scope.blockSignals(True)
+                    self.chk_sale_inv_extra_scope.setChecked(is_inv_wide_s)
+                    self.chk_sale_inv_extra_scope.blockSignals(False)
+                if hasattr(self, "pr_sale_invoice_extra"):
+                    self.pr_sale_invoice_extra.blockSignals(True)
+                    self.pr_sale_invoice_extra.set_value(int(detail.get("extra_cost_total") or 0) if is_inv_wide_s else 0)
+                    self.pr_sale_invoice_extra.blockSignals(False)
+                if is_inv_wide_s and hasattr(self, "cb_sale_invoice_extra_mode"):
+                    idx_iem = self.cb_sale_invoice_extra_mode.findData(detail.get("extra_cost_mode") or "proportional")
+                    self.cb_sale_invoice_extra_mode.setCurrentIndex(idx_iem if idx_iem >= 0 else 0)
+            else:
+                self._editing_sale_cart_idx = None
+                self._sale_cart_items = []
+                if hasattr(self, "chk_sale_inv_extra_scope"):
+                    self.chk_sale_inv_extra_scope.blockSignals(True)
+                    self.chk_sale_inv_extra_scope.setChecked(False)
+                    self.chk_sale_inv_extra_scope.blockSignals(False)
+                if hasattr(self, "pr_sale_invoice_extra"):
+                    self.pr_sale_invoice_extra.blockSignals(True)
+                    self.pr_sale_invoice_extra.set_value(0)
+                    self.pr_sale_invoice_extra.blockSignals(False)
+
+            # Restore selectors in dependency order: product -> batches -> batch -> seller.
+            product_index = next(
+                (
+                    index for index in range(self.cb_sale_prod.count())
+                    if isinstance(self.cb_sale_prod.itemData(index), dict)
+                    and int(self.cb_sale_prod.itemData(index).get("id", 0))
+                    == int(sale["product_id"])
+                ),
+                -1,
+            )
+            if product_index < 0:
+                product_data = {
+                    "id": int(sale["product_id"]), "code": sale.get("product_code") or "",
+                    "name": sale.get("product_name") or "", "category": sale.get("product_category") or "",
+                    "sub_category": sale.get("product_sub_category") or "", "brand": sale.get("product_brand") or "",
+                    "model": sale.get("product_model") or "", "specs_json": "{}",
+                    "description": "",
+                }
+                product_index = self.cb_sale_prod.count()
+                self.cb_sale_prod.addItem(
+                    bidi_isolate_text(self._format_product_picker_label(product_data)),
+                    product_data,
+                )
+            self.cb_sale_prod.blockSignals(True)
+            self.cb_sale_prod.setCurrentIndex(product_index)
+            self.cb_sale_prod.blockSignals(False)
+            self._on_sale_prod_changed(include_batch_id=int(sale["batch_id"]))
+
+            batch_index = next(
+                (
+                    index for index in range(self.cb_sale_batch.count())
+                    if isinstance(self.cb_sale_batch.itemData(index), dict)
+                    and int(self.cb_sale_batch.itemData(index).get("id", 0))
+                    == int(sale["batch_id"])
+                ),
+                -1,
+            )
+            if batch_index >= 0:
+                self.cb_sale_batch.setCurrentIndex(batch_index)
+
+            seller_id = detail.get("seller_employee_id")
+            seller_index = self.cb_sale_seller.findData(seller_id)
+            self.cb_sale_seller.setCurrentIndex(seller_index if seller_index >= 0 else -1)
+
+            self.ed_sale_inv.setText(detail.get("invoice_number") or "")
+            if hasattr(self, "cb_sale_customer"):
+                self.cb_sale_customer.blockSignals(True)
+                self.ed_sale_customer.setText(detail.get("customer_name") or "")
+                self.cb_sale_customer.blockSignals(False)
+            else:
+                self.ed_sale_customer.setText(detail.get("customer_name") or "")
+            self.ed_sale_phone.setText(detail.get("customer_phone") or "")
+            b_cur = self.cb_sale_batch.currentData() or {}
+            self.cb_sale_qty.set_max_qty(max(int(b_cur.get("remaining_qty") or 1), int(sale["qty"] or 1)))
+            self.cb_sale_qty.setCurrentText(str(sale["qty"]))
+            self.pr_sale_suggest.set_value(int(sale["suggested_unit_price"] or 0))
+            self.pr_sale_actual.set_value(int(sale["actual_unit_price"] or 0))
+            is_inv_wide_s_sel = int(detail.get("extra_cost_total") or 0) > 0 and len(inv_items) > 1
+            if hasattr(self, "pr_sale_extra"):
+                self.pr_sale_extra.blockSignals(True)
+                self.pr_sale_extra.set_value(
+                    0 if is_inv_wide_s_sel else (int(detail.get("extra_cost_total") or 0) if len(inv_items) == 1 else int(sale.get("extra_cost_share") or 0))
+                )
+                self.pr_sale_extra.blockSignals(False)
+            if hasattr(self, "cb_sale_extra_mode"):
+                idx_em = self.cb_sale_extra_mode.findData(detail.get("extra_cost_mode") or "proportional")
+                self.cb_sale_extra_mode.blockSignals(True)
+                self.cb_sale_extra_mode.setCurrentIndex(idx_em if idx_em >= 0 else 0)
+                self.cb_sale_extra_mode.setVisible((not is_inv_wide_s_sel) and int(detail.get("extra_cost_total") or sale.get("extra_cost_share") or 0) > 0)
+                self.cb_sale_extra_mode.blockSignals(False)
+            self._apply_loaded_bundle_to_form("sale", detail)
+            self.ed_sale_serial.setText(sale.get("serial_number") or "")
+            self.ed_sale_specs.setText(sale.get("specifications") or "")
+
+            avail_colors = self._decode_colors((self.cb_sale_batch.currentData() or {}).get("colors_json"))
+            sold_colors = self._decode_colors(sale.get("colors_json"))
+            self._populate_color_checklist(
+                self.btn_sale_colors, list(dict.fromkeys(avail_colors + sold_colors)),
+                selected=sold_colors,
+            )
+
+            self.ed_war_company.setText(sale.get("warranty_company") or "")
+            if hasattr(self, "dt_sale_date"):
+                raw_sale_dt = str(detail.get("sale_datetime") or "").strip()
+                sale_date_part = raw_sale_dt.split(" ", 1)[0] if raw_sale_dt else ""
+                self.dt_sale_date.blockSignals(True)
+                self.dt_sale_date.set_date(sale_date_part)
+                self.dt_sale_date.blockSignals(False)
+                self._synced_sale_war_start = sale_date_part or None
+            duration_days = int(sale.get("warranty_days") or (int(sale.get("warranty_months") or 0) * 30))
+            self.cb_war_months.blockSignals(True)
+            self.dt_war_start.blockSignals(True)
+            self.dt_war_end.blockSignals(True)
+            if duration_days:
+                index = self.cb_war_months.findData(duration_days)
+                if index >= 0:
+                    self.cb_war_months.setCurrentIndex(index)
+                else:
+                    self.cb_war_months.setCurrentText(f"{duration_days} روز")
+                self.dt_war_start.set_date(sale.get("warranty_start") or "")
+                self.dt_war_end.set_date(sale.get("warranty_end") or "")
+            else:
+                self.cb_war_months.setCurrentIndex(0)
+                self.dt_war_start.set_date("")
+                self.dt_war_end.set_date("")
+            self.cb_war_months.blockSignals(False)
+            self.dt_war_start.blockSignals(False)
+            self.dt_war_end.blockSignals(False)
+        finally:
+            self._cart_loading["sale"] = False
+            self._set_cart_dirty_state("sale", False)
         self._refresh_sale_cart_ui()
 
     def _update_selected_sale(self):
+        if not self._require_license_feature("sales"):
+            return
+        if not self._require_license_write_allowed():
+            return
         if not self.selected_sale_id and not getattr(self, "_editing_sale_invoice_number", None):
             return
-        hdr_extra = self.pr_sale_extra.get_value() if hasattr(self, "pr_sale_extra") else 0
-        if hdr_extra > 0 and not self._require_license_feature("incidental_costs"):
+        hdr_extra_chk, _, is_inv_wide_s = self._resolve_form_extra_cost("sale", list(getattr(self, "_sale_cart_items", []) or []))
+        hdr_extra = 0 if is_inv_wide_s else (self.pr_sale_extra.get_value() if hasattr(self, "pr_sale_extra") else 0)
+        if (hdr_extra_chk > 0 or hdr_extra > 0 or any(int(c.get("item_extra_cost") or 0) > 0 for c in (getattr(self, "_sale_cart_items", None) or []))) and not self._require_license_feature("incidental_costs"):
             return
         inv_no = getattr(self, "_editing_sale_invoice_number", None) or self.ed_sale_inv.text().strip()
-        if getattr(self, "_sale_cart_items", None) and inv_no:
-            if len(self._sale_cart_items) > 1 and not self._require_license_feature("multi_item_invoices"):
+        sale_d_check = self.dt_sale_date.get_date() if hasattr(self, "dt_sale_date") else ""
+        try:
+            sp_check = self._collect_form_settlement_payload("sale", sale_d_check)
+        except PermissionError as exc:
+            QMessageBox.warning(self, "محدودیت لایسنس", str(exc))
+            return
+        has_sale_meta = bool(getattr(self, "_settlement_dialog_meta", {}).get("sale"))
+        if (getattr(self, "_sale_cart_items", None) or sp_check["_has_schedule"] or sp_check["settlement_components"] is not None or has_sale_meta or hdr_extra > 0) and inv_no:
+            edit_sale_items = list(getattr(self, "_sale_cart_items", []) or [])
+            if not edit_sale_items:
+                prod = self.cb_sale_prod.currentData()
+                batch = self.cb_sale_batch.currentData()
+                if not prod or not batch:
+                    QMessageBox.warning(self, "خطا", "محموله دارای موجودی را انتخاب کنید.")
+                    return
+                qty_to_sell = self.cb_sale_qty.get_qty()
+                sale_colors = self._checked_colors(self.btn_sale_colors)
+                if len(sale_colors) > qty_to_sell:
+                    QMessageBox.warning(self, "تعداد رنگ‌ها", "تعداد رنگ‌های انتخاب‌شده نمی‌تواند از تعداد فروش بیشتر باشد.")
+                    return
+                war_days = self._get_warranty_days()
+                edit_sale_items = [{
+                    "product_id": int(batch["product_id"]) if prod.get("_all_products") else int(prod["id"]),
+                    "batch_id": int(batch["id"]),
+                    "qty": qty_to_sell,
+                    "suggested_unit_price": self.pr_sale_suggest.get_value(),
+                    "actual_unit_price": self.pr_sale_actual.get_value(),
+                    "variance_choice": self.vc_sale_actual.current_choice() if hasattr(self, "vc_sale_actual") else "",
+                    "serial_number": self.ed_sale_serial.text().strip(),
+                    "specifications": self.ed_sale_specs.text().strip(),
+                    "colors": sale_colors,
+                    **self._extract_warranty_payload(
+                        self.ed_war_company, self.dt_war_start, self.cb_war_months, self.dt_war_end, self._get_warranty_days
+                    ),
+                    "expected_batch_row_version": batch.get("row_version"),
+                }]
+            if len(edit_sale_items) > 1 and not self._require_license_feature("multi_item_invoices"):
                 return
             if any(
                 int(it.get("actual_unit_price", 0)) != int(it.get("suggested_unit_price", 0))
-                for it in self._sale_cart_items
+                for it in edit_sale_items
             ) and not self._require_license_feature("price_edit"):
                 return
             try:
                 sale_d = self.dt_sale_date.get_date() if hasattr(self, "dt_sale_date") else ""
                 now_dt = f"{sale_d} {self.get_now_time_str()}".strip() if sale_d else self.get_now_datetime_str()
-                st_text = self.cb_sale_status.currentText().strip()
-                is_unsettled = st_text.startswith("تسویه‌نشده")
-                sub_val = self.cb_sale_subtype.currentText().strip() if ((not is_unsettled) and hasattr(self, "cb_sale_subtype")) else ""
-                is_inst = (not is_unsettled) and (sub_val == "تسویه اقساطی")
-                if is_inst and not self._require_license_feature("installments"):
-                    return
-                is_chk = (not is_unsettled) and (sub_val == "تسویه چکی")
-                if is_chk and not self._require_license_feature("checks_manage"):
-                    return
-                inst_plan = (
-                    {
-                        "down_payment": self.pr_sale_paid.get_value(),
-                        "count": int(self.sp_inst_count.value()),
-                        "interval_days": int(self.sp_inst_interval.value()),
-                        "start_due_date": self.dt_inst_start.get_date() or sale_d or self.get_today_date_str(),
-                        "cal_type": self.get_active_calendar(),
-                        "first_installment_paid": bool(hasattr(self, "chk_inst_first_paid") and self.chk_inst_first_paid.isChecked()),
-                    }
-                    if is_inst else None
-                )
+                sp = sp_check
                 op_name = str(self.active_employee.get("name") or "") if self.active_employee else "مدیر سیستم"
                 ukwargs = {
                     "seller_employee_id": self.cb_sale_seller.currentData(),
@@ -8697,24 +9407,23 @@ class MainWindow(QMainWindow):
                     "customer_phone": self.ed_sale_phone.text().strip(),
                     "customer_id": getattr(self, "_selected_sale_customer_id", None),
                     "sale_datetime": now_dt,
-                    "settlement_status": st_text,
-                    "settlement_subtype": sub_val,
-                    "paid_amount": self.pr_sale_paid.get_value(),
-                    "payment_type": ("installment" if is_inst else ("check" if is_chk else ("partial" if st_text == "تسویه جزئی" else "cash"))),
-                    "check_due_date": self.dt_sale_chk_due.get_date() if (is_chk and hasattr(self, "dt_sale_chk_due")) else "",
-                    "check_status": (self.cb_sale_chk_status.currentData() or "pending") if (is_chk and hasattr(self, "cb_sale_chk_status")) else "",
-                    "installment_plan": inst_plan,
-                    "extra_cost_total": hdr_extra,
-                    "extra_cost_mode": (
-                        self.cb_sale_extra_mode.currentData()
-                        if hasattr(self, "cb_sale_extra_mode")
-                        else "proportional"
-                    ),
+                    "settlement_status": sp["settlement_status"],
+                    "settlement_subtype": sp["settlement_subtype"],
+                    "paid_amount": sp["paid_amount"],
+                    "payment_type": sp["payment_type"],
+                    "check_due_date": sp["check_due_date"],
+                    "check_status": sp["check_status"],
+                    "installment_plan": sp["installment_plan"],
+                    "settlement_components": sp["settlement_components"],
+                    "allow_excess_credit": sp["allow_excess_credit"],
+                    "settlement_adjustment": int(sp.get("settlement_adjustment") or 0),
+                    "extra_cost_total": self._resolve_form_extra_cost("sale", list(getattr(self, "_sale_cart_items", []) or []))[0],
+                    "extra_cost_mode": self._resolve_form_extra_cost("sale", list(getattr(self, "_sale_cart_items", []) or []))[1],
                     "operator_name": op_name,
                     "expected_existing_version": getattr(self, "_selected_sale_invoice_version", None),
                 }
                 try:
-                    self.db.update_sale_invoice(inv_no, self._sale_cart_items, **ukwargs)
+                    self.db.update_sale_invoice(inv_no, edit_sale_items, **ukwargs)
                 except ConcurrencyConflictError as conflict:
                     choice = self._ask_concurrency_resolution(
                         "تعارض ویرایش هم‌زمان فاکتور فروش",
@@ -8726,7 +9435,7 @@ class MainWindow(QMainWindow):
                         return
                     if choice == "overwrite":
                         ukwargs["expected_existing_version"] = conflict.actual_version
-                        self.db.update_sale_invoice(inv_no, self._sale_cart_items, **ukwargs)
+                        self.db.update_sale_invoice(inv_no, edit_sale_items, **ukwargs)
                     else:
                         return
                 self._reset_sale_after_submit()
@@ -8771,7 +9480,7 @@ class MainWindow(QMainWindow):
                 "specifications": self.ed_sale_specs.text().strip(),
                 "colors": selected_colors,
                 "customer_phone": self.ed_sale_phone.text().strip(),
-                "sale_datetime": (self.dt_sale_date.get_date() if hasattr(self, "dt_sale_date") else None),
+                "sale_datetime": (f"{sale_d_check} {self.get_now_time_str()}".strip() if sale_d_check else None),
                 "expected_row_version": getattr(self, "_selected_sale_row_version", None),
             }
             try:
@@ -8791,6 +9500,7 @@ class MainWindow(QMainWindow):
                     self.db.update_sale(*args, **kwargs)
                 else:
                     return
+            self._reset_sale_after_submit()
             self.refresh_all_data()
             QMessageBox.information(self, "اصلاح فروش", "ردیف فروش با موفقیت اصلاح شد.")
         except Exception as e:
@@ -8859,6 +9569,7 @@ class MainWindow(QMainWindow):
         self.cb_pf_prod = SearchableComboBox()
         self.cb_pf_prod.set_exact_enter_selection(True)
         self.cb_pf_prod.currentIndexChanged.connect(lambda _=0: self._on_pf_prod_changed(select_first=True))
+        self.cb_pf_prod.activated.connect(lambda _=0: self._on_pf_prod_changed(select_first=True))
         self.cb_pf_batch = SearchableComboBox()
         self.cb_pf_batch.set_exact_enter_selection(True)
         self.cb_pf_batch.currentIndexChanged.connect(self._on_pf_batch_changed)
@@ -8887,6 +9598,9 @@ class MainWindow(QMainWindow):
         self.cb_pf_qty.setEditable(0)
         self.cb_pf_qty.qtyChanged.connect(self._recalc_pf_live)
         self.pr_pf_actual = PriceInput(self.db)
+        self.pf_actual_wrap, self.vc_pf_actual = self._wrap_price_with_variance(
+            self.pr_pf_actual, context=pricing_domain.CONTEXT_CUSTOMER, scope="unit"
+        )
         self.pr_pf_actual.valueChanged.connect(self._recalc_pf_live)
         for _sig in (
             self.cb_pf_prod.currentIndexChanged,
@@ -8901,69 +9615,46 @@ class MainWindow(QMainWindow):
         self.pr_pf_suggest = PriceInput(self.db)
         self.pr_pf_suggest.setReadOnly(True)
         self.pr_pf_extra = PriceInput(self.db)
-        self.pr_pf_extra.setToolTip("هزینه جانبی در سطح کل پیش‌فاکتور (روی تک‌تک اقلام تکرار نمی‌شود).")
+        self.pr_pf_extra.setToolTip("هزینه جانبی در سطح کل پیش‌فاکتور یا همین قلم.")
         self.pf_extra_wrap, self.cb_pf_extra_mode = self._build_extra_cost_control(
             self.pr_pf_extra, self._refresh_pf_cart_ui
         )
+        self.lbl_pf_extra_hint = QLabel("")
+        self.lbl_pf_extra_hint.setStyleSheet("font-size: 11px; color: #b45309;")
+        self.lbl_pf_extra_hint.setWordWrap(True)
+        self.lbl_pf_extra_hint.setVisible(False)
+        pf_ext_outer = QWidget()
+        pf_ext_v = QVBoxLayout(pf_ext_outer)
+        pf_ext_v.setContentsMargins(0, 0, 0, 0)
+        pf_ext_v.setSpacing(2)
+        pf_ext_v.addWidget(self.pf_extra_wrap)
+        pf_ext_v.addWidget(self.lbl_pf_extra_hint)
+        self._pf_extra_outer = pf_ext_outer
         self.pr_pf_extra.valueChanged.connect(self._recalc_pf_live)
 
         self.cb_pf_status = QComboBox()
-        self.cb_pf_status.addItems(["تسویه‌شده", "تسویه جزئی", "تسویه‌نشده"])
+        self.cb_pf_status.addItems(list(settlement_domain.QUICK_SETTLEMENT_OPTIONS))
         self.cb_pf_status.currentTextChanged.connect(self._on_pf_status_changed)
-        self.cb_pf_subtype = QComboBox()
-        self.cb_pf_subtype.addItems(["تسویه نقدی", "تسویه چکی", "تسویه اقساطی"])
-        self.cb_pf_subtype.currentTextChanged.connect(self._on_pf_subtype_changed)
+        self.lbl_pf_settlement_badge = QLabel("")
+        self.lbl_pf_settlement_badge.setAlignment(Qt.AlignCenter)
         pf_st_wrap = QWidget()
         pf_st_h = QHBoxLayout(pf_st_wrap)
         pf_st_h.setContentsMargins(0, 0, 0, 0)
         pf_st_h.setSpacing(6)
         pf_st_h.addWidget(self.cb_pf_status, 1)
-        pf_st_h.addWidget(self.cb_pf_subtype, 1)
-        self.btn_pf_settlement_dlg = QPushButton("💳 جزئیات")
+        self.btn_pf_settlement_dlg = QPushButton("جزئیات")
         self.btn_pf_settlement_dlg.setObjectName("btnSecondary")
-        self.btn_pf_settlement_dlg.setToolTip("باز کردن پنجره تنظیم تسویه، چک‌ها، اقساط و پرداخت ترکیبی")
+        self.btn_pf_settlement_dlg.setToolTip("باز کردن پنجره تنظیم جزئیات تسویه، چک‌ها، اقساط و پرداخت ترکیبی")
         self.btn_pf_settlement_dlg.clicked.connect(lambda: self._open_settlement_dialog("pf"))
         pf_st_h.addWidget(self.btn_pf_settlement_dlg)
+        pf_st_h.addWidget(self.lbl_pf_settlement_badge, 1)
 
         self.pr_pf_paid = PriceInput(self.db)
-        self.pr_pf_paid.valueChanged.connect(self._update_pf_installment_preview)
-
-        self.pf_check_panel = QFrame()
-        pf_chk_l = QHBoxLayout(self.pf_check_panel)
-        pf_chk_l.setContentsMargins(0, 0, 0, 0)
-        pf_chk_l.setSpacing(8)
-        self.dt_pf_chk_due = JalaliDateEdit(default_today=True)
-        pf_chk_l.addWidget(QLabel("سررسید چک:"))
-        pf_chk_l.addWidget(self.dt_pf_chk_due)
-        pf_chk_l.addStretch()
-        self.pf_check_panel.setVisible(False)
-
-        self.pf_inst_plan_box = QGroupBox("شرایط اقساط پیش‌فاکتور")
-        pf_il = QHBoxLayout(self.pf_inst_plan_box)
-        pf_il.setContentsMargins(8, 10, 8, 8)
-        pf_il.setSpacing(8)
-        self.sp_pf_inst_count = QSpinBox()
-        self.sp_pf_inst_count.setRange(1, 60)
-        self.sp_pf_inst_count.setValue(4)
-        self.sp_pf_inst_count.valueChanged.connect(self._update_pf_installment_preview)
-        self.sp_pf_inst_interval = QSpinBox()
-        self.sp_pf_inst_interval.setRange(1, 365)
-        self.sp_pf_inst_interval.setValue(30)
-        self.dt_pf_inst_start = JalaliDateEdit(default_today=True)
-        self.chk_pf_inst_first_paid = QCheckBox("قسط اول دریافت شد")
-        self.chk_pf_inst_first_paid.setChecked(True)
-        self.chk_pf_inst_first_paid.toggled.connect(self._update_pf_installment_preview)
-        self.lbl_pf_inst_preview = QLabel("")
-        self.lbl_pf_inst_preview.setObjectName("settingsHint")
-        pf_il.addWidget(QLabel("تعداد اقساط:"))
-        pf_il.addWidget(self.sp_pf_inst_count)
-        pf_il.addWidget(QLabel("فاصله (روز):"))
-        pf_il.addWidget(self.sp_pf_inst_interval)
-        pf_il.addWidget(QLabel("سررسید قسط اول:"))
-        pf_il.addWidget(self.dt_pf_inst_start)
-        pf_il.addWidget(self.chk_pf_inst_first_paid)
-        pf_il.addWidget(self.lbl_pf_inst_preview, 1)
-        self.pf_inst_plan_box.setVisible(False)
+        self.pf_paid_wrap, self.vc_pf_paid = self._wrap_price_with_variance(
+            self.pr_pf_paid, context=pricing_domain.CONTEXT_CUSTOMER, scope="total", is_settlement_field=True
+        )
+        self.pr_pf_paid.valueChanged.connect(self._recalc_pf_live)
+        self._sync_quick_settlement_badge("pf")
 
         self.dt_pf_date = JalaliDateEdit(default_today=True)
         self.dt_pf_date.dateChanged.connect(self._on_pf_date_changed)
@@ -8973,24 +9664,40 @@ class MainWindow(QMainWindow):
         self.cb_pf_war_months = QComboBox()
         self.cb_pf_war_months.setEditable(True)
         self.cb_pf_war_months.setInsertPolicy(QComboBox.NoInsert)
+        self.cb_pf_war_months.setLocale(QLocale.c())
+        pf_war_le = WarrantyLineEdit("", self.cb_pf_war_months)
+        pf_war_le.setLocale(QLocale.c())
+        self.cb_pf_war_months.setLineEdit(pf_war_le)
+
+        def _normalize_pf_war_input(txt):
+            norm = normalize_digits(txt)
+            if norm != txt:
+                pos = pf_war_le.cursorPosition()
+                pf_war_le.setText(norm)
+                pf_war_le.setCursorPosition(pos)
+
+        pf_war_le.textEdited.connect(_normalize_pf_war_input)
         for label, days in (
             ("بدون گارانتی", 0), ("2 روز", 2), ("1 هفته", 7), ("2 هفته", 14),
             ("1 ماه", 30), ("2 ماه", 60), ("3 ماه", 90), ("6 ماه", 180),
             ("1 سال", 365), ("18 ماه", 540), ("2 سال", 730), ("3 سال", 1095),
         ):
             self.cb_pf_war_months.addItem(label, days)
+        self.cb_pf_war_months.setCurrentText("بدون گارانتی")
+        self.cb_pf_war_months.setToolTip(
+            "مدت را از فهرست انتخاب کنید یا تعداد روز/ماه را دستی وارد کنید."
+        )
         self.dt_pf_war_end = JalaliDateEdit(default_today=False)
         self._synced_pf_war_start = None
         self.dt_pf_war_start.dateChanged.connect(self._recalc_pf_warranty_end)
         self.cb_pf_war_months.currentIndexChanged.connect(self._recalc_pf_warranty_end)
         self.cb_pf_war_months.currentTextChanged.connect(self._recalc_pf_warranty_end)
+        self.cb_pf_war_months.editTextChanged.connect(self._recalc_pf_warranty_end)
         self.ed_pf_notes = SmartLineEdit("")
         self.ed_pf_notes.setPlaceholderText("توضیحات یا شرایط اعتبار پیش‌فاکتور...")
         for _sig in (
             self.pr_pf_paid.valueChanged,
             self.cb_pf_status.currentIndexChanged,
-            self.cb_pf_subtype.currentIndexChanged,
-            self.dt_pf_chk_due.dateChanged,
             self.ed_pf_notes.textChanged,
             self.ed_pf_war_company.textChanged,
             self.dt_pf_war_start.dateChanged,
@@ -9015,14 +9722,14 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.cb_pf_qty, 1, 5)
 
         grid.addWidget(QLabel("قیمت واحد پیش‌فاکتور:"), 2, 0)
-        grid.addWidget(self.pr_pf_actual, 2, 1)
+        grid.addWidget(self.pf_actual_wrap, 2, 1)
         grid.addWidget(QLabel("قیمت واحد پیشنهادی:"), 2, 2)
         grid.addWidget(self.pr_pf_suggest, 2, 3)
         grid.addWidget(QLabel("وضعیت تسویه:"), 2, 4)
         grid.addWidget(pf_st_wrap, 2, 5)
 
         grid.addWidget(QLabel("مبلغ دریافتی / پیش‌پرداخت:"), 3, 0)
-        grid.addWidget(self.pr_pf_paid, 3, 1)
+        grid.addWidget(self.pf_paid_wrap, 3, 1)
         grid.addWidget(QLabel("نام مشتری:"), 3, 2)
         grid.addWidget(self.cb_pf_customer, 3, 3)
         grid.addWidget(QLabel("شماره تماس:"), 3, 4)
@@ -9047,13 +9754,11 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.dt_pf_date, 6, 1)
         grid.addWidget(QLabel("اعتبار تا تاریخ:"), 6, 2)
         grid.addWidget(self.dt_pf_valid_until, 6, 3)
-        grid.addWidget(QLabel("هزینه جانبی فاکتور (تومان):"), 6, 4)
-        grid.addWidget(self.pf_extra_wrap, 6, 5)
+        grid.addWidget(QLabel("هزینه جانبی (تومان):"), 6, 4)
+        grid.addWidget(self._pf_extra_outer, 6, 5)
 
         grid.addWidget(QLabel("مشخصات فنی:"), 7, 0)
         grid.addWidget(self.ed_pf_specs, 7, 1, 1, 5)
-        grid.addWidget(self.pf_check_panel, 8, 0, 1, 6)
-        grid.addWidget(self.pf_inst_plan_box, 9, 0, 1, 6)
 
         self._editing_pf_cart_idx = None
         self.pf_cart_box = QGroupBox("اقلام افزوده‌شده به پیش‌فاکتور فعلی")
@@ -9085,9 +9790,12 @@ class MainWindow(QMainWindow):
         pf_cfoot.addWidget(self.btn_pf_cart_cancel)
         pf_cfoot.addWidget(btn_pf_cart_del)
         pf_cl.addLayout(pf_cfoot)
+        self._init_invoice_extra_bar("pf", self.pf_cart_box, self._refresh_pf_cart_ui)
         self.pf_cart_box.setVisible(False)
 
-        self.lbl_pf_summary = QLabel("مبلغ کل پیش‌فاکتور: 0 تومان   |   تخفیف (-) / تشدید (+): 0 تومان")
+        self.lbl_pf_summary = QLabel(
+            "مبلغ کل پیش‌فاکتور: 0 ت | پرداخت شده: 0 ت | مانده/بدهی: 0 ت | تشدید: 0 ت | تخفیف: 0 ت | طلب مشتری: 0 ت"
+        )
         self.lbl_pf_summary.setObjectName("saleSummary")
         grid.addWidget(self.lbl_pf_summary, 10, 0, 1, 6)
 
@@ -9166,26 +9874,25 @@ class MainWindow(QMainWindow):
             self.cb_pf_customer.blockSignals(False)
             self.ed_pf_phone.setText(str(data.get("phone") or ""))
 
-    def _on_pf_prod_changed(self, select_first: bool = False):
+    def _on_pf_prod_changed(self, select_first: bool = False, include_batch_id=None):
         prod = self.cb_pf_prod.currentData()
+        all_prods = bool(prod is None or (isinstance(prod, dict) and prod.get("_all_products")))
         self.cb_pf_batch.blockSignals(True)
         self.cb_pf_batch.clear()
+        query = """
+            SELECT b.*, p.code AS p_code, p.serial_number AS product_serial, p.brand, p.model, p.category, p.sub_category
+            FROM batches b JOIN products p ON p.id=b.product_id
+            WHERE (b.remaining_qty > 0 OR b.id=?)
+        """
+        params = [int(include_batch_id) if include_batch_id is not None else None]
+        if not all_prods and isinstance(prod, dict) and prod.get("id") is not None:
+            query += " AND b.product_id=?"
+            params.append(int(prod["id"]))
+        query += " ORDER BY b.updated_at DESC, b.id DESC"
         with self.db.get_connection() as conn:
-            if prod and not prod.get("_all_products"):
-                batches = conn.execute(
-                    """SELECT b.*, p.code AS p_code, p.serial_number AS product_serial, p.brand, p.model, p.category, p.sub_category
-                       FROM batches b JOIN products p ON p.id=b.product_id
-                       WHERE b.product_id=? AND b.remaining_qty > 0
-                       ORDER BY b.updated_at DESC, b.id DESC""",
-                    (int(prod["id"]),),
-                ).fetchall()
-            else:
-                batches = conn.execute(
-                    """SELECT b.*, p.code AS p_code, p.serial_number AS product_serial, p.brand, p.model, p.category, p.sub_category
-                       FROM batches b JOIN products p ON p.id=b.product_id
-                       WHERE b.remaining_qty > 0
-                       ORDER BY b.updated_at DESC, b.id DESC"""
-                ).fetchall()
+            batches = self._execute_scoped_query(
+                conn, query, "b.buyer_employee_id", parameters=tuple(params)
+            ).fetchall()
         for row in batches:
             b = dict(row)
             pinv_lbl = b.get("purchase_invoice_code") or b.get("batch_code") or "-"
@@ -9196,6 +9903,7 @@ class MainWindow(QMainWindow):
             self.cb_pf_batch.setCurrentIndex(0)
         else:
             self.cb_pf_batch.setCurrentIndex(-1)
+            self.cb_pf_batch.clearEditText()
         self.cb_pf_batch.blockSignals(False)
         self._on_pf_batch_changed()
 
@@ -9295,7 +10003,14 @@ class MainWindow(QMainWindow):
             return
         days = self._get_pf_warranty_days()
         if not days:
+            self._synced_pf_war_start = None
+            if hasattr(self, "dt_pf_war_start"):
+                self.dt_pf_war_start.blockSignals(True)
+                self.dt_pf_war_start.set_date("")
+                self.dt_pf_war_start.blockSignals(False)
+            self.dt_pf_war_end.blockSignals(True)
             self.dt_pf_war_end.set_date("")
+            self.dt_pf_war_end.blockSignals(False)
             return
         base_d = self.dt_pf_war_start.get_date()
         if not base_d and hasattr(self, "dt_pf_date"):
@@ -9311,112 +10026,92 @@ class MainWindow(QMainWindow):
         )
 
     def _pf_cart_grand_total(self) -> int:
-        hdr_extra = self.pr_pf_extra.get_value() if hasattr(self, "pr_pf_extra") else 0
-        if getattr(self, "_pf_cart_items", None):
-            return sum(int(it["qty"]) * int(it["actual_unit_price"]) for it in self._pf_cart_items) + hdr_extra
+        cart = list(getattr(self, "_pf_cart_items", None) or [])
+        hdr_extra, _mode, is_inv_wide = self._resolve_form_extra_cost("pf", cart)
+        if cart:
+            return sum(
+                int(it["qty"]) * int(it["actual_unit_price"])
+                + (0 if is_inv_wide else int(it.get("item_extra_cost") or 0))
+                for it in cart
+            ) + hdr_extra
         return (self.pr_pf_actual.get_value() * self.cb_pf_qty.get_qty()) + hdr_extra
 
-    def _on_pf_subtype_changed(self, subtype_text):
-        st_clean = self.cb_pf_status.currentText().strip()
-        sub = str(subtype_text or "").strip()
-        active = not st_clean.startswith("تسویه‌نشده")
-        is_chk = active and sub == "تسویه چکی"
-        is_inst = active and sub == "تسویه اقساطی"
-        if is_inst and not self._require_license_feature("installments"):
-            self.cb_pf_subtype.blockSignals(True)
-            self.cb_pf_subtype.setCurrentIndex(0)
-            self.cb_pf_subtype.blockSignals(False)
-            is_inst = False
-        if hasattr(self, "pf_check_panel"):
-            self.pf_check_panel.setVisible(is_chk)
-        if hasattr(self, "pf_inst_plan_box"):
-            self.pf_inst_plan_box.setVisible(is_inst)
-        if is_inst:
-            self._update_pf_installment_preview()
-
-    def _update_pf_installment_preview(self, *_):
-        if (
-            not hasattr(self, "cb_pf_status")
-            or self.cb_pf_status.currentText().strip().startswith("تسویه‌نشده")
-            or self.cb_pf_subtype.currentText().strip() != "تسویه اقساطی"
-        ):
-            return
-        total_bill = self._pf_cart_grand_total()
-        down = min(total_bill, self.pr_pf_paid.get_value())
-        financed = max(0, total_bill - down)
-        cnt = max(1, int(self.sp_pf_inst_count.value()))
-        base_amt, rem = divmod(financed, cnt)
-        last_amt = base_amt + rem
-        first_paid = hasattr(self, "chk_pf_inst_first_paid") and self.chk_pf_inst_first_paid.isChecked()
-        first_note = " (قسط اول پرداخت‌شده)" if first_paid and financed > 0 else ""
-        if financed <= 0:
-            self.lbl_pf_inst_preview.setText("باقی‌مانده‌ای برای تقسیط وجود ندارد.")
-        elif rem == 0:
-            self.lbl_pf_inst_preview.setText(f"مبلغ تقسیط: {financed:,} ت | {cnt} قسط × {base_amt:,} ت{first_note}")
-        else:
-            self.lbl_pf_inst_preview.setText(
-                f"مبلغ تقسیط: {financed:,} ت | {cnt - 1} قسط {base_amt:,} ت + قسط آخر {last_amt:,} ت{first_note}"
-            )
-
     def _on_pf_status_changed(self, st):
-        st_clean = str(st or "").strip()
-        is_unsettled = st_clean.startswith("تسویه‌نشده")
-        if hasattr(self, "cb_pf_subtype"):
-            self.cb_pf_subtype.setVisible(not is_unsettled)
-            if is_unsettled:
-                self.cb_pf_subtype.blockSignals(True)
-                self.cb_pf_subtype.setCurrentIndex(0)
-                self.cb_pf_subtype.blockSignals(False)
-        self._on_pf_subtype_changed(self.cb_pf_subtype.currentText() if hasattr(self, "cb_pf_subtype") else "تسویه نقدی")
-        is_inst = (not is_unsettled) and (self.cb_pf_subtype.currentText().strip() == "تسویه اقساطی")
-        if hasattr(self, "pf_inst_plan_box"):
-            self.pf_inst_plan_box.setVisible(is_inst)
-        tot = self._pf_cart_grand_total()
-        if is_inst:
-            if self.pr_pf_paid.get_value() >= tot:
-                self.pr_pf_paid.set_value(0)
-            if hasattr(self, "dt_pf_inst_start") and not self.dt_pf_inst_start.get_date():
-                self.dt_pf_inst_start.set_date(self.get_today_date_str())
-            self._update_pf_installment_preview()
-        elif st_clean.startswith("تسویه‌شده"):
-            self.pr_pf_paid.set_value(tot)
-        elif is_unsettled:
-            self.pr_pf_paid.set_value(0)
-        self._recalc_pf_live()
+        self._on_quick_settlement_changed("pf", st)
 
     def _recalc_pf_live(self):
         if not hasattr(self, "lbl_pf_summary"):
             return
         total_bill = self._pf_cart_grand_total()
-        if hasattr(self, "cb_pf_status"):
-            cur_st = self.cb_pf_status.currentText().strip()
-            cur_sub = self.cb_pf_subtype.currentText().strip() if hasattr(self, "cb_pf_subtype") else ""
-            if (not cur_st.startswith("تسویه‌نشده")) and cur_sub == "تسویه اقساطی":
-                self._update_pf_installment_preview()
-            elif cur_st.startswith("تسویه‌نشده"):
+        has_meta = bool(getattr(self, "_settlement_dialog_meta", {}).get("pf"))
+        cur_st = self.cb_pf_status.currentText().strip() if hasattr(self, "cb_pf_status") else settlement_domain.QUICK_SETTLED
+        if hasattr(self, "cb_pf_status") and not has_meta:
+            if cur_st == settlement_domain.QUICK_UNSETTLED:
                 self.pr_pf_paid.blockSignals(True)
                 self.pr_pf_paid.set_value(0)
                 self.pr_pf_paid.blockSignals(False)
-        hdr_extra = self.pr_pf_extra.get_value() if hasattr(self, "pr_pf_extra") else 0
+        self._sync_quick_settlement_badge("pf")
+        act_pf = self.pr_pf_actual.get_value() if hasattr(self, "pr_pf_actual") else 0
+        sug_pf = self.pr_pf_suggest.get_value() if hasattr(self, "pr_pf_suggest") else 0
+        qty_pf = self.cb_pf_qty.get_qty() if hasattr(self, "cb_pf_qty") else 1
+        if hasattr(self, "vc_pf_actual"):
+            vc_u = self.vc_pf_actual.set_comparison(act_pf, sug_pf, qty=qty_pf)
+        else:
+            vc_u = pricing_domain.classify_variance(act_pf, sug_pf, qty=qty_pf, context=pricing_domain.CONTEXT_CUSTOMER)
+        hdr_extra, _m_pf, is_wide_pf = self._resolve_form_extra_cost("pf", list(getattr(self, "_pf_cart_items", None) or []))
+        if not is_wide_pf and getattr(self, "_pf_cart_items", None):
+            hdr_extra = sum(int(it.get("item_extra_cost") or 0) for it in self._pf_cart_items)
         paid_val = self.pr_pf_paid.get_value() if hasattr(self, "pr_pf_paid") else total_bill
-        cur_st = self.cb_pf_status.currentText().strip() if hasattr(self, "cb_pf_status") else "تسویه‌شده"
-        adj = (paid_val - total_bill) if (cur_st.startswith("تسویه‌شده") and paid_val > 0) else 0
-        diff_str = f"{adj:+,}" if adj else "0"
-        diff_disp = "\u200e" + diff_str if diff_str.startswith(("+", "-")) else diff_str
+        if hasattr(self, "vc_pf_paid"):
+            paid_ref = 0 if (cur_st == settlement_domain.QUICK_UNSETTLED and not has_meta) else total_bill
+            vc_p = self.vc_pf_paid.set_comparison(paid_val, paid_ref)
+        else:
+            vc_p = None
+
+        if getattr(self, "_pf_cart_items", None):
+            markup_tot = 0
+            disc_tot = 0
+            for it in self._pf_cart_items:
+                lp_pf = pricing_domain.compute_line_pricing(
+                    int(it.get("suggested_unit_price") or 0),
+                    int(it.get("actual_unit_price") or 0),
+                    max(1, int(it.get("qty") or 1)),
+                    variance_choice=str(it.get("variance_choice") or ""),
+                    context=pricing_domain.CONTEXT_CUSTOMER,
+                )
+                markup_tot += int(lp_pf["total_markup"])
+                disc_tot += int(lp_pf["total_discount"])
+        else:
+            markup_tot = vc_u.markup_amount
+            disc_tot = vc_u.discount_amount
+        if vc_p is not None and vc_p.is_control_visible:
+            markup_tot += vc_p.markup_amount
+            disc_tot += vc_p.discount_amount
+            credit_tot = vc_p.credit_amount
+            debt_tot = 0 if vc_p.discount_amount > 0 else (vc_p.debt_amount or max(0, total_bill - paid_val))
+        else:
+            credit_tot = max(0, paid_val - total_bill)
+            debt_tot = max(0, total_bill - paid_val)
         self.lbl_pf_summary.setText(
-            f"هزینه جانبی فاکتور: {hdr_extra:,} تومان   |   مبلغ کل پیش‌فاکتور: {total_bill:,} تومان   |   تخفیف (-) / تشدید (+): {diff_disp} تومان"
+            f"هزینه جانبی: {hdr_extra:,} ت | تشدید: {markup_tot:,} ت | تخفیف: {disc_tot:,} ت | "
+            f"مبلغ کل پیش‌فاکتور: {total_bill:,} ت | پرداخت شده: {paid_val:,} ت | مانده/بدهی: {debt_tot:,} ت | طلب مشتری: {credit_tot:,} ت"
         )
 
     def _refresh_pf_cart_ui(self):
-        hdr_extra = self.pr_pf_extra.get_value() if hasattr(self, "pr_pf_extra") else 0
-        mode = self.cb_pf_extra_mode.currentData() if hasattr(self, "cb_pf_extra_mode") else "proportional"
+        self._sync_extra_cost_scope_ui("pf", self._pf_cart_items)
+        hdr_extra, mode, is_inv_wide = self._resolve_form_extra_cost("pf", self._pf_cart_items)
         weights = [int(it["qty"]) * int(it["actual_unit_price"]) for it in self._pf_cart_items]
-        shares = allocate_extra_cost(hdr_extra, weights, mode)
+        qtys = [max(1, int(it.get("qty") or 1)) for it in self._pf_cart_items]
+        shares = (
+            allocate_extra_cost(hdr_extra, weights, mode, quantities=qtys)
+            if is_inv_wide
+            else [int(it.get("item_extra_cost") or 0) for it in self._pf_cart_items]
+        )
         rows = []
         items_tot = 0
         for idx, (it, share) in enumerate(zip(self._pf_cart_items, shares), 1):
             line_tot = int(it["qty"]) * int(it["actual_unit_price"])
-            items_tot += line_tot
+            items_tot += line_tot + (0 if is_inv_wide else share)
             it["extra_cost_share"] = share
             kind = str(it.get("item_kind") or "product")
             title_lbl = it.get("service_name") or it.get("product_label") or "-"
@@ -9431,7 +10126,7 @@ class MainWindow(QMainWindow):
                 f"{line_tot + share:,}",
                 it.get("notes") or "-",
             ])
-        tot = items_tot + hdr_extra
+        tot = items_tot + (hdr_extra if is_inv_wide else 0)
         self._editing_pf_cart_idx = self._populate_table_preserving_cart_selection(
             self.tbl_pf_cart,
             rows,
@@ -9440,8 +10135,9 @@ class MainWindow(QMainWindow):
             getattr(self, "btn_pf_cart_cancel", None),
             dirty=getattr(self, "_cart_dirty", {}).get("pf", False),
         )
+        disp_extra = hdr_extra if is_inv_wide else sum(shares)
         self.lbl_pf_cart_total.setText(
-            f"تعداد اقلام: {len(rows)} | هزینه جانبی فاکتور: {hdr_extra:,} ت | جمع کل پیش‌فاکتور: {tot:,} تومان"
+            f"تعداد اقلام: {len(rows)} | هزینه جانبی: {disp_extra:,} ت | جمع کل پیش‌فاکتور: {tot:,} تومان"
         )
         in_popup = isinstance(self.pf_cart_box.parentWidget(), QDialog)
         self.pf_cart_box.setVisible(bool(rows) and in_popup)
@@ -9476,7 +10172,7 @@ class MainWindow(QMainWindow):
                     self.cb_pf_prod.blockSignals(True)
                     self.cb_pf_prod.setCurrentIndex(p_idx)
                     self.cb_pf_prod.blockSignals(False)
-                    self._on_pf_prod_changed(select_first=False)
+                    self._on_pf_prod_changed(select_first=False, include_batch_id=it.get("batch_id"))
                 b_idx = next(
                     (i for i in range(self.cb_pf_batch.count())
                      if isinstance(self.cb_pf_batch.itemData(i), dict)
@@ -9494,35 +10190,48 @@ class MainWindow(QMainWindow):
                 sel_c = list(it.get("colors") or [])
                 self._populate_color_checklist(self.btn_pf_colors, list(dict.fromkeys(avail_c + sel_c)), selected=sel_c)
                 self.ed_pf_war_company.setText(str(it.get("warranty_company") or ""))
-                self.dt_pf_war_start.set_date(str(it.get("warranty_start") or ""))
                 w_days = int(it.get("warranty_days") or (int(it.get("warranty_months") or 0) * 30))
-                w_idx = self.cb_pf_war_months.findData(w_days) if w_days else 0
-                if w_idx >= 0:
-                    self.cb_pf_war_months.setCurrentIndex(w_idx)
-                self.dt_pf_war_end.set_date(str(it.get("warranty_end") or ""))
+                self.cb_pf_war_months.blockSignals(True)
+                self.dt_pf_war_start.blockSignals(True)
+                self.dt_pf_war_end.blockSignals(True)
+                try:
+                    self.dt_pf_war_start.set_date(str(it.get("warranty_start") or ""))
+                    if w_days:
+                        w_idx = self.cb_pf_war_months.findData(w_days)
+                        if w_idx >= 0:
+                            self.cb_pf_war_months.setCurrentIndex(w_idx)
+                        else:
+                            self.cb_pf_war_months.setCurrentText(f"{w_days} روز")
+                        self.dt_pf_war_end.set_date(str(it.get("warranty_end") or ""))
+                    else:
+                        self.cb_pf_war_months.setCurrentIndex(0)
+                        self.dt_pf_war_start.set_date("")
+                        self.dt_pf_war_end.set_date("")
+                finally:
+                    self.cb_pf_war_months.blockSignals(False)
+                    self.dt_pf_war_start.blockSignals(False)
+                    self.dt_pf_war_end.blockSignals(False)
+            else:
+                srv_label = f"[خدمت] {it.get('service_name') or '-'} ({it.get('service_type') or '-'})"
+                if hasattr(self, "ed_pf_specs"):
+                    self.ed_pf_specs.setText(srv_label)
+            if hasattr(self, "pr_pf_extra") and not (hasattr(self, "chk_pf_inv_extra_scope") and self.chk_pf_inv_extra_scope.isChecked()):
+                self.pr_pf_extra.blockSignals(True)
+                self.pr_pf_extra.set_value(int(it.get("item_extra_cost") or 0))
+                self.pr_pf_extra.blockSignals(False)
             self.cb_pf_qty.setCurrentText(str(int(it.get("qty") or 1)))
             self.pr_pf_suggest.set_value(int(it.get("suggested_unit_price") or 0))
             self.pr_pf_actual.set_value(int(it.get("actual_unit_price") or 0))
             self.ed_pf_notes.setText(str(it.get("notes") or ""))
             if hasattr(self, "cb_pf_status"):
-                st_val = str(it.get("settlement_status") or "تسویه‌شده").strip()
+                q_val = settlement_domain.to_quick_settlement_choice(it.get("settlement_status") or settlement_domain.QUICK_SETTLED)
                 self.cb_pf_status.blockSignals(True)
-                idx_st = self.cb_pf_status.findText(st_val)
-                self.cb_pf_status.setCurrentIndex(idx_st if idx_st >= 0 else 0)
+                self.cb_pf_status.setCurrentText(q_val)
                 self.cb_pf_status.blockSignals(False)
-                if hasattr(self, "cb_pf_subtype"):
-                    is_set = st_val.startswith("تسویه‌شده")
-                    self.cb_pf_subtype.setVisible(is_set)
-                    sub_val = str(it.get("settlement_subtype") or "تسویه نقدی").strip()
-                    self.cb_pf_subtype.blockSignals(True)
-                    idx_sub = self.cb_pf_subtype.findText(sub_val)
-                    self.cb_pf_subtype.setCurrentIndex(idx_sub if idx_sub >= 0 else 0)
-                    self.cb_pf_subtype.blockSignals(False)
                 self.pr_pf_paid.blockSignals(True)
                 self.pr_pf_paid.set_value(int(it.get("paid_amount") if it.get("paid_amount") is not None else int(it.get("qty") or 1) * int(it.get("actual_unit_price") or 0)))
                 self.pr_pf_paid.blockSignals(False)
-                if hasattr(self, "dt_pf_chk_due") and it.get("check_due_date"):
-                    self.dt_pf_chk_due.set_date(str(it.get("check_due_date")))
+                self._sync_quick_settlement_badge("pf")
         finally:
             self._cart_loading["pf"] = False
         self._set_cart_dirty_state("pf", False)
@@ -9530,39 +10239,30 @@ class MainWindow(QMainWindow):
     def _current_pf_item_settlement_meta(self, line_tot: int) -> dict:
         if not hasattr(self, "cb_pf_status"):
             return {
-                "settlement_status": "تسویه‌شده",
+                "settlement_status": settlement_domain.PROGRESS_SETTLED,
                 "settlement_subtype": "تسویه نقدی",
                 "paid_amount": line_tot,
                 "payment_type": "cash",
                 "check_due_date": "",
             }
-        st_val = self.cb_pf_status.currentText().strip() or "تسویه‌شده"
-        is_unsettled = st_val.startswith("تسویه‌نشده")
-        sub_val = self.cb_pf_subtype.currentText().strip() if (hasattr(self, "cb_pf_subtype") and not is_unsettled) else ""
-        if (not is_unsettled) and sub_val == "تسویه اقساطی":
-            pt = "installment"
-            paid = min(line_tot, self.pr_pf_paid.get_value())
-        elif (not is_unsettled) and sub_val == "تسویه چکی":
-            pt = "check"
-            paid = line_tot
-        elif is_unsettled:
-            pt = "partial"
-            paid = 0
-        elif st_val == "تسویه جزئی":
-            pt = "partial"
-            paid = min(line_tot, self.pr_pf_paid.get_value())
-            sub_val = sub_val or "تسویه نقدی"
-        else:
-            pt = "cash"
-            paid = min(line_tot, self.pr_pf_paid.get_value() or line_tot)
-            sub_val = "تسویه نقدی"
-        chk_due = self.dt_pf_chk_due.get_date() if (pt == "check" and hasattr(self, "dt_pf_chk_due")) else ""
+        q_val = self.cb_pf_status.currentText().strip()
+        if q_val == settlement_domain.QUICK_UNSETTLED:
+            return {
+                "settlement_status": settlement_domain.PROGRESS_UNSETTLED,
+                "settlement_subtype": "",
+                "paid_amount": 0,
+                "payment_type": "partial",
+                "check_due_date": "",
+            }
+        paid_w = self.pr_pf_paid.get_value() if hasattr(self, "pr_pf_paid") else line_tot
+        paid = min(line_tot, paid_w or line_tot)
+        st_lbl = settlement_domain.normalize_settlement_status_label("", paid_amount=paid, total_amount=line_tot)
         return {
-            "settlement_status": st_val,
-            "settlement_subtype": sub_val,
+            "settlement_status": st_lbl,
+            "settlement_subtype": "تسویه نقدی" if paid >= line_tot else st_lbl,
             "paid_amount": paid,
-            "payment_type": pt,
-            "check_due_date": chk_due,
+            "payment_type": "cash" if paid >= line_tot else "partial",
+            "check_due_date": "",
         }
 
     def _update_selected_pf_cart_item(self):
@@ -9582,6 +10282,7 @@ class MainWindow(QMainWindow):
                 "qty": q_s,
                 "actual_unit_price": act_s,
                 "suggested_unit_price": self.pr_pf_suggest.get_value() or act_s,
+                "variance_choice": self.vc_pf_actual.current_choice() if hasattr(self, "vc_pf_actual") else "",
                 "notes": self.ed_pf_notes.text().strip(),
                 **self._current_pf_item_settlement_meta(q_s * act_s),
             }
@@ -9606,14 +10307,17 @@ class MainWindow(QMainWindow):
                 "qty": qty,
                 "suggested_unit_price": self.pr_pf_suggest.get_value(),
                 "actual_unit_price": self.pr_pf_actual.get_value(),
+                "variance_choice": self.vc_pf_actual.current_choice() if hasattr(self, "vc_pf_actual") else "",
                 "serial_number": self.ed_pf_serial.text().strip(),
                 "specifications": self.ed_pf_specs.text().strip(),
                 "colors": pf_colors,
-                "warranty_company": self.ed_pf_war_company.text().strip(),
-                "warranty_start": self.dt_pf_war_start.get_date(),
-                "warranty_months": war_days // 30,
-                "warranty_days": war_days,
-                "warranty_end": self.dt_pf_war_end.get_date(),
+                **self._extract_warranty_payload(
+                    self.ed_pf_war_company, self.dt_pf_war_start, self.cb_pf_war_months, self.dt_pf_war_end, self._get_pf_warranty_days
+                ),
+                "item_extra_cost": (
+                    0 if (hasattr(self, "chk_pf_inv_extra_scope") and self.chk_pf_inv_extra_scope.isChecked())
+                    else self.pr_pf_extra.get_value()
+                ),
                 "notes": self.ed_pf_notes.text().strip(),
                 **self._current_pf_item_settlement_meta(qty * self.pr_pf_actual.get_value()),
             }
@@ -9657,20 +10361,29 @@ class MainWindow(QMainWindow):
             "qty": qty,
             "suggested_unit_price": sug_u,
             "actual_unit_price": act_u,
+            "variance_choice": self.vc_pf_actual.current_choice() if hasattr(self, "vc_pf_actual") else "",
             "serial_number": self.ed_pf_serial.text().strip() if hasattr(self, "ed_pf_serial") else "",
             "specifications": self.ed_pf_specs.text().strip() if hasattr(self, "ed_pf_specs") else "",
             "colors": pf_colors,
-            "warranty_company": self.ed_pf_war_company.text().strip() if hasattr(self, "ed_pf_war_company") else "",
-            "warranty_start": self.dt_pf_war_start.get_date() if hasattr(self, "dt_pf_war_start") else "",
-            "warranty_months": war_days // 30,
-            "warranty_days": war_days,
-            "warranty_end": self.dt_pf_war_end.get_date() if hasattr(self, "dt_pf_war_end") else "",
+            **self._extract_warranty_payload(
+                getattr(self, "ed_pf_war_company", None),
+                getattr(self, "dt_pf_war_start", None),
+                getattr(self, "cb_pf_war_months", None),
+                getattr(self, "dt_pf_war_end", None),
+                self._get_pf_warranty_days,
+            ),
+            "item_extra_cost": (
+                0 if (hasattr(self, "chk_pf_inv_extra_scope") and self.chk_pf_inv_extra_scope.isChecked())
+                else self.pr_pf_extra.get_value()
+            ),
             "notes": self.ed_pf_notes.text().strip(),
             **self._current_pf_item_settlement_meta(qty * act_u),
         })
         self.cb_pf_qty.setCurrentText("1")
         if hasattr(self, "ed_pf_serial"):
             self.ed_pf_serial.clear()
+        if not (hasattr(self, "chk_pf_inv_extra_scope") and self.chk_pf_inv_extra_scope.isChecked()):
+            self.pr_pf_extra.set_value(0)
         self._refresh_pf_cart_ui()
 
     def _remove_selected_pf_cart_item(self):
@@ -9680,13 +10393,25 @@ class MainWindow(QMainWindow):
         for r in rows:
             if 0 <= r < len(self._pf_cart_items):
                 self._pf_cart_items.pop(r)
+        self._editing_pf_cart_idx = None
+        self._set_cart_dirty_state("pf", False)
         self._refresh_pf_cart_ui()
 
     def _clear_proforma_form(self):
+        was_editing = getattr(self, "selected_proforma_id", None) is not None
         self.selected_proforma_id = None
         self._selected_proforma_row_version = None
         self._selected_pf_customer_id = None
         self._set_generated_code_placeholder(self.ed_pf_num, "proforma_invoices", "proforma_number", "PI-")
+        if hasattr(self, "cb_pf_prod"):
+            self.cb_pf_prod.blockSignals(True)
+            self.cb_pf_prod.setCurrentIndex(0 if self.cb_pf_prod.count() else -1)
+            self.cb_pf_prod.blockSignals(False)
+            self._on_pf_prod_changed(select_first=False)
+        if hasattr(self, "cb_pf_seller"):
+            self.cb_pf_seller.setCurrentIndex(-1)
+            self.cb_pf_seller.clearEditText()
+            self._select_default_operator(self.cb_pf_seller)
         self.cb_pf_customer.blockSignals(True)
         self.cb_pf_customer.setCurrentIndex(-1)
         self.cb_pf_customer.clearEditText()
@@ -9696,14 +10421,23 @@ class MainWindow(QMainWindow):
             self.ed_pf_serial.clear()
         if hasattr(self, "ed_pf_specs"):
             self.ed_pf_specs.clear()
+        if hasattr(self, "btn_pf_colors"):
+            self._populate_color_checklist(self.btn_pf_colors, [], selected=[])
         if hasattr(self, "ed_pf_war_company"):
             self.ed_pf_war_company.clear()
+        self._synced_pf_war_start = None
         if hasattr(self, "cb_pf_war_months"):
+            self.cb_pf_war_months.blockSignals(True)
             self.cb_pf_war_months.setCurrentIndex(0)
+            self.cb_pf_war_months.blockSignals(False)
         if hasattr(self, "dt_pf_war_start"):
+            self.dt_pf_war_start.blockSignals(True)
             self.dt_pf_war_start.set_date("")
+            self.dt_pf_war_start.blockSignals(False)
         if hasattr(self, "dt_pf_war_end"):
+            self.dt_pf_war_end.blockSignals(True)
             self.dt_pf_war_end.set_date("")
+            self.dt_pf_war_end.blockSignals(False)
         self.ed_pf_notes.clear()
         self.dt_pf_date.set_date(self.get_today_date_str())
         self.dt_pf_valid_until.set_date("")
@@ -9713,18 +10447,26 @@ class MainWindow(QMainWindow):
         if hasattr(self, "cb_pf_extra_mode"):
             self.cb_pf_extra_mode.setCurrentIndex(0)
             self.cb_pf_extra_mode.setVisible(False)
+        if hasattr(self, "_settlement_dialog_meta"):
+            self._settlement_dialog_meta.pop("pf", None)
         if hasattr(self, "cb_pf_status"):
             self.cb_pf_status.setCurrentIndex(0)
-        if hasattr(self, "cb_pf_subtype"):
-            self.cb_pf_subtype.setCurrentIndex(0)
-            self.cb_pf_subtype.setVisible(True)
         if hasattr(self, "pr_pf_paid"):
             self.pr_pf_paid.set_value(0)
+        self._sync_quick_settlement_badge("pf")
         self._editing_pf_cart_idx = None
         if hasattr(self, "btn_pf_cart_update"):
             self.btn_pf_cart_update.setVisible(False)
-        # REQ-01: Never wipe self._pf_cart_items on «پاک کردن فرم»
+        if was_editing:
+            self._pf_cart_items = []
+            if hasattr(self, "chk_pf_inv_extra_scope"):
+                self.chk_pf_inv_extra_scope.setChecked(False)
+            if hasattr(self, "pr_pf_invoice_extra"):
+                self.pr_pf_invoice_extra.set_value(0)
+        self._set_cart_dirty_state("pf", False)
+        # REQ-01: Never wipe user-staged new _pf_cart_items on «پاک کردن فرم»
         self._refresh_pf_cart_ui()
+        self._recalc_pf_live()
         self._update_proforma_action_buttons(None)
         self.tbl_proformas.clearSelection()
 
@@ -9741,6 +10483,10 @@ class MainWindow(QMainWindow):
 
     def _reset_proforma_after_submit(self):
         self._pf_cart_items = []
+        if hasattr(self, "chk_pf_inv_extra_scope"):
+            self.chk_pf_inv_extra_scope.setChecked(False)
+        if hasattr(self, "pr_pf_invoice_extra"):
+            self.pr_pf_invoice_extra.set_value(0)
         self._clear_proforma_form()
 
     def _collect_proforma_cart(self) -> list:
@@ -9758,62 +10504,48 @@ class MainWindow(QMainWindow):
             "qty": self.cb_pf_qty.get_qty(),
             "suggested_unit_price": self.pr_pf_suggest.get_value(),
             "actual_unit_price": self.pr_pf_actual.get_value(),
+            "variance_choice": self.vc_pf_actual.current_choice() if hasattr(self, "vc_pf_actual") else "",
             "serial_number": self.ed_pf_serial.text().strip() if hasattr(self, "ed_pf_serial") else "",
             "specifications": self.ed_pf_specs.text().strip() if hasattr(self, "ed_pf_specs") else "",
             "colors": self._checked_colors(self.btn_pf_colors) if hasattr(self, "btn_pf_colors") else [],
-            "warranty_company": self.ed_pf_war_company.text().strip() if hasattr(self, "ed_pf_war_company") else "",
-            "warranty_start": self.dt_pf_war_start.get_date() if hasattr(self, "dt_pf_war_start") else "",
-            "warranty_months": war_days // 30,
-            "warranty_days": war_days,
-            "warranty_end": self.dt_pf_war_end.get_date() if hasattr(self, "dt_pf_war_end") else "",
+            **self._extract_warranty_payload(
+                getattr(self, "ed_pf_war_company", None),
+                getattr(self, "dt_pf_war_start", None),
+                getattr(self, "cb_pf_war_months", None),
+                getattr(self, "dt_pf_war_end", None),
+                self._get_pf_warranty_days,
+            ),
             "notes": self.ed_pf_notes.text().strip(),
             **self._current_pf_item_settlement_meta(self.cb_pf_qty.get_qty() * self.pr_pf_actual.get_value()),
         }]
 
     def _collect_proforma_payment_kwargs(self, pf_d: str) -> dict:
-        hdr_extra = self.pr_pf_extra.get_value() if hasattr(self, "pr_pf_extra") else 0
-        extra_mode = self.cb_pf_extra_mode.currentData() if hasattr(self, "cb_pf_extra_mode") else "proportional"
+        hdr_extra, extra_mode, _ = self._resolve_form_extra_cost("pf", list(getattr(self, "_pf_cart_items", None) or []))
         if not hasattr(self, "cb_pf_status"):
             return {
                 "extra_cost_total": hdr_extra,
                 "extra_cost_mode": extra_mode,
                 "payment_type": "cash",
-                "settlement_status": "تسویه‌شده",
+                "settlement_status": settlement_domain.PROGRESS_SETTLED,
                 "settlement_subtype": "تسویه نقدی",
                 "paid_amount": None,
                 "check_due_date": "",
                 "check_status": "",
                 "installment_plan": None,
+                "settlement_components": None,
             }
-        st_val = self.cb_pf_status.currentText().strip() or "تسویه‌شده"
-        is_unsettled = st_val.startswith("تسویه‌نشده")
-        sub_val = self.cb_pf_subtype.currentText().strip() if (hasattr(self, "cb_pf_subtype") and not is_unsettled) else ""
-        is_inst = (not is_unsettled) and (sub_val == "تسویه اقساطی")
-        ptype = (
-            "installment" if is_inst
-            else ("check" if ((not is_unsettled) and sub_val == "تسویه چکی") else ("partial" if st_val in ("تسویه جزئی", "تسویه‌نشده") else "cash"))
-        )
-        paid_val = 0 if st_val == "تسویه‌نشده" else self.pr_pf_paid.get_value()
-        inst_plan = (
-            {
-                "down_payment": paid_val,
-                "count": int(self.sp_pf_inst_count.value()),
-                "interval_days": int(self.sp_pf_inst_interval.value()),
-                "start_due_date": self.dt_pf_inst_start.get_date() or pf_d,
-                "first_installment_paid": self.chk_pf_inst_first_paid.isChecked(),
-            }
-            if is_inst else None
-        )
+        sp = self._collect_form_settlement_payload("pf", pf_d)
         return {
             "extra_cost_total": hdr_extra,
             "extra_cost_mode": extra_mode,
-            "payment_type": ptype,
-            "settlement_status": st_val,
-            "settlement_subtype": sub_val,
-            "paid_amount": paid_val if (is_inst or st_val in ("تسویه جزئی", "تسویه‌نشده") or paid_val > 0) else None,
-            "check_due_date": self.dt_pf_chk_due.get_date() if (ptype == "check" and hasattr(self, "dt_pf_chk_due")) else "",
-            "check_status": "pending" if ptype == "check" else "",
-            "installment_plan": inst_plan,
+            "payment_type": sp["payment_type"],
+            "settlement_status": sp["settlement_status"],
+            "settlement_subtype": sp["settlement_subtype"],
+            "paid_amount": sp["paid_amount"],
+            "check_due_date": sp["check_due_date"],
+            "check_status": sp["check_status"],
+            "installment_plan": sp["installment_plan"],
+            "settlement_components": sp["settlement_components"],
         }
 
     def _save_new_proforma(self):
@@ -9833,10 +10565,15 @@ class MainWindow(QMainWindow):
             if str(it.get("item_kind") or "product") != "service"
         ) and not self._require_license_feature("price_edit"):
             return
-        hdr_extra = self.pr_pf_extra.get_value() if hasattr(self, "pr_pf_extra") else 0
-        if hdr_extra > 0 and not self._require_license_feature("incidental_costs"):
+        hdr_extra_pf_chk, _, is_inv_wide_pf_chk = self._resolve_form_extra_cost("pf", list(getattr(self, "_pf_cart_items", []) or []))
+        hdr_extra = 0 if is_inv_wide_pf_chk else (self.pr_pf_extra.get_value() if hasattr(self, "pr_pf_extra") else 0)
+        if (hdr_extra_pf_chk > 0 or hdr_extra > 0 or any(int(it.get("item_extra_cost") or 0) > 0 for it in items)) and not self._require_license_feature("incidental_costs"):
             return
-        pkwargs = self._collect_proforma_payment_kwargs(self.dt_pf_date.get_date() or self.get_today_date_str())
+        try:
+            pkwargs = self._collect_proforma_payment_kwargs(self.dt_pf_date.get_date() or self.get_today_date_str())
+        except PermissionError as exc:
+            QMessageBox.warning(self, "محدودیت لایسنس", str(exc))
+            return
         if (
             pkwargs.get("payment_type") == "check"
             or any(str(it.get("payment_type") or "") == "check" for it in items)
@@ -9904,106 +10641,175 @@ class MainWindow(QMainWindow):
         self.ed_pf_phone.setText(str(detail.get("customer_phone") or ""))
         self.ed_pf_notes.setText(str(detail.get("notes") or ""))
         raw_dt = str(detail.get("proforma_datetime") or "").strip()
-        self.dt_pf_date.set_date(raw_dt.split(" ", 1)[0] if raw_dt else "")
+        pf_d_only = raw_dt.split(" ", 1)[0] if raw_dt else ""
+        self.dt_pf_date.blockSignals(True)
+        self.dt_pf_date.set_date(pf_d_only)
+        self.dt_pf_date.blockSignals(False)
+        self._synced_pf_war_start = pf_d_only or None
         self.dt_pf_valid_until.set_date(str(detail.get("valid_until") or ""))
         s_idx = self.cb_pf_seller.findData(detail.get("seller_employee_id"))
-        if s_idx >= 0:
-            self.cb_pf_seller.setCurrentIndex(s_idx)
+        self.cb_pf_seller.setCurrentIndex(s_idx if s_idx >= 0 else -1)
+        inv_items_pf = detail.get("items", [])
+        is_inv_wide_pf = int(detail.get("extra_cost_total") or 0) > 0 and len(inv_items_pf) > 1
+        if hasattr(self, "chk_pf_inv_extra_scope"):
+            self.chk_pf_inv_extra_scope.blockSignals(True)
+            self.chk_pf_inv_extra_scope.setChecked(is_inv_wide_pf)
+            self.chk_pf_inv_extra_scope.blockSignals(False)
+        if hasattr(self, "pr_pf_invoice_extra"):
+            self.pr_pf_invoice_extra.blockSignals(True)
+            self.pr_pf_invoice_extra.set_value(int(detail.get("extra_cost_total") or 0) if is_inv_wide_pf else 0)
+            self.pr_pf_invoice_extra.blockSignals(False)
+        if is_inv_wide_pf and hasattr(self, "cb_pf_invoice_extra_mode"):
+            idx_piem = self.cb_pf_invoice_extra_mode.findData(detail.get("extra_cost_mode") or "proportional")
+            self.cb_pf_invoice_extra_mode.setCurrentIndex(idx_piem if idx_piem >= 0 else 0)
         if hasattr(self, "pr_pf_extra"):
+            first_extra_pf = int((inv_items_pf[0].get("extra_cost_share") or 0) if inv_items_pf else 0)
             self.pr_pf_extra.blockSignals(True)
-            self.pr_pf_extra.set_value(int(detail.get("extra_cost_total") or 0))
+            self.pr_pf_extra.set_value(0 if is_inv_wide_pf else (int(detail.get("extra_cost_total") or 0) or first_extra_pf))
             self.pr_pf_extra.blockSignals(False)
         if hasattr(self, "cb_pf_extra_mode"):
             idx_em = self.cb_pf_extra_mode.findData(detail.get("extra_cost_mode") or "proportional")
             self.cb_pf_extra_mode.blockSignals(True)
             self.cb_pf_extra_mode.setCurrentIndex(idx_em if idx_em >= 0 else 0)
-            self.cb_pf_extra_mode.setVisible(int(detail.get("extra_cost_total") or 0) > 0)
+            self.cb_pf_extra_mode.setVisible((not is_inv_wide_pf) and (int(detail.get("extra_cost_total") or 0) > 0 or int((inv_items_pf[0].get("extra_cost_share") or 0) if inv_items_pf else 0) > 0))
             self.cb_pf_extra_mode.blockSignals(False)
         if hasattr(self, "cb_pf_status"):
-            hdr_st = normalize_settlement_status_label(
-                detail.get("settlement_status") or "تسویه‌شده",
-                detail.get("payment_type") or "",
-                detail.get("paid_amount") or 0,
-                detail.get("total_amount") or 0,
+            self._apply_loaded_bundle_to_form("pf", detail)
+        if not hasattr(self, "_cart_loading"):
+            self._cart_loading = {}
+        self._cart_loading["pf"] = True
+        try:
+            is_single_product_pf = (
+                len(inv_items_pf) == 1
+                and str(inv_items_pf[0].get("item_kind") or "product") == "product"
             )
-            self.cb_pf_status.blockSignals(True)
-            idx_hst = self.cb_pf_status.findText(hdr_st)
-            self.cb_pf_status.setCurrentIndex(idx_hst if idx_hst >= 0 else 0)
-            self.cb_pf_status.blockSignals(False)
-            if hasattr(self, "cb_pf_subtype"):
-                self.cb_pf_subtype.setVisible(not hdr_st.startswith("تسویه‌نشده"))
-                hdr_sub = str(
-                    detail.get("settlement_subtype")
-                    or (
-                        "تسویه اقساطی" if detail.get("payment_type") == "installment"
-                        else ("تسویه چکی" if detail.get("payment_type") == "check" else "تسویه نقدی")
-                    )
+            self._pf_cart_items = []
+            if not is_single_product_pf:
+                for it in inv_items_pf:
+                    kind = str(it.get("item_kind") or "product")
+                    it_st_meta = {
+                        "settlement_status": settlement_domain.normalize_settlement_status_label(
+                            str(it.get("settlement_status") or detail.get("settlement_status") or settlement_domain.PROGRESS_SETTLED)
+                        ),
+                        "settlement_subtype": str(it.get("settlement_subtype") or detail.get("settlement_subtype") or "تسویه نقدی"),
+                        "paid_amount": int(it.get("paid_amount") if it.get("paid_amount") is not None else it.get("line_total") or 0),
+                        "payment_type": str(it.get("payment_type") or detail.get("payment_type") or "cash"),
+                        "check_due_date": str(it.get("check_due_date") or detail.get("check_due_date") or ""),
+                    }
+                    if kind == "service":
+                        self._pf_cart_items.append({
+                            "item_kind": "service",
+                            "service_id": it.get("service_id"),
+                            "service_type": str(it.get("resolved_service_type") or it.get("service_type") or ""),
+                            "service_name": str(it.get("resolved_service_name") or it.get("service_name") or ""),
+                            "item_extra_cost": int(it.get("extra_cost_share") or it.get("side_cost") or 0),
+                            "qty": int(it["qty"]),
+                            "suggested_unit_price": int(it["suggested_unit_price"]),
+                            "actual_unit_price": int(it["actual_unit_price"]),
+                            "notes": str(it.get("notes") or ""),
+                            **it_st_meta,
+                        })
+                    else:
+                        bm = " ".join(v for v in (str(it.get("product_brand") or "").strip(), str(it.get("product_model") or "").strip()) if v) or str(it.get("product_name") or "")
+                        self._pf_cart_items.append({
+                            "item_kind": "product",
+                            "product_id": int(it["product_id"]),
+                            "batch_id": int(it["batch_id"]),
+                            "product_label": bm,
+                            "batch_code": str(it.get("purchase_invoice_code") or it.get("batch_code") or ""),
+                            "qty": int(it["qty"]),
+                            "suggested_unit_price": int(it["suggested_unit_price"]),
+                            "actual_unit_price": int(it["actual_unit_price"]),
+                            "serial_number": str(it.get("serial_number") or ""),
+                            "specifications": str(it.get("specifications") or ""),
+                            "item_extra_cost": int(it.get("extra_cost_share") or it.get("item_extra_cost") or 0),
+                            "colors": self._decode_colors(it.get("colors_json")),
+                            "warranty_company": str(it.get("warranty_company") or ""),
+                            "warranty_start": str(it.get("warranty_start") or ""),
+                            "warranty_months": int(it.get("warranty_months") or 0),
+                            "warranty_days": int(it.get("warranty_days") or 0),
+                            "warranty_end": str(it.get("warranty_end") or ""),
+                            "notes": str(it.get("notes") or ""),
+                            **it_st_meta,
+                        })
+            first_prod = next((it for it in inv_items_pf if str(it.get("item_kind") or "product") == "product"), None)
+            if first_prod is not None:
+                p_idx = next(
+                    (i for i in range(self.cb_pf_prod.count())
+                     if isinstance(self.cb_pf_prod.itemData(i), dict) and int(self.cb_pf_prod.itemData(i).get("id") or 0) == int(first_prod["product_id"])),
+                    -1,
                 )
-                self.cb_pf_subtype.blockSignals(True)
-                idx_hsub = self.cb_pf_subtype.findText(hdr_sub)
-                self.cb_pf_subtype.setCurrentIndex(idx_hsub if idx_hsub >= 0 else 0)
-                self.cb_pf_subtype.blockSignals(False)
-            self.pr_pf_paid.blockSignals(True)
-            self.pr_pf_paid.set_value(int(detail.get("paid_amount") or 0))
-            self.pr_pf_paid.blockSignals(False)
-            if hasattr(self, "pf_check_panel"):
-                is_chk = (not hdr_st.startswith("تسویه‌نشده")) and (self.cb_pf_subtype.currentText().strip() == "تسویه چکی" if hasattr(self, "cb_pf_subtype") else False)
-                self.pf_check_panel.setVisible(is_chk)
-                if detail.get("check_due_date"):
-                    self.dt_pf_chk_due.set_date(str(detail.get("check_due_date")))
-            if hasattr(self, "pf_inst_plan_box"):
-                is_inst_pf = (not hdr_st.startswith("تسویه‌نشده")) and (self.cb_pf_subtype.currentText().strip() == "تسویه اقساطی" if hasattr(self, "cb_pf_subtype") else False)
-                self.pf_inst_plan_box.setVisible(is_inst_pf)
-                self.sp_pf_inst_count.setValue(max(1, int(detail.get("installment_count") or 4)))
-                self.sp_pf_inst_interval.setValue(max(1, int(detail.get("installment_interval_days") or 30)))
-                if detail.get("installment_start_due"):
-                    self.dt_pf_inst_start.set_date(str(detail.get("installment_start_due")))
-                self.chk_pf_inst_first_paid.setChecked(bool(int(detail.get("first_installment_paid") or 0)))
-        self._pf_cart_items = []
-        for it in detail.get("items", []):
-            kind = str(it.get("item_kind") or "product")
-            it_st_meta = {
-                "settlement_status": str(it.get("settlement_status") or detail.get("settlement_status") or "تسویه‌شده"),
-                "settlement_subtype": str(it.get("settlement_subtype") or detail.get("settlement_subtype") or "تسویه نقدی"),
-                "paid_amount": int(it.get("paid_amount") if it.get("paid_amount") is not None else it.get("line_total") or 0),
-                "payment_type": str(it.get("payment_type") or detail.get("payment_type") or "cash"),
-                "check_due_date": str(it.get("check_due_date") or detail.get("check_due_date") or ""),
-            }
-            if kind == "service":
-                self._pf_cart_items.append({
-                    "item_kind": "service",
-                    "service_id": it.get("service_id"),
-                    "service_type": str(it.get("resolved_service_type") or it.get("service_type") or ""),
-                    "service_name": str(it.get("resolved_service_name") or it.get("service_name") or ""),
-                    "side_cost": int(it.get("side_cost") or 0),
-                    "qty": int(it["qty"]),
-                    "suggested_unit_price": int(it["suggested_unit_price"]),
-                    "actual_unit_price": int(it["actual_unit_price"]),
-                    "notes": str(it.get("notes") or ""),
-                    **it_st_meta,
-                })
+                if p_idx >= 0:
+                    self.cb_pf_prod.blockSignals(True)
+                    self.cb_pf_prod.setCurrentIndex(p_idx)
+                    self.cb_pf_prod.blockSignals(False)
+                    self._on_pf_prod_changed(select_first=False, include_batch_id=int(first_prod["batch_id"]))
+                b_idx = next(
+                    (i for i in range(self.cb_pf_batch.count())
+                     if isinstance(self.cb_pf_batch.itemData(i), dict) and int(self.cb_pf_batch.itemData(i).get("id") or 0) == int(first_prod["batch_id"])),
+                    -1,
+                )
+                if b_idx >= 0:
+                    self.cb_pf_batch.blockSignals(True)
+                    self.cb_pf_batch.setCurrentIndex(b_idx)
+                    self.cb_pf_batch.blockSignals(False)
+                self.cb_pf_qty.setCurrentText(str(int(first_prod.get("qty") or 1)))
+                self.pr_pf_suggest.set_value(int(first_prod.get("suggested_unit_price") or 0))
+                self.pr_pf_actual.set_value(int(first_prod.get("actual_unit_price") or 0))
+                if hasattr(self, "ed_pf_serial"):
+                    self.ed_pf_serial.setText(str(first_prod.get("serial_number") or ""))
+                if hasattr(self, "ed_pf_specs"):
+                    self.ed_pf_specs.setText(str(first_prod.get("specifications") or ""))
+                if hasattr(self, "btn_pf_colors"):
+                    avail_c = self._decode_colors((self.cb_pf_batch.currentData() or {}).get("colors_json"))
+                    sel_c = self._decode_colors(first_prod.get("colors_json"))
+                    self._populate_color_checklist(self.btn_pf_colors, list(dict.fromkeys(avail_c + sel_c)), selected=sel_c)
+                if hasattr(self, "ed_pf_war_company"):
+                    self.ed_pf_war_company.setText(str(first_prod.get("warranty_company") or ""))
+                w_days = int(first_prod.get("warranty_days") or (int(first_prod.get("warranty_months") or 0) * 30))
+                if hasattr(self, "cb_pf_war_months") and hasattr(self, "dt_pf_war_start") and hasattr(self, "dt_pf_war_end"):
+                    self.cb_pf_war_months.blockSignals(True)
+                    self.dt_pf_war_start.blockSignals(True)
+                    self.dt_pf_war_end.blockSignals(True)
+                    if w_days:
+                        w_idx = self.cb_pf_war_months.findData(w_days)
+                        if w_idx >= 0:
+                            self.cb_pf_war_months.setCurrentIndex(w_idx)
+                        else:
+                            self.cb_pf_war_months.setCurrentText(f"{w_days} روز")
+                        self.dt_pf_war_start.set_date(str(first_prod.get("warranty_start") or ""))
+                        self.dt_pf_war_end.set_date(str(first_prod.get("warranty_end") or ""))
+                    else:
+                        self.cb_pf_war_months.setCurrentIndex(0)
+                        self.dt_pf_war_start.set_date("")
+                        self.dt_pf_war_end.set_date("")
+                    self.cb_pf_war_months.blockSignals(False)
+                    self.dt_pf_war_start.blockSignals(False)
+                    self.dt_pf_war_end.blockSignals(False)
             else:
-                bm = " ".join(v for v in (str(it.get("product_brand") or "").strip(), str(it.get("product_model") or "").strip()) if v) or str(it.get("product_name") or "")
-                self._pf_cart_items.append({
-                    "item_kind": "product",
-                    "product_id": int(it["product_id"]),
-                    "batch_id": int(it["batch_id"]),
-                    "product_label": bm,
-                    "batch_code": str(it.get("purchase_invoice_code") or it.get("batch_code") or ""),
-                    "qty": int(it["qty"]),
-                    "suggested_unit_price": int(it["suggested_unit_price"]),
-                    "actual_unit_price": int(it["actual_unit_price"]),
-                    "serial_number": str(it.get("serial_number") or ""),
-                    "specifications": str(it.get("specifications") or ""),
-                    "colors": self._decode_colors(it.get("colors_json")),
-                    "warranty_company": str(it.get("warranty_company") or ""),
-                    "warranty_start": str(it.get("warranty_start") or ""),
-                    "warranty_months": int(it.get("warranty_months") or 0),
-                    "warranty_days": int(it.get("warranty_days") or 0),
-                    "warranty_end": str(it.get("warranty_end") or ""),
-                    "notes": str(it.get("notes") or ""),
-                    **it_st_meta,
-                })
+                if hasattr(self, "cb_pf_prod"):
+                    self.cb_pf_prod.blockSignals(True)
+                    self.cb_pf_prod.setCurrentIndex(0 if self.cb_pf_prod.count() else -1)
+                    self.cb_pf_prod.blockSignals(False)
+                    self._on_pf_prod_changed(select_first=False)
+                if hasattr(self, "ed_pf_serial"):
+                    self.ed_pf_serial.clear()
+                if hasattr(self, "ed_pf_specs"):
+                    self.ed_pf_specs.clear()
+                if hasattr(self, "btn_pf_colors"):
+                    self._populate_color_checklist(self.btn_pf_colors, [], selected=[])
+                if hasattr(self, "ed_pf_war_company"):
+                    self.ed_pf_war_company.clear()
+                if hasattr(self, "cb_pf_war_months"):
+                    self.cb_pf_war_months.setCurrentIndex(0)
+            self._editing_pf_cart_idx = (
+                (next((i for i, ci in enumerate(self._pf_cart_items) if ci.get("item_kind") == "product"), 0) if first_prod is not None else 0)
+                if len(self._pf_cart_items) > 1
+                else None
+            )
+        finally:
+            self._cart_loading["pf"] = False
+            self._set_cart_dirty_state("pf", False)
         self._refresh_pf_cart_ui()
         self._update_proforma_action_buttons(detail)
 
@@ -10026,10 +10832,15 @@ class MainWindow(QMainWindow):
             if str(it.get("item_kind") or "product") != "service"
         ) and not self._require_license_feature("price_edit"):
             return
-        hdr_extra = self.pr_pf_extra.get_value() if hasattr(self, "pr_pf_extra") else 0
-        if hdr_extra > 0 and not self._require_license_feature("incidental_costs"):
+        hdr_extra_pf_chk, _, is_inv_wide_pf_chk = self._resolve_form_extra_cost("pf", list(getattr(self, "_pf_cart_items", []) or []))
+        hdr_extra = 0 if is_inv_wide_pf_chk else (self.pr_pf_extra.get_value() if hasattr(self, "pr_pf_extra") else 0)
+        if (hdr_extra_pf_chk > 0 or hdr_extra > 0 or any(int(it.get("item_extra_cost") or 0) > 0 for it in items)) and not self._require_license_feature("incidental_costs"):
             return
-        pkwargs = self._collect_proforma_payment_kwargs(self.dt_pf_date.get_date() or self.get_today_date_str())
+        try:
+            pkwargs = self._collect_proforma_payment_kwargs(self.dt_pf_date.get_date() or self.get_today_date_str())
+        except PermissionError as exc:
+            QMessageBox.warning(self, "محدودیت لایسنس", str(exc))
+            return
         if (
             pkwargs.get("payment_type") == "check"
             or any(str(it.get("payment_type") or "") == "check" for it in items)
@@ -10150,15 +10961,28 @@ class MainWindow(QMainWindow):
             else f"آیا از حذف {len(ids)} پیش‌فاکتور انتخاب‌شده اطمینان دارید؟"
         )
         if _ask_yes_no(self, "حذف پیش‌فاکتور", prompt) is True:
-            self.db.delete_proformas_batch(ids)
+            try:
+                self.db.delete_proformas_batch(ids)
+            except Exception as exc:
+                QMessageBox.critical(self, "خطا در حذف پیش‌فاکتور", str(exc))
+                return
             self._reset_proforma_after_submit()
             self.refresh_all_data()
 
     def _refresh_proformas_table(self):
         if not hasattr(self, "tbl_proformas"):
             return
+        if getattr(self, "active_employee", None):
+            grants = self._permission_grants()
+            if not ({"proforma.view", "reports.view"}.intersection(grants)):
+                self._populate_table_safely(self.tbl_proformas, [])
+                return
         st_fa = {"open": "باز", "converted": "تبدیل‌شده", "cancelled": "لغو شده"}
-        rows = self.db.list_proforma_invoices(visible_employee_ids=self._visible_employee_ids())
+        try:
+            rows = self.db.list_proforma_invoices(visible_employee_ids=self._visible_employee_ids())
+        except PermissionError:
+            self._populate_table_safely(self.tbl_proformas, [])
+            return
         data = []
         for r in rows:
             rel_inv = " / ".join(v for v in (r.get("converted_sale_invoice") or "", r.get("converted_service_invoice") or "") if v) or "-"
@@ -10214,6 +11038,7 @@ class MainWindow(QMainWindow):
         self.cb_srv_seller = SearchableComboBox()
         self.cb_srv_seller.setEditable(False)
         self._selected_srv_customer_id = None
+        self._loaded_srv_snapshot = None
         self.cb_srv_customer = SearchableComboBox()
         self.cb_srv_customer.setLayoutDirection(Qt.RightToLeft)
         self.cb_srv_customer.view().setLayoutDirection(Qt.RightToLeft)
@@ -10223,68 +11048,44 @@ class MainWindow(QMainWindow):
         self.ed_srv_cust = self.cb_srv_customer.lineEdit()
         self.ed_srv_phone = SmartLineEdit("")
         self.ed_srv_phone.setPlaceholderText("شماره تماس مشتری (اختیاری)...")
+        self.cb_srv_qty = QuantitySelector(max_qty=300)
+        self.cb_srv_qty.setToolTip("تعداد انجام خدمت (ضرب در هزینه واحد خدمت می‌شود).")
+        self.cb_srv_qty.qtyChanged.connect(self._on_srv_qty_changed)
         self.pr_srv_fee = PriceInput(self.db)
-        self.pr_srv_fee.setReadOnly(True)
-        self.pr_srv_fee.setToolTip("این مبلغ از فهرست خدمات خوانده می‌شود. برای اعمال تخفیف یا تشدید، «مبلغ دریافتی» را تغییر دهید.")
-        self.pr_srv_side = PriceInput(self.db)
+        self._srv_ref_tariff = 0
+        self.pr_srv_fee.setToolTip("هزینه واحد خدمت؛ تعرفه مرجع از فهرست خدمات بارگذاری می‌شود و تغییر آن کنترل تخفیف/تشدید را فعال می‌کند.")
+        self.srv_fee_wrap, self.vc_srv_fee = self._wrap_price_with_variance(
+            self.pr_srv_fee, context=pricing_domain.CONTEXT_CUSTOMER, scope="unit"
+        )
+        self.pr_srv_fee.valueChanged.connect(self._recalc_srv_live_summary)
         self.pr_srv_extra = PriceInput(self.db)
-        self.pr_srv_extra.setToolTip("هزینه جانبی در سطح کل فاکتور خدمات (روی خدمات تکرار نمی‌شود).")
+        self.pr_srv_extra.setToolTip("هزینه جانبی / مصرفی خدمت (یک فیلد یکپارچه بدون تکرار).")
         self.srv_extra_wrap, self.cb_srv_extra_mode = self._build_extra_cost_control(
             self.pr_srv_extra, self._refresh_srv_cart_ui
         )
+        self.lbl_srv_extra_hint = QLabel("")
+        self.lbl_srv_extra_hint.setStyleSheet("font-size: 11px; color: #b45309;")
+        self.lbl_srv_extra_hint.setWordWrap(True)
+        self.lbl_srv_extra_hint.setVisible(False)
+        sv_ext_outer = QWidget()
+        sv_ext_v = QVBoxLayout(sv_ext_outer)
+        sv_ext_v.setContentsMargins(0, 0, 0, 0)
+        sv_ext_v.setSpacing(2)
+        sv_ext_v.addWidget(self.srv_extra_wrap)
+        sv_ext_v.addWidget(self.lbl_srv_extra_hint)
+        self._srv_extra_outer = sv_ext_outer
         self.pr_srv_extra.valueChanged.connect(self._recalc_srv_live_summary)
         self.cb_srv_status = QComboBox()
-        self.cb_srv_status.addItems(["تسویه‌شده", "تسویه جزئی", "تسویه‌نشده"])
+        self.cb_srv_status.addItems(list(settlement_domain.QUICK_SETTLEMENT_OPTIONS))
         self.cb_srv_status.currentTextChanged.connect(self._on_srv_status_changed)
-        self.cb_srv_subtype = QComboBox()
-        self.cb_srv_subtype.addItems(["تسویه نقدی", "تسویه چکی", "تسویه اقساطی"])
-        self.cb_srv_subtype.currentTextChanged.connect(self._on_srv_subtype_changed)
-        self.srv_check_panel = QWidget()
-        srv_chk_l = QHBoxLayout(self.srv_check_panel)
-        srv_chk_l.setContentsMargins(0, 2, 0, 2)
-        srv_chk_l.setSpacing(6)
-        self.dt_srv_chk_due = JalaliDateEdit(default_today=True)
-        self.cb_srv_chk_status = QComboBox()
-        for lbl_st, code_st in (("در انتظار وصول", "pending"), ("وصول شده", "cleared"), ("برگشتی", "bounced")):
-            self.cb_srv_chk_status.addItem(lbl_st, code_st)
-        srv_chk_l.addWidget(QLabel("سررسید چک:"))
-        srv_chk_l.addWidget(self.dt_srv_chk_due)
-        srv_chk_l.addWidget(QLabel("وضعیت چک:"))
-        srv_chk_l.addWidget(self.cb_srv_chk_status)
-        srv_chk_l.addStretch(1)
-        self.srv_check_panel.setVisible(False)
-
-        self.srv_inst_plan_box = QWidget()
-        svi_l = QHBoxLayout(self.srv_inst_plan_box)
-        svi_l.setContentsMargins(0, 2, 0, 2)
-        svi_l.setSpacing(8)
-        self.sp_srv_inst_count = QSpinBox()
-        self.sp_srv_inst_count.setRange(1, 60)
-        self.sp_srv_inst_count.setValue(4)
-        self.sp_srv_inst_count.valueChanged.connect(self._update_srv_installment_preview)
-        self.sp_srv_inst_interval = QSpinBox()
-        self.sp_srv_inst_interval.setRange(1, 365)
-        self.sp_srv_inst_interval.setValue(30)
-        self.sp_srv_inst_interval.valueChanged.connect(self._update_srv_installment_preview)
-        self.dt_srv_inst_start = JalaliDateEdit(default_today=True)
-        self.dt_srv_inst_start.dateChanged.connect(self._update_srv_installment_preview)
-        self.chk_srv_inst_first_paid = QCheckBox("قسط اول هنگام ثبت پرداخت شد")
-        self.chk_srv_inst_first_paid.setChecked(True)
-        self.chk_srv_inst_first_paid.toggled.connect(self._update_srv_installment_preview)
-        self.lbl_srv_inst_preview = QLabel("")
-        self.lbl_srv_inst_preview.setObjectName("settingsHint")
-        svi_l.addWidget(QLabel("تعداد اقساط:"))
-        svi_l.addWidget(self.sp_srv_inst_count)
-        svi_l.addWidget(QLabel("فاصله (روز):"))
-        svi_l.addWidget(self.sp_srv_inst_interval)
-        svi_l.addWidget(QLabel("سررسید قسط اول:"))
-        svi_l.addWidget(self.dt_srv_inst_start)
-        svi_l.addWidget(self.chk_srv_inst_first_paid)
-        svi_l.addWidget(self.lbl_srv_inst_preview, 1)
-        self.srv_inst_plan_box.setVisible(False)
+        self.lbl_srv_settlement_badge = QLabel("")
+        self.lbl_srv_settlement_badge.setAlignment(Qt.AlignCenter)
 
         self.pr_srv_paid = PriceInput(self.db)
-        self.pr_srv_paid.valueChanged.connect(self._update_srv_installment_preview)
+        self.srv_paid_wrap, self.vc_srv_paid = self._wrap_price_with_variance(
+            self.pr_srv_paid, context=pricing_domain.CONTEXT_CUSTOMER, scope="total", is_settlement_field=True
+        )
+        self.pr_srv_paid.valueChanged.connect(self._recalc_srv_live_summary)
         self.ed_srv_desc = SmartLineEdit("توضیحات خدمات انجام شده...")
 
         self._srv_cart_items = []
@@ -10293,7 +11094,7 @@ class MainWindow(QMainWindow):
         sv_c_l = QVBoxLayout(self.srv_cart_box)
         sv_c_l.setContentsMargins(8, 12, 8, 6)
         sv_c_l.setSpacing(4)
-        self.tbl_srv_cart = self._create_table(["ردیف", "خدمت", "هزینه خدمت", "هزینه مصرفی", "هزینه جانبی", "جمع کل (تومان)", "شرح"])
+        self.tbl_srv_cart = self._create_table(["ردیف", "خدمت", "تعداد", "هزینه واحد", "جمع خدمت", "هزینه جانبی", "جمع کل (تومان)", "شرح"])
         self.tbl_srv_cart.setMinimumHeight(210)
         self.tbl_srv_cart.setMaximumHeight(285)
         self.tbl_srv_cart.itemSelectionChanged.connect(self._on_srv_cart_row_selected)
@@ -10316,16 +11117,24 @@ class MainWindow(QMainWindow):
         sv_c_foot.addWidget(self.btn_sv_cart_cancel)
         sv_c_foot.addWidget(btn_sv_cart_del)
         sv_c_l.addLayout(sv_c_foot)
+        self._init_invoice_extra_bar("srv", self.srv_cart_box, self._refresh_srv_cart_ui)
         self.srv_cart_box.setVisible(False)
 
-        self.lbl_srv_diff_summary = QLabel("تخفیف (-) / تشدید (+): 0 تومان | سود خالص: 0 تومان")
+        self.lbl_srv_snapshot = QLabel("")
+        self.lbl_srv_snapshot.setWordWrap(True)
+        self.lbl_srv_snapshot.setStyleSheet(
+            "font-size: 11px; font-weight: bold; color: #b45309; "
+            "background: rgba(245, 158, 11, 0.12); border: 1px solid #f59e0b; "
+            "border-radius: 6px; padding: 5px 8px;"
+        )
+        self.lbl_srv_snapshot.setVisible(False)
+        self.lbl_srv_diff_summary = QLabel("تخفیف: 0 تومان | تشدید: 0 تومان | سود خالص: 0 تومان")
         self.lbl_srv_diff_summary.setObjectName("saleSummary")
 
-        self.pr_srv_paid.valueChanged.connect(self._recalc_srv_live_summary)
-        self.pr_srv_side.valueChanged.connect(self._recalc_srv_live_summary)
         for _sig in (
+            self.cb_srv_qty.qtyChanged,
             self.pr_srv_fee.valueChanged,
-            self.pr_srv_side.valueChanged,
+            self.pr_srv_extra.valueChanged,
             self.pr_srv_paid.valueChanged,
             self.cb_srv_select.currentIndexChanged,
             self.ed_srv_desc.textChanged,
@@ -10337,12 +11146,13 @@ class MainWindow(QMainWindow):
         srv_st_h.setContentsMargins(0, 0, 0, 0)
         srv_st_h.setSpacing(6)
         srv_st_h.addWidget(self.cb_srv_status, 1)
-        srv_st_h.addWidget(self.cb_srv_subtype, 1)
-        self.btn_srv_settlement_dlg = QPushButton("💳 جزئیات")
+        self.btn_srv_settlement_dlg = QPushButton("جزئیات")
         self.btn_srv_settlement_dlg.setObjectName("btnSecondary")
-        self.btn_srv_settlement_dlg.setToolTip("باز کردن پنجره تنظیم تسویه، چک‌ها، اقساط و پرداخت ترکیبی")
+        self.btn_srv_settlement_dlg.setToolTip("باز کردن پنجره تنظیم جزئیات تسویه، چک‌ها، اقساط و پرداخت ترکیبی")
         self.btn_srv_settlement_dlg.clicked.connect(lambda: self._open_settlement_dialog("srv"))
         srv_st_h.addWidget(self.btn_srv_settlement_dlg)
+        srv_st_h.addWidget(self.lbl_srv_settlement_badge, 1)
+        self._sync_quick_settlement_badge("srv")
 
         grid_rec.addWidget(QLabel("شناسه فاکتور خدمت:"), 0, 0)
         grid_rec.addWidget(self.ed_srv_inv, 0, 1)
@@ -10351,27 +11161,36 @@ class MainWindow(QMainWindow):
         grid_rec.addWidget(QLabel("مسئول خدمت:"), 0, 4)
         grid_rec.addWidget(self.cb_srv_seller, 0, 5)
 
-        grid_rec.addWidget(QLabel("نام مشتری:"), 1, 0)
-        grid_rec.addWidget(self.cb_srv_customer, 1, 1)
-        grid_rec.addWidget(QLabel("شماره تماس مشتری:"), 1, 2)
-        grid_rec.addWidget(self.ed_srv_phone, 1, 3)
-        grid_rec.addWidget(QLabel("هزینه خدمت (تومان):"), 1, 4)
-        grid_rec.addWidget(self.pr_srv_fee, 1, 5)
+        grid_rec.addWidget(QLabel("تعداد:"), 1, 0)
+        grid_rec.addWidget(self.cb_srv_qty, 1, 1)
+        grid_rec.addWidget(QLabel("نام مشتری:"), 1, 2)
+        grid_rec.addWidget(self.cb_srv_customer, 1, 3)
+        grid_rec.addWidget(QLabel("شماره تماس مشتری:"), 1, 4)
+        grid_rec.addWidget(self.ed_srv_phone, 1, 5)
 
-        grid_rec.addWidget(QLabel("هزینه‌های مصرفی خدمت:"), 2, 0)
-        grid_rec.addWidget(self.pr_srv_side, 2, 1)
-        grid_rec.addWidget(QLabel("وضعیت تسویه:"), 2, 2)
-        grid_rec.addWidget(srv_st_wrap, 2, 3)
-        grid_rec.addWidget(QLabel("مبلغ دریافتی / پیش‌پرداخت:"), 2, 4)
-        grid_rec.addWidget(self.pr_srv_paid, 2, 5)
+        grid_rec.addWidget(QLabel("هزینه واحد خدمت (تومان):"), 2, 0)
+        grid_rec.addWidget(self.srv_fee_wrap, 2, 1)
+        grid_rec.addWidget(QLabel("هزینه جانبی / مصرفی خدمت:"), 2, 2)
+        grid_rec.addWidget(self._srv_extra_outer, 2, 3)
+        grid_rec.addWidget(QLabel("وضعیت تسویه:"), 2, 4)
+        grid_rec.addWidget(srv_st_wrap, 2, 5)
 
-        grid_rec.addWidget(QLabel("هزینه جانبی فاکتور (تومان):"), 3, 0)
-        grid_rec.addWidget(self.srv_extra_wrap, 3, 1)
+        grid_rec.addWidget(QLabel("مبلغ دریافتی / پیش‌پرداخت:"), 3, 0)
+        grid_rec.addWidget(self.srv_paid_wrap, 3, 1)
         grid_rec.addWidget(QLabel("شرح خدمات:"), 3, 2)
         grid_rec.addWidget(self.ed_srv_desc, 3, 3, 1, 3)
-        grid_rec.addWidget(self.srv_check_panel, 4, 0, 1, 6)
-        grid_rec.addWidget(self.srv_inst_plan_box, 5, 0, 1, 6)
-        grid_rec.addWidget(self.lbl_srv_diff_summary, 6, 0, 1, 6)
+        grid_rec.addWidget(self.lbl_srv_snapshot, 4, 0, 1, 6)
+        grid_rec.addWidget(self.lbl_srv_diff_summary, 5, 0, 1, 6)
+        QWidget.setTabOrder(self.ed_srv_inv, self.cb_srv_select)
+        QWidget.setTabOrder(self.cb_srv_select, self.cb_srv_seller)
+        QWidget.setTabOrder(self.cb_srv_seller, self.cb_srv_qty)
+        QWidget.setTabOrder(self.cb_srv_qty, self.cb_srv_customer)
+        QWidget.setTabOrder(self.cb_srv_customer, self.ed_srv_phone)
+        QWidget.setTabOrder(self.ed_srv_phone, self.pr_srv_fee)
+        QWidget.setTabOrder(self.pr_srv_fee, self.pr_srv_extra)
+        QWidget.setTabOrder(self.pr_srv_extra, self.cb_srv_status)
+        QWidget.setTabOrder(self.cb_srv_status, self.pr_srv_paid)
+        QWidget.setTabOrder(self.pr_srv_paid, self.ed_srv_desc)
         v_rec_page.addWidget(gb_rec)
 
         btn_rec_row = QHBoxLayout()
@@ -10427,8 +11246,10 @@ class MainWindow(QMainWindow):
                 "نام خدمت",
                 "مسئول خدمت",
                 "مشتری",
+                "تعداد",
                 "هزینه خدمت (تومان)",
-                "تخفیف (-) / تشدید (+)",
+                "تخفیف (تومان)",
+                "تشدید (تومان)",
                 "هزینه‌های جانبی (تومان)",
                 "سود خالص خدمت (تومان)",
                 "مبلغ دریافتی",
@@ -10458,8 +11279,9 @@ class MainWindow(QMainWindow):
         grid_cat.setContentsMargins(12, 16, 12, 10)
         grid_cat.setHorizontalSpacing(10)
         grid_cat.setVerticalSpacing(7)
-        for col in (1, 3, 5):
+        for col in (1, 3):
             grid_cat.setColumnStretch(col, 1)
+        grid_cat.setColumnStretch(5, 2)
 
         self.cb_srv_type = QComboBox()
         self.cb_srv_type.addItems(self.catalog_config.get("service_types") or [])
@@ -10477,10 +11299,14 @@ class MainWindow(QMainWindow):
         grid_cat.addWidget(self.ed_srv_code, 0, 3)
         grid_cat.addWidget(QLabel("عنوان خدمت:"), 0, 4)
         grid_cat.addWidget(self.ed_srv_name, 0, 5)
-        grid_cat.addWidget(QLabel("هزینه خدمت (تومان):"), 1, 0)
-        grid_cat.addWidget(self.pr_srv_def_fee, 1, 1, 1, 2)
-        grid_cat.addWidget(QLabel("هزینه جانبی پیش‌فرض:"), 1, 3)
-        grid_cat.addWidget(self.pr_srv_def_side, 1, 4, 1, 2)
+        cat_price_row = QHBoxLayout()
+        cat_price_row.setContentsMargins(0, 0, 0, 0)
+        cat_price_row.setSpacing(12)
+        cat_price_row.addWidget(QLabel("هزینه خدمت (تومان):"))
+        cat_price_row.addWidget(self.pr_srv_def_fee, 1)
+        cat_price_row.addWidget(QLabel("هزینه جانبی پیش‌فرض:"))
+        cat_price_row.addWidget(self.pr_srv_def_side, 1)
+        grid_cat.addLayout(cat_price_row, 1, 0, 1, 6)
         v_cat_page.addWidget(gb_cat)
 
         cat_btns = QHBoxLayout()
@@ -10539,15 +11365,24 @@ class MainWindow(QMainWindow):
                 self.ed_srv_phone.setText(str(data.get("phone") or ""))
 
     def _clear_service_rec_form(self):
+        was_editing = bool(getattr(self, "selected_srv_rec_id", None) or getattr(self, "_editing_service_invoice_number", None))
         self.selected_srv_rec_id = None
         self._selected_srv_rec_row_version = None
         self._editing_service_invoice_number = None
         self._selected_srv_invoice_version = None
         self._selected_srv_customer_id = None
+        self._loaded_srv_snapshot = None
+        if hasattr(self, "lbl_srv_snapshot"):
+            self.lbl_srv_snapshot.clear()
+            self.lbl_srv_snapshot.setVisible(False)
         if hasattr(self, "ed_srv_inv"):
             self._set_generated_code_placeholder(self.ed_srv_inv, "service_records", "invoice_number", "SINV-")
         self.cb_srv_select.setCurrentIndex(-1)
         self.cb_srv_select.clearEditText()
+        if hasattr(self, "cb_srv_qty"):
+            self.cb_srv_qty.blockSignals(True)
+            self.cb_srv_qty.setCurrentText("1")
+            self.cb_srv_qty.blockSignals(False)
         self.cb_srv_seller.setCurrentIndex(-1)
         self.cb_srv_seller.clearEditText()
         self._select_default_operator(self.cb_srv_seller)
@@ -10561,21 +11396,10 @@ class MainWindow(QMainWindow):
         if hasattr(self, "ed_srv_phone"):
             self.ed_srv_phone.clear()
         self.ed_srv_desc.clear()
+        if hasattr(self, "_settlement_dialog_meta"):
+            self._settlement_dialog_meta.pop("srv", None)
         self.cb_srv_status.setCurrentIndex(0)
-        if hasattr(self, "cb_srv_subtype"):
-            self.cb_srv_subtype.setCurrentIndex(0)
-        if hasattr(self, "srv_check_panel"):
-            self.srv_check_panel.setVisible(False)
-        if hasattr(self, "dt_srv_chk_due"):
-            self.dt_srv_chk_due.set_date(self.get_today_date_str())
-        if hasattr(self, "srv_inst_plan_box"):
-            self.srv_inst_plan_box.setVisible(False)
-        if hasattr(self, "sp_srv_inst_count"):
-            self.sp_srv_inst_count.setValue(4)
-        if hasattr(self, "chk_srv_inst_first_paid"):
-            self.chk_srv_inst_first_paid.setChecked(True)
-        if hasattr(self, "dt_srv_inst_start"):
-            self.dt_srv_inst_start.set_date(self.get_today_date_str())
+        self._sync_quick_settlement_badge("srv")
         if hasattr(self, "pr_srv_extra"):
             self.pr_srv_extra.set_value(0)
         if hasattr(self, "cb_srv_extra_mode"):
@@ -10584,51 +11408,100 @@ class MainWindow(QMainWindow):
         self._editing_srv_cart_idx = None
         if hasattr(self, "btn_sv_cart_update"):
             self.btn_sv_cart_update.setVisible(False)
-        # REQ-01: Never wipe self._srv_cart_items inside «پاک کردن فرم»
+        if was_editing:
+            self._srv_cart_items = []
+        # REQ-01: Never wipe user-staged new _srv_cart_items inside «پاک کردن فرم»
         self._refresh_srv_cart_ui()
+        self._srv_ref_tariff = 0
         self.pr_srv_fee.set_value(0)
-        self.pr_srv_side.set_value(0)
         self.pr_srv_paid.set_value(0)
         self.tbl_services.clearSelection()
         self._recalc_srv_live_summary()
 
+    def _on_srv_qty_changed(self, *_):
+        if hasattr(self, "cb_srv_status") and not getattr(self, "_settlement_dialog_meta", {}).get("srv"):
+            if self.cb_srv_status.currentText().strip() == settlement_domain.QUICK_SETTLED:
+                self.pr_srv_paid.blockSignals(True)
+                self.pr_srv_paid.set_value(self._srv_cart_fee_total())
+                self.pr_srv_paid.blockSignals(False)
+        self._recalc_srv_live_summary()
+
     def _reset_service_after_submit(self):
         self._srv_cart_items = []
+        if hasattr(self, "chk_srv_inv_extra_scope"):
+            self.chk_srv_inv_extra_scope.setChecked(False)
+        if hasattr(self, "pr_srv_invoice_extra"):
+            self.pr_srv_invoice_extra.set_value(0)
         self._clear_service_rec_form()
 
     def _srv_cart_fee_total(self) -> int:
-        hdr_extra = self.pr_srv_extra.get_value() if hasattr(self, "pr_srv_extra") else 0
-        if getattr(self, "_srv_cart_items", None):
-            return sum(int(item["service_fee"]) for item in self._srv_cart_items) + hdr_extra
-        return self.pr_srv_fee.get_value() + hdr_extra
+        cart = list(getattr(self, "_srv_cart_items", None) or [])
+        hdr_extra, _mode, is_inv_wide = self._resolve_form_extra_cost("srv", cart)
+        if cart:
+            return sum(
+                int(item["service_fee"]) + (0 if is_inv_wide else int(item.get("item_extra_cost") or 0))
+                for item in cart
+            ) + hdr_extra
+        q_srv = self.cb_srv_qty.get_qty() if hasattr(self, "cb_srv_qty") else 1
+        return (self.pr_srv_fee.get_value() * q_srv) + hdr_extra
 
-    def _srv_cart_side_total(self) -> int:
-        if getattr(self, "_srv_cart_items", None):
-            return sum(int(item["side_cost"]) for item in self._srv_cart_items)
-        return self.pr_srv_side.get_value()
+    def _srv_cart_extra_total(self) -> int:
+        cart = list(getattr(self, "_srv_cart_items", None) or [])
+        hdr_extra, _mode, is_inv_wide = self._resolve_form_extra_cost("srv", cart)
+        if cart and not is_inv_wide:
+            return sum(int(item.get("item_extra_cost") or 0) for item in cart)
+        return hdr_extra
+
+    def _set_srv_snapshot_banner(self, *, service_id, service_name: str, service_type: str, historical_tariff: int, reason: str = ""):
+        if not hasattr(self, "lbl_srv_snapshot"):
+            return
+        if not reason:
+            self.lbl_srv_snapshot.clear()
+            self.lbl_srv_snapshot.setVisible(False)
+            return
+        name_txt = str(service_name or "خدمت").strip()
+        type_txt = str(service_type or "-").strip()
+        tariff_v = int(historical_tariff or 0)
+        self.lbl_srv_snapshot.setText(
+            f"📌 اسنپ‌شات تاریخی خدمت ({reason}): {name_txt} | نوع: {type_txt} | تعرفه مرجع زمان ثبت: {tariff_v:,} تومان"
+        )
+        self.lbl_srv_snapshot.setVisible(True)
 
     def _refresh_srv_cart_ui(self):
         if not hasattr(self, "tbl_srv_cart"):
             return
-        hdr_extra = self.pr_srv_extra.get_value() if hasattr(self, "pr_srv_extra") else 0
-        mode = self.cb_srv_extra_mode.currentData() if hasattr(self, "cb_srv_extra_mode") else "proportional"
-        shares = allocate_extra_cost(hdr_extra, [int(it["service_fee"]) for it in self._srv_cart_items], mode)
+        self._sync_extra_cost_scope_ui("srv", self._srv_cart_items)
+        hdr_extra, mode, is_inv_wide = self._resolve_form_extra_cost("srv", self._srv_cart_items)
+        qtys = [max(1, int(it.get("qty") or 1)) for it in self._srv_cart_items]
+        shares = (
+            allocate_extra_cost(
+                hdr_extra,
+                [int(it["service_fee"]) for it in self._srv_cart_items],
+                mode,
+                quantities=qtys,
+            )
+            if is_inv_wide
+            else [int(it.get("item_extra_cost") or 0) for it in self._srv_cart_items]
+        )
         rows = []
         tot_fee = 0
         for idx, (item, share) in enumerate(zip(self._srv_cart_items, shares), 1):
+            q_i = max(1, int(item.get("qty") or 1))
             fee_v = int(item["service_fee"])
-            tot_fee += fee_v
+            unit_v = int(item.get("unit_service_fee") if item.get("unit_service_fee") is not None else (fee_v // q_i if q_i > 1 else fee_v))
+            tot_fee += fee_v + (0 if is_inv_wide else share)
             item["extra_cost_share"] = share
             rows.append([
                 idx,
                 item.get("service_name") or "-",
+                q_i,
+                f"{unit_v:,}",
                 f"{fee_v:,}",
-                f"{int(item['side_cost']):,}",
                 f"{share:,}",
                 f"{fee_v + share:,}",
                 item.get("description") or "-",
             ])
-        grand_tot = tot_fee + hdr_extra
+        grand_tot = tot_fee + (hdr_extra if is_inv_wide else 0)
         self._editing_srv_cart_idx = self._populate_table_preserving_cart_selection(
             self.tbl_srv_cart,
             rows,
@@ -10637,15 +11510,16 @@ class MainWindow(QMainWindow):
             getattr(self, "btn_sv_cart_cancel", None),
             dirty=getattr(self, "_cart_dirty", {}).get("srv", False),
         )
+        disp_extra = hdr_extra if is_inv_wide else sum(shares)
         self.lbl_srv_cart_total.setText(
-            f"تعداد خدمات: {len(rows)} | هزینه جانبی فاکتور: {hdr_extra:,} ت | جمع کل فاکتور: {grand_tot:,} تومان"
+            f"تعداد خدمات: {len(rows)} | هزینه جانبی: {disp_extra:,} ت | جمع کل فاکتور: {grand_tot:,} تومان"
         )
         in_popup = isinstance(self.srv_cart_box.parentWidget(), QDialog)
         self.srv_cart_box.setVisible(bool(rows) and in_popup)
         if hasattr(self, "btn_srv_cart_popup"):
             self.btn_srv_cart_popup.setText(f"📋 اقلام فاکتور ({len(rows)} قلم — {grand_tot:,} ت)")
             self.btn_srv_cart_popup.setVisible(bool(rows))
-        self._on_srv_status_changed(self.cb_srv_status.currentText())
+        self._recalc_srv_live_summary()
 
     def _on_srv_cart_row_selected(self):
         if self._guard_cart_selection_switch("srv", self.tbl_srv_cart, getattr(self, "_editing_srv_cart_idx", None)):
@@ -10662,22 +11536,64 @@ class MainWindow(QMainWindow):
             self._cart_loading = {}
         self._cart_loading["srv"] = True
         try:
-            s_name = str(it.get("service_name") or "")
             s_idx = -1
+            catalog_match = None
             if it.get("service_id") is not None:
                 for i in range(self.cb_srv_select.count()):
                     cd = self.cb_srv_select.itemData(i)
-                    if isinstance(cd, dict) and int(cd.get("id", -1)) == int(it["service_id"]):
+                    if isinstance(cd, dict) and cd.get("id") is not None and int(cd["id"]) == int(it["service_id"]):
                         s_idx = i
+                        catalog_match = cd
                         break
-            if s_idx < 0 and s_name:
-                s_idx = self.cb_srv_select.findText(s_name)
-            if s_idx >= 0:
-                self.cb_srv_select.blockSignals(True)
-                self.cb_srv_select.setCurrentIndex(s_idx)
-                self.cb_srv_select.blockSignals(False)
-            self.pr_srv_fee.set_value(int(it.get("service_fee") or 0))
-            self.pr_srv_side.set_value(int(it.get("side_cost") or 0))
+            self.cb_srv_select.blockSignals(True)
+            self.cb_srv_select.setCurrentIndex(s_idx)
+            if s_idx < 0:
+                self.cb_srv_select.clearEditText()
+            self.cb_srv_select.blockSignals(False)
+
+            q_i = max(1, int(it.get("qty") or 1))
+            if hasattr(self, "cb_srv_qty"):
+                self.cb_srv_qty.blockSignals(True)
+                self.cb_srv_qty.setCurrentText(str(q_i))
+                self.cb_srv_qty.blockSignals(False)
+            unit_v = int(it.get("unit_service_fee") if it.get("unit_service_fee") is not None else (int(it.get("service_fee") or 0) // q_i))
+            hist_t = int(it.get("historical_tariff") or unit_v or 0)
+            self._srv_ref_tariff = hist_t
+            if s_idx < 0:
+                self._loaded_srv_snapshot = {
+                    "service_id": it.get("service_id"),
+                    "service_type": str(it.get("service_type") or ""),
+                    "service_name": str(it.get("service_name") or ""),
+                    "historical_tariff": hist_t,
+                }
+                self._set_srv_snapshot_banner(
+                    service_id=it.get("service_id"),
+                    service_name=self._loaded_srv_snapshot["service_name"],
+                    service_type=self._loaded_srv_snapshot["service_type"],
+                    historical_tariff=hist_t,
+                    reason="حذف‌شده از کاتالوگ",
+                )
+            elif catalog_match and (str(catalog_match.get("name") or "") != str(it.get("service_name") or "") or int(catalog_match.get("default_fee") or 0) != hist_t):
+                self._loaded_srv_snapshot = {
+                    "service_id": it.get("service_id"),
+                    "service_type": str(it.get("service_type") or ""),
+                    "service_name": str(it.get("service_name") or ""),
+                    "historical_tariff": hist_t,
+                }
+                self._set_srv_snapshot_banner(
+                    service_id=it.get("service_id"),
+                    service_name=str(it.get("service_name") or ""),
+                    service_type=str(it.get("service_type") or ""),
+                    historical_tariff=hist_t,
+                    reason="تغییرنام/تعرفه در کاتالوگ",
+                )
+            else:
+                self._loaded_srv_snapshot = None
+                self._set_srv_snapshot_banner(service_id=it.get("service_id"), service_name="", service_type="", historical_tariff=0, reason="")
+
+            self.pr_srv_fee.set_value(unit_v)
+            if hasattr(self, "pr_srv_extra") and self.pr_srv_extra.isEnabled():
+                self.pr_srv_extra.set_value(int(it.get("item_extra_cost") or it.get("extra_cost_share") or 0))
             self.ed_srv_desc.setText(str(it.get("description") or ""))
         finally:
             self._cart_loading["srv"] = False
@@ -10689,13 +11605,37 @@ class MainWindow(QMainWindow):
             return
         d = self.cb_srv_select.currentData()
         cur = self._srv_cart_items[idx]
+        q_i = self.cb_srv_qty.get_qty() if hasattr(self, "cb_srv_qty") else max(1, int(cur.get("qty") or 1))
+        unit_fee = self.pr_srv_fee.get_value()
+        snap = getattr(self, "_loaded_srv_snapshot", None) or {}
+        if (
+            isinstance(d, dict)
+            and d.get("id") is not None
+            and not (snap and snap.get("service_id") is not None and int(d["id"]) == int(snap["service_id"]))
+        ):
+            sid = int(d["id"])
+            stype = str(d.get("service_type") or "")
+            sname = str(d.get("name") or "")
+            hist_t = int(d.get("default_fee") or self._srv_ref_tariff or unit_fee or 0)
+        else:
+            sid = cur.get("service_id") if cur.get("service_id") is not None else snap.get("service_id")
+            stype = str(cur.get("service_type") or snap.get("service_type") or "خدمات عمومی")
+            sname = str(cur.get("service_name") or snap.get("service_name") or "خدمت")
+            hist_t = int(cur.get("historical_tariff") or snap.get("historical_tariff") or self._srv_ref_tariff or unit_fee or 0)
         self._srv_cart_items[idx] = {
             **cur,
-            "service_id": int(d["id"]) if isinstance(d, dict) and d.get("id") else cur.get("service_id"),
-            "service_type": str(d.get("service_type") or "") if isinstance(d, dict) else str(cur.get("service_type") or "خدمات عمومی"),
-            "service_name": str(d.get("name") or "") if isinstance(d, dict) else (self.cb_srv_select.currentText().strip() or cur.get("service_name") or "خدمت"),
-            "service_fee": self.pr_srv_fee.get_value(),
-            "side_cost": self.pr_srv_side.get_value(),
+            "service_id": sid,
+            "service_type": stype,
+            "service_name": sname,
+            "historical_tariff": hist_t,
+            "qty": q_i,
+            "unit_service_fee": unit_fee,
+            "service_fee": unit_fee * q_i,
+            "variance_choice": self.vc_srv_fee.current_choice() if hasattr(self, "vc_srv_fee") else "",
+            "item_extra_cost": (
+                0 if (hasattr(self, "chk_srv_inv_extra_scope") and self.chk_srv_inv_extra_scope.isChecked())
+                else self.pr_srv_extra.get_value()
+            ),
             "description": self.ed_srv_desc.text().strip(),
         }
         self._editing_srv_cart_idx = None
@@ -10705,8 +11645,8 @@ class MainWindow(QMainWindow):
         if inv_no and self._srv_cart_items:
             try:
                 self._update_selected_service_record()
-            except Exception:
-                pass
+            except Exception as exc:
+                QMessageBox.critical(self, "خطا در ویرایش ردیف خدمت", str(exc))
 
     def _stage_srv_item(self):
         if not self._require_license_feature("multi_item_invoices"):
@@ -10715,18 +11655,35 @@ class MainWindow(QMainWindow):
         if not d:
             QMessageBox.warning(self, "خطا", "ابتدا یک خدمت از لیست انتخاب کنید.")
             return
+        q_i = self.cb_srv_qty.get_qty() if hasattr(self, "cb_srv_qty") else 1
+        unit_fee = self.pr_srv_fee.get_value()
         self._srv_cart_items.append({
             "service_id": int(d["id"]),
             "service_type": str(d.get("service_type") or ""),
             "service_name": str(d.get("name") or ""),
-            "service_fee": self.pr_srv_fee.get_value(),
-            "side_cost": self.pr_srv_side.get_value(),
+            "historical_tariff": int(d.get("default_fee") or getattr(self, "_srv_ref_tariff", 0) or unit_fee or 0),
+            "qty": q_i,
+            "unit_service_fee": unit_fee,
+            "service_fee": unit_fee * q_i,
+            "variance_choice": self.vc_srv_fee.current_choice() if hasattr(self, "vc_srv_fee") else "",
+            "item_extra_cost": (
+                0 if (hasattr(self, "chk_srv_inv_extra_scope") and self.chk_srv_inv_extra_scope.isChecked())
+                else self.pr_srv_extra.get_value()
+            ),
             "description": self.ed_srv_desc.text().strip(),
         })
         self.cb_srv_select.setCurrentIndex(-1)
         self.cb_srv_select.clearEditText()
+        if hasattr(self, "cb_srv_qty"):
+            self.cb_srv_qty.blockSignals(True)
+            self.cb_srv_qty.setCurrentText("1")
+            self.cb_srv_qty.blockSignals(False)
+        self._loaded_srv_snapshot = None
+        self._set_srv_snapshot_banner(service_id=None, service_name="", service_type="", historical_tariff=0, reason="")
+        self._srv_ref_tariff = 0
         self.pr_srv_fee.set_value(0)
-        self.pr_srv_side.set_value(0)
+        if not (hasattr(self, "chk_srv_inv_extra_scope") and self.chk_srv_inv_extra_scope.isChecked()):
+            self.pr_srv_extra.set_value(0)
         self.ed_srv_desc.clear()
         self._refresh_srv_cart_ui()
 
@@ -10739,50 +11696,9 @@ class MainWindow(QMainWindow):
         for r in rows:
             if 0 <= r < len(self._srv_cart_items):
                 self._srv_cart_items.pop(r)
+        self._editing_srv_cart_idx = None
+        self._set_cart_dirty_state("srv", False)
         self._refresh_srv_cart_ui()
-
-    def _update_srv_installment_preview(self, *_):
-        if (
-            not hasattr(self, "cb_srv_status")
-            or not hasattr(self, "cb_srv_subtype")
-            or self.cb_srv_status.currentText().strip().startswith("تسویه‌نشده")
-            or self.cb_srv_subtype.currentText().strip() != "تسویه اقساطی"
-        ):
-            return
-        total_bill = self._srv_cart_fee_total()
-        down = min(total_bill, self.pr_srv_paid.get_value())
-        financed = max(0, total_bill - down)
-        cnt = max(1, int(self.sp_srv_inst_count.value()))
-        base_amt, rem = divmod(financed, cnt)
-        last_amt = base_amt + rem
-        first_paid = hasattr(self, "chk_srv_inst_first_paid") and self.chk_srv_inst_first_paid.isChecked()
-        first_note = " (قسط اول پرداخت‌شده)" if first_paid and financed > 0 else ""
-        if financed <= 0:
-            self.lbl_srv_inst_preview.setText("باقی‌مانده‌ای برای تقسیط وجود ندارد.")
-        elif rem == 0:
-            self.lbl_srv_inst_preview.setText(f"مبلغ تقسیط: {financed:,} ت | {cnt} قسط × {base_amt:,} ت{first_note}")
-        else:
-            self.lbl_srv_inst_preview.setText(
-                f"مبلغ تقسیط: {financed:,} ت | {cnt - 1} قسط {base_amt:,} ت + قسط آخر {last_amt:,} ت{first_note}"
-            )
-
-    def _on_srv_subtype_changed(self, subtype_text):
-        st_clean = self.cb_srv_status.currentText().strip()
-        sub = str(subtype_text or "").strip()
-        active = not st_clean.startswith("تسویه‌نشده")
-        is_chk = active and sub == "تسویه چکی"
-        is_inst = active and sub == "تسویه اقساطی"
-        if is_inst and not self._require_license_feature("service_installments"):
-            self.cb_srv_subtype.blockSignals(True)
-            self.cb_srv_subtype.setCurrentIndex(0)
-            self.cb_srv_subtype.blockSignals(False)
-            is_inst = False
-        if hasattr(self, "srv_check_panel"):
-            self.srv_check_panel.setVisible(is_chk)
-        if hasattr(self, "srv_inst_plan_box"):
-            self.srv_inst_plan_box.setVisible(is_inst)
-        if is_inst:
-            self._update_srv_installment_preview()
 
     def _recalc_srv_live_summary(self):
         if getattr(self, "_in_srv_recalc", False):
@@ -10790,31 +11706,73 @@ class MainWindow(QMainWindow):
         self._in_srv_recalc = True
         try:
             base_fee = self._srv_cart_fee_total()
-            if hasattr(self, "cb_srv_status"):
-                st_cur = self.cb_srv_status.currentText().strip()
-                if not st_cur.startswith("تسویه‌نشده") and self.cb_srv_subtype.currentText().strip() == "تسویه اقساطی":
-                    self._update_srv_installment_preview()
-                elif st_cur.startswith("تسویه‌نشده"):
+            has_meta = bool(getattr(self, "_settlement_dialog_meta", {}).get("srv"))
+            status = self.cb_srv_status.currentText().strip() if hasattr(self, "cb_srv_status") else settlement_domain.QUICK_SETTLED
+            if hasattr(self, "cb_srv_status") and not has_meta:
+                if status == settlement_domain.QUICK_UNSETTLED:
                     self.pr_srv_paid.blockSignals(True)
                     self.pr_srv_paid.set_value(0)
                     self.pr_srv_paid.blockSignals(False)
+            self._sync_quick_settlement_badge("srv")
+            fee_u = self.pr_srv_fee.get_value() if hasattr(self, "pr_srv_fee") else 0
+            q_u = self.cb_srv_qty.get_qty() if hasattr(self, "cb_srv_qty") else 1
+            ref_tariff = getattr(self, "_srv_ref_tariff", 0)
+            if hasattr(self, "vc_srv_fee"):
+                vc_f = self.vc_srv_fee.set_comparison(fee_u, ref_tariff if ref_tariff > 0 else fee_u, qty=q_u)
+            else:
+                vc_f = None
             paid_val = self.pr_srv_paid.get_value()
-            side = self._srv_cart_side_total()
-            status = self.cb_srv_status.currentText()
-            adjustment, receivable = service_financial_breakdown(
-                base_fee, paid_val, status
-            )
-            diff_str = f"{adjustment:+,}" if adjustment else "0"
-            diff_display = "\u200e" + diff_str if diff_str.startswith(("+", "-")) else diff_str
-            net = paid_val - side
+            if hasattr(self, "vc_srv_paid"):
+                paid_ref = 0 if (status == settlement_domain.QUICK_UNSETTLED and not has_meta) else base_fee
+                vc_p = self.vc_srv_paid.set_comparison(paid_val, paid_ref)
+            else:
+                vc_p = None
+            canon_extra = self._srv_cart_extra_total()
+            if getattr(self, "_srv_cart_items", None):
+                markup_v = 0
+                disc_v = 0
+                for it in self._srv_cart_items:
+                    iq = max(1, int(it.get("qty") or 1))
+                    iu = int(it.get("unit_service_fee") if it.get("unit_service_fee") is not None else (int(it.get("service_fee") or 0) // iq))
+                    it_ref = int(it.get("historical_tariff") or iu or 0)
+                    lp_srv = pricing_domain.compute_line_pricing(
+                        it_ref,
+                        iu,
+                        iq,
+                        variance_choice=str(it.get("variance_choice") or ""),
+                        context=pricing_domain.CONTEXT_CUSTOMER,
+                    )
+                    markup_v += int(lp_srv["total_markup"])
+                    disc_v += int(lp_srv["total_discount"])
+            else:
+                markup_v = vc_f.markup_amount if vc_f else 0
+                disc_v = vc_f.discount_amount if vc_f else 0
+            if vc_p is not None and vc_p.is_control_visible:
+                markup_v += vc_p.markup_amount
+                disc_v += vc_p.discount_amount
+                credit_v = vc_p.credit_amount
+                debt_v = 0 if vc_p.discount_amount > 0 else (vc_p.debt_amount or max(0, base_fee - paid_val))
+            else:
+                credit_v = max(0, paid_val - base_fee)
+                debt_v = max(0, base_fee - paid_val)
+            net = base_fee - canon_extra
             self.lbl_srv_diff_summary.setText(
-                f"تخفیف (-) / تشدید (+): {diff_display} تومان   |   "
-                f"طلب/بدهی: {receivable:,} تومان   |   سود خالص خدمت: {net:,} تومان"
+                f"تشدید: {markup_v:,} ت | تخفیف: {disc_v:,} ت | کل فاکتور: {base_fee:,} ت | "
+                f"پرداخت شده: {paid_val:,} ت | مانده/بدهی: {debt_v:,} ت | طلب: {credit_v:,} ت | سود خالص: {net:,} ت"
             )
-            if adjustment < 0 or net < 0 or receivable > 0:
-                color = "#dc2626"
-            elif adjustment > 0 or net > 0:
-                color = "#059669"
+            dark_mode_srv = str(self.db.cfg.get("theme", "light")).strip().lower() == "dark" if getattr(self, "db", None) else False
+            if disc_v > 0 or net < 0 or debt_v > 0:
+                color = pricing_domain.get_price_debt_color_spec(
+                    pricing_domain.CATEGORY_DISCOUNT if disc_v > 0 else pricing_domain.CATEGORY_DEBT,
+                    context=pricing_domain.CONTEXT_CUSTOMER,
+                    dark_mode=dark_mode_srv,
+                )["fg"]
+            elif markup_v > 0 or net > 0:
+                color = pricing_domain.get_price_debt_color_spec(
+                    pricing_domain.CATEGORY_MARKUP,
+                    context=pricing_domain.CONTEXT_CUSTOMER,
+                    dark_mode=dark_mode_srv,
+                )["fg"]
             else:
                 color = ""
             if color:
@@ -10825,28 +11783,7 @@ class MainWindow(QMainWindow):
             self._in_srv_recalc = False
 
     def _on_srv_status_changed(self, st):
-        st_clean = str(st or "").strip()
-        is_unsettled = st_clean.startswith("تسویه‌نشده")
-        if hasattr(self, "cb_srv_subtype"):
-            self.cb_srv_subtype.setVisible(not is_unsettled)
-            if is_unsettled:
-                self.cb_srv_subtype.blockSignals(True)
-                self.cb_srv_subtype.setCurrentIndex(0)
-                self.cb_srv_subtype.blockSignals(False)
-        self._on_srv_subtype_changed(self.cb_srv_subtype.currentText() if hasattr(self, "cb_srv_subtype") else "تسویه نقدی")
-        is_inst = (not is_unsettled) and (self.cb_srv_subtype.currentText().strip() == "تسویه اقساطی")
-        tot = self._srv_cart_fee_total()
-        if is_inst:
-            if self.pr_srv_paid.get_value() >= tot:
-                self.pr_srv_paid.set_value(0)
-            if hasattr(self, "dt_srv_inst_start") and not self.dt_srv_inst_start.get_date():
-                self.dt_srv_inst_start.set_date(self.get_today_date_str())
-            self._update_srv_installment_preview()
-        elif st_clean.startswith("تسویه‌شده"):
-            self.pr_srv_paid.set_value(tot)
-        elif is_unsettled:
-            self.pr_srv_paid.set_value(0)
-        self._recalc_srv_live_summary()
+        self._on_quick_settlement_changed("srv", st)
 
     def _add_services_to_proforma(self):
         if not self._require_license_feature("proforma_invoices"):
@@ -10856,21 +11793,45 @@ class MainWindow(QMainWindow):
         cart = list(getattr(self, "_srv_cart_items", []) or [])
         if len(cart) > 1 and not self._require_license_feature("multi_item_invoices"):
             return
+        hdr_extra, hdr_extra_mode, _ = self._resolve_form_extra_cost("srv", list(getattr(self, "_srv_cart_items", []) or []))
         if not cart:
             d = self.cb_srv_select.currentData()
-            if not d:
+            snap = getattr(self, "_loaded_srv_snapshot", None) or {}
+            use_cat = (
+                isinstance(d, dict)
+                and d.get("id") is not None
+                and not (snap and snap.get("service_id") is not None and int(d["id"]) == int(snap["service_id"]))
+            )
+            if not use_cat and not snap.get("service_name"):
                 QMessageBox.warning(self, "انتخاب خدمت", "ابتدا یک خدمت یا اقلام فاکتور خدمات را وارد کنید.")
                 return
+            q_i = self.cb_srv_qty.get_qty() if hasattr(self, "cb_srv_qty") else 1
+            unit_fee = self.pr_srv_fee.get_value()
+            single_extra = self.pr_srv_extra.get_value() if hasattr(self, "pr_srv_extra") else 0
+            sid = int(d["id"]) if use_cat else snap.get("service_id")
+            stype = str(d.get("service_type") or "") if use_cat else str(snap.get("service_type") or "خدمات عمومی")
+            sname = str(d.get("name") or "") if use_cat else str(snap.get("service_name") or "خدمت")
+            hist_t = (
+                int(d.get("default_fee") or getattr(self, "_srv_ref_tariff", 0) or unit_fee or 0)
+                if use_cat
+                else int(snap.get("historical_tariff") or getattr(self, "_srv_ref_tariff", 0) or unit_fee or 0)
+            )
             cart = [{
-                "service_id": int(d["id"]),
-                "service_type": str(d.get("service_type") or ""),
-                "service_name": str(d.get("name") or ""),
-                "service_fee": self.pr_srv_fee.get_value(),
-                "side_cost": self.pr_srv_side.get_value(),
+                "service_id": sid,
+                "service_type": stype,
+                "service_name": sname,
+                "qty": q_i,
+                "unit_service_fee": unit_fee,
+                "suggested_unit_price": hist_t,
+                "historical_tariff": hist_t,
+                "service_fee": unit_fee * q_i,
+                "variance_choice": self.vc_srv_fee.current_choice() if hasattr(self, "vc_srv_fee") else "",
+                "item_extra_cost": 0 if hdr_extra_mode == "separate" else single_extra,
                 "description": self.ed_srv_desc.text().strip(),
             }]
-        hdr_extra = self.pr_srv_extra.get_value() if hasattr(self, "pr_srv_extra") else 0
-        if hdr_extra > 0 and not self._require_license_feature("incidental_costs"):
+            if hdr_extra_mode != "separate":
+                hdr_extra = 0
+        if (hdr_extra > 0 or any(int(c.get("item_extra_cost") or 0) > 0 for c in cart)) and not self._require_license_feature("incidental_costs"):
             return
         open_pfs = self.db.list_proforma_invoices(status="open", visible_employee_ids=self._visible_employee_ids())
         dlg = QDialog(self)
@@ -10907,11 +11868,7 @@ class MainWindow(QMainWindow):
                 customer_phone=self.ed_srv_phone.text().strip() if hasattr(self, "ed_srv_phone") else "",
                 seller_employee_id=self.cb_srv_seller.currentData(),
                 extra_cost_total=hdr_extra,
-                extra_cost_mode=(
-                    self.cb_srv_extra_mode.currentData()
-                    if hasattr(self, "cb_srv_extra_mode")
-                    else "proportional"
-                ),
+                extra_cost_mode=hdr_extra_mode,
                 operator_name=op,
             )
             self._reset_service_after_submit()
@@ -10926,6 +11883,10 @@ class MainWindow(QMainWindow):
 
     def _add_new_service_tariff(self):
         """Register a new tariff, explicitly handling duplicate codes and surfacing failures."""
+        if not self._require_license_feature("services"):
+            return
+        if not self._require_license_write_allowed():
+            return
         name = self.ed_srv_name.text().strip()
         if not name:
             QMessageBox.warning(self, "خطا", "عنوان خدمت را وارد کنید.")
@@ -10973,22 +11934,33 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "خطا در ثبت خدمت", str(exc))
 
     def _edit_selected_service_tariff(self):
+        if not self._require_license_feature("services"):
+            return
+        if not self._require_license_write_allowed():
+            return
         if not self.selected_srv_cat_id:
             QMessageBox.warning(self, "انتخاب خدمت", "ابتدا یک خدمت را از جدول فهرست خدمات انتخاب کنید.")
             return
-        self.db.save_service_catalog(
-            self.selected_srv_cat_id,
-            self.ed_srv_code.text().strip(),
-            self.cb_srv_type.currentText(),
-            self.ed_srv_name.text().strip(),
-            self.pr_srv_def_fee.get_value(),
-            self.pr_srv_def_side.get_value(),
-            "",
-        )
-        self.refresh_all_data()
-        QMessageBox.information(self, "ویرایش شد", "تعرفه خدمت بروزرسانی شد (سوابق قبلی تغییر نکردند).")
+        try:
+            self.db.save_service_catalog(
+                self.selected_srv_cat_id,
+                self.ed_srv_code.text().strip(),
+                self.cb_srv_type.currentText(),
+                self.ed_srv_name.text().strip(),
+                self.pr_srv_def_fee.get_value(),
+                self.pr_srv_def_side.get_value(),
+                "",
+            )
+            self.refresh_all_data()
+            QMessageBox.information(self, "ویرایش شد", "تعرفه خدمت بروزرسانی شد (سوابق قبلی تغییر نکردند).")
+        except Exception as exc:
+            QMessageBox.critical(self, "خطا در ویرایش خدمت", str(exc))
 
     def _delete_selected_service_tariff(self):
+        if not self._require_license_feature("services"):
+            return
+        if not self._require_license_write_allowed():
+            return
         if not self.selected_srv_cat_id:
             return
         try:
@@ -11019,67 +11991,51 @@ class MainWindow(QMainWindow):
         d = self.cb_srv_select.currentData()
         if not d:
             return
+        self._loaded_srv_snapshot = None
+        self._set_srv_snapshot_banner(service_id=d.get("id"), service_name="", service_type="", historical_tariff=0, reason="")
+        self._srv_ref_tariff = int(d["default_fee"])
         self.pr_srv_fee.set_value(d["default_fee"])
-        self.pr_srv_side.set_value(d["default_side_cost"])
-        if self.cb_srv_status.currentText() == "تسویه‌شده":
-            self.pr_srv_paid.set_value(d["default_fee"])
+        if hasattr(self, "pr_srv_extra") and self.pr_srv_extra.isEnabled():
+            self.pr_srv_extra.set_value(int(d.get("default_side_cost") or 0))
+        if self.cb_srv_status.currentText().strip() == settlement_domain.QUICK_SETTLED:
+            self.pr_srv_paid.set_value(self._srv_cart_fee_total())
 
     def _save_new_service_record(self):
+        if not self._require_license_feature("services"):
+            return
+        if not self._require_license_write_allowed():
+            return
         cart = list(getattr(self, "_srv_cart_items", []) or [])
         if len(cart) > 1 and not self._require_license_feature("multi_item_invoices"):
             return
+        hdr_extra, hdr_extra_mode, _ = self._resolve_form_extra_cost("srv", cart)
         if not cart:
             d = self.cb_srv_select.currentData()
             if not d:
                 QMessageBox.warning(self, "خطا", "ابتدا یک خدمت از لیست انتخاب کنید.")
                 return
+            q_i = self.cb_srv_qty.get_qty() if hasattr(self, "cb_srv_qty") else 1
+            unit_fee = self.pr_srv_fee.get_value()
             cart = [{
                 "service_id": int(d["id"]),
                 "service_type": str(d.get("service_type") or ""),
                 "service_name": str(d.get("name") or ""),
-                "service_fee": self.pr_srv_fee.get_value(),
-                "side_cost": self.pr_srv_side.get_value(),
+                "historical_tariff": int(d.get("default_fee") or getattr(self, "_srv_ref_tariff", 0) or unit_fee or 0),
+                "qty": q_i,
+                "unit_service_fee": unit_fee,
+                "service_fee": unit_fee * q_i,
+                "variance_choice": self.vc_srv_fee.current_choice() if hasattr(self, "vc_srv_fee") else "",
                 "description": self.ed_srv_desc.text().strip(),
             }]
-        hdr_extra = self.pr_srv_extra.get_value() if hasattr(self, "pr_srv_extra") else 0
-        if hdr_extra > 0 and not self._require_license_feature("incidental_costs"):
+        if (hdr_extra > 0 or any(int(it.get("item_extra_cost") or 0) > 0 for it in cart)) and not self._require_license_feature("incidental_costs"):
             return
         inv_no = self.ed_srv_inv.text().strip() if hasattr(self, "ed_srv_inv") else ""
         now_dt = self.get_now_datetime_str()
-        status_val = self.cb_srv_status.currentText().strip()
-        is_unsettled = status_val.startswith("تسویه‌نشده")
-        subtype_val = (
-            self.cb_srv_subtype.currentText().strip()
-            if (not is_unsettled) and hasattr(self, "cb_srv_subtype")
-            else ""
-        )
-        is_installment = (not is_unsettled) and (subtype_val == "تسویه اقساطی")
-        if is_installment and not self._require_license_feature("service_installments"):
+        try:
+            sp = self._collect_form_settlement_payload("srv", now_dt.split(" ", 1)[0])
+        except PermissionError as exc:
+            QMessageBox.warning(self, "محدودیت لایسنس", str(exc))
             return
-        is_chk = (not is_unsettled) and (subtype_val == "تسویه چکی")
-        if is_chk and not self._require_license_feature("checks_manage"):
-            return
-        chk_due = (
-            self.dt_srv_chk_due.get_date()
-            if is_chk and hasattr(self, "dt_srv_chk_due")
-            else ""
-        )
-        chk_status = (
-            (self.cb_srv_chk_status.currentData() or "pending")
-            if is_chk and hasattr(self, "cb_srv_chk_status")
-            else ""
-        )
-        inst_plan = (
-            {
-                "down_payment": self.pr_srv_paid.get_value(),
-                "count": int(self.sp_srv_inst_count.value()),
-                "interval_days": int(self.sp_srv_inst_interval.value()),
-                "start_due_date": self.dt_srv_inst_start.get_date() or self.get_today_date_str(),
-                "cal_type": self.get_active_calendar(),
-                "first_installment_paid": bool(hasattr(self, "chk_srv_inst_first_paid") and self.chk_srv_inst_first_paid.isChecked()),
-            }
-            if is_installment else None
-        )
         op_name = str(self.active_employee.get("name") or "") if self.active_employee else "مدیر سیستم"
         res_mode = None
         exp_ver = None
@@ -11095,19 +12051,18 @@ class MainWindow(QMainWindow):
                         customer_name=self.ed_srv_cust.text().strip(),
                         customer_phone=self.ed_srv_phone.text().strip() if hasattr(self, "ed_srv_phone") else "",
                         service_datetime=now_dt,
-                        settlement_status=status_val,
-                        settlement_subtype=subtype_val,
-                        paid_amount=self.pr_srv_paid.get_value(),
-                        payment_type=("installment" if is_installment else ("check" if is_chk else ("partial" if status_val == "تسویه جزئی" else "cash"))),
-                        check_due_date=chk_due,
-                        check_status=chk_status,
-                        installment_plan=inst_plan,
+                        settlement_status=sp["settlement_status"],
+                        settlement_subtype=sp["settlement_subtype"],
+                        paid_amount=sp["paid_amount"],
+                        payment_type=sp["payment_type"],
+                        check_due_date=sp["check_due_date"],
+                        check_status=sp["check_status"],
+                        installment_plan=sp["installment_plan"],
+                        settlement_components=sp["settlement_components"],
+                        allow_excess_credit=sp["allow_excess_credit"],
+                        settlement_adjustment=int(sp.get("settlement_adjustment") or 0),
                         extra_cost_total=hdr_extra,
-                        extra_cost_mode=(
-                            self.cb_srv_extra_mode.currentData()
-                            if hasattr(self, "cb_srv_extra_mode")
-                            else "proportional"
-                        ),
+                        extra_cost_mode=hdr_extra_mode,
                         operator_name=op_name,
                         conflict_resolution=res_mode,
                         expected_existing_version=exp_ver,
@@ -11151,128 +12106,182 @@ class MainWindow(QMainWindow):
         picked = next((it for it in inv_items if int(it["id"]) == int(self.selected_srv_rec_id)), inv_items[0])
         self._selected_srv_rec_row_version = int(picked.get("row_version") or 1)
 
-        if len(inv_items) > 1:
-            self._editing_srv_cart_idx = next(
-                (i for i, it in enumerate(inv_items) if int(it["id"]) == int(self.selected_srv_rec_id)),
-                0,
-            )
-            self._srv_cart_items = [
-                {
-                    "service_id": it.get("service_id"),
-                    "service_type": str(it.get("service_type") or ""),
-                    "service_name": str(it.get("service_name") or ""),
-                    "service_fee": int(it["service_fee"]),
-                    "side_cost": int(it.get("side_cost") or 0),
-                    "description": str(it.get("description") or ""),
-                }
-                for it in inv_items
-            ]
-        else:
-            self._srv_cart_items = []
-
-        if hasattr(self, "ed_srv_inv"):
-            self.ed_srv_inv.setText(str(detail.get("invoice_number") or ""))
-        if hasattr(self, "cb_srv_customer"):
-            self.cb_srv_customer.blockSignals(True)
-            self.ed_srv_cust.setText(str(detail.get("customer_name") or ""))
-            self.cb_srv_customer.blockSignals(False)
-        else:
-            self.ed_srv_cust.setText(str(detail.get("customer_name") or ""))
-        if hasattr(self, "ed_srv_phone"):
-            self.ed_srv_phone.setText(str(detail.get("customer_phone") or ""))
-        seller_idx = self.cb_srv_seller.findData(detail.get("seller_employee_id"))
-        self.cb_srv_seller.setCurrentIndex(seller_idx if seller_idx >= 0 else -1)
-        srv_name = str(picked.get("service_name") or "")
-        if srv_name:
-            idx = self.cb_srv_select.findText(srv_name)
-            if idx != -1:
-                self.cb_srv_select.setCurrentIndex(idx)
+        if not hasattr(self, "_cart_loading"):
+            self._cart_loading = {}
+        self._cart_loading["srv"] = True
+        try:
+            if len(inv_items) > 1:
+                self._editing_srv_cart_idx = next(
+                    (i for i, it in enumerate(inv_items) if int(it["id"]) == int(self.selected_srv_rec_id)),
+                    0,
+                )
+                self._srv_cart_items = [
+                    {
+                        "service_id": it.get("service_id"),
+                        "service_type": str(it.get("service_type") or ""),
+                        "service_name": str(it.get("service_name") or ""),
+                        "qty": max(1, int(it.get("qty") or 1)),
+                        "unit_service_fee": int(it.get("unit_service_fee") if (it.get("unit_service_fee") or 0) > 0 else (int(it["service_fee"]) // max(1, int(it.get("qty") or 1)))),
+                        "historical_tariff": int(it.get("historical_tariff") or it.get("unit_service_fee") or (int(it["service_fee"]) // max(1, int(it.get("qty") or 1)))),
+                        "service_fee": int(it["service_fee"]),
+                        "item_extra_cost": int(it.get("extra_cost_share") or it.get("side_cost") or 0),
+                        "description": str(it.get("description") or ""),
+                    }
+                    for it in inv_items
+                ]
             else:
-                self.cb_srv_select.addItem(srv_name, None)
-                self.cb_srv_select.setCurrentText(srv_name)
-        self.pr_srv_fee.set_value(int(picked.get("service_fee") or 0))
-        self.pr_srv_side.set_value(int(picked.get("side_cost") or 0))
-        if hasattr(self, "pr_srv_extra"):
-            self.pr_srv_extra.blockSignals(True)
-            self.pr_srv_extra.set_value(int(detail.get("extra_cost_total") or 0))
-            self.pr_srv_extra.blockSignals(False)
-        if hasattr(self, "cb_srv_extra_mode"):
-            idx_em = self.cb_srv_extra_mode.findData(detail.get("extra_cost_mode") or "proportional")
-            self.cb_srv_extra_mode.blockSignals(True)
-            self.cb_srv_extra_mode.setCurrentIndex(idx_em if idx_em >= 0 else 0)
-            self.cb_srv_extra_mode.setVisible(int(detail.get("extra_cost_total") or 0) > 0)
-            self.cb_srv_extra_mode.blockSignals(False)
-        st_lbl = normalize_settlement_status_label(
-            detail.get("settlement_status") or "تسویه‌شده",
-            detail.get("payment_type") or "",
-            detail.get("paid_amount") or 0,
-            detail.get("invoice_total") or 0,
-        )
-        self.cb_srv_status.blockSignals(True)
-        self.cb_srv_status.setCurrentText(st_lbl)
-        self.cb_srv_status.blockSignals(False)
-        self._on_srv_status_changed(st_lbl)
-        sub_lbl = detail.get("settlement_subtype") or (
-            "تسویه اقساطی" if detail.get("payment_type") == "installment"
-            else ("تسویه چکی" if detail.get("payment_type") == "check" else "تسویه نقدی")
-        )
-        if hasattr(self, "cb_srv_subtype"):
-            self.cb_srv_subtype.setCurrentText(sub_lbl)
-        if hasattr(self, "dt_srv_chk_due") and detail.get("check_due_date"):
-            self.dt_srv_chk_due.set_date(detail["check_due_date"])
-        if hasattr(self, "cb_srv_chk_status") and detail.get("check_status"):
-            idx_cs = self.cb_srv_chk_status.findData(detail["check_status"])
-            if idx_cs != -1:
-                self.cb_srv_chk_status.setCurrentIndex(idx_cs)
-        self.pr_srv_paid.set_value(int(detail.get("paid_amount") or 0))
-        self.ed_srv_desc.setText(str(picked.get("description") or ""))
+                self._editing_srv_cart_idx = None
+                self._srv_cart_items = []
+
+            if hasattr(self, "ed_srv_inv"):
+                self.ed_srv_inv.setText(str(detail.get("invoice_number") or ""))
+            if hasattr(self, "cb_srv_customer"):
+                self.cb_srv_customer.blockSignals(True)
+                self.ed_srv_cust.setText(str(detail.get("customer_name") or ""))
+                self.cb_srv_customer.blockSignals(False)
+            else:
+                self.ed_srv_cust.setText(str(detail.get("customer_name") or ""))
+            if hasattr(self, "ed_srv_phone"):
+                self.ed_srv_phone.setText(str(detail.get("customer_phone") or ""))
+            seller_idx = self.cb_srv_seller.findData(detail.get("seller_employee_id"))
+            self.cb_srv_seller.setCurrentIndex(seller_idx if seller_idx >= 0 else -1)
+            picked_sid = picked.get("service_id")
+            srv_idx = -1
+            cat_match = None
+            if picked_sid is not None:
+                for ci in range(self.cb_srv_select.count()):
+                    cd = self.cb_srv_select.itemData(ci)
+                    if isinstance(cd, dict) and cd.get("id") is not None and int(cd["id"]) == int(picked_sid):
+                        srv_idx = ci
+                        cat_match = cd
+                        break
+            self.cb_srv_select.blockSignals(True)
+            self.cb_srv_select.setCurrentIndex(srv_idx)
+            if srv_idx < 0:
+                self.cb_srv_select.clearEditText()
+            self.cb_srv_select.blockSignals(False)
+            pq = max(1, int(picked.get("qty") or 1))
+            if hasattr(self, "cb_srv_qty"):
+                self.cb_srv_qty.blockSignals(True)
+                self.cb_srv_qty.setCurrentText(str(pq))
+                self.cb_srv_qty.blockSignals(False)
+            p_unit_fee = int(picked.get("unit_service_fee") if (picked.get("unit_service_fee") or 0) > 0 else (int(picked.get("service_fee") or 0) // pq))
+            p_hist_t = int(picked.get("historical_tariff") or p_unit_fee or 0)
+            self._srv_ref_tariff = p_hist_t
+            if srv_idx < 0:
+                self._loaded_srv_snapshot = {
+                    "service_id": picked_sid,
+                    "service_type": str(picked.get("service_type") or ""),
+                    "service_name": str(picked.get("service_name") or ""),
+                    "historical_tariff": p_hist_t,
+                }
+                self._set_srv_snapshot_banner(
+                    service_id=picked_sid,
+                    service_name=self._loaded_srv_snapshot["service_name"],
+                    service_type=self._loaded_srv_snapshot["service_type"],
+                    historical_tariff=p_hist_t,
+                    reason="حذف‌شده از کاتالوگ",
+                )
+            elif cat_match and (str(cat_match.get("name") or "") != str(picked.get("service_name") or "") or int(cat_match.get("default_fee") or 0) != p_hist_t):
+                self._loaded_srv_snapshot = {
+                    "service_id": picked_sid,
+                    "service_type": str(picked.get("service_type") or ""),
+                    "service_name": str(picked.get("service_name") or ""),
+                    "historical_tariff": p_hist_t,
+                }
+                self._set_srv_snapshot_banner(
+                    service_id=picked_sid,
+                    service_name=str(picked.get("service_name") or ""),
+                    service_type=str(picked.get("service_type") or ""),
+                    historical_tariff=p_hist_t,
+                    reason="تغییرنام/تعرفه در کاتالوگ",
+                )
+            else:
+                self._loaded_srv_snapshot = None
+                self._set_srv_snapshot_banner(service_id=picked_sid, service_name="", service_type="", historical_tariff=0, reason="")
+            self.pr_srv_fee.set_value(p_unit_fee)
+            is_inv_wide_srv = int(detail.get("extra_cost_total") or 0) > 0 and len(inv_items) > 1
+            if hasattr(self, "chk_srv_inv_extra_scope"):
+                self.chk_srv_inv_extra_scope.blockSignals(True)
+                self.chk_srv_inv_extra_scope.setChecked(is_inv_wide_srv)
+                self.chk_srv_inv_extra_scope.blockSignals(False)
+            if hasattr(self, "pr_srv_invoice_extra"):
+                self.pr_srv_invoice_extra.blockSignals(True)
+                self.pr_srv_invoice_extra.set_value(int(detail.get("extra_cost_total") or 0) if is_inv_wide_srv else 0)
+                self.pr_srv_invoice_extra.blockSignals(False)
+            if is_inv_wide_srv and hasattr(self, "cb_srv_invoice_extra_mode"):
+                idx_siem = self.cb_srv_invoice_extra_mode.findData(detail.get("extra_cost_mode") or "proportional")
+                self.cb_srv_invoice_extra_mode.setCurrentIndex(idx_siem if idx_siem >= 0 else 0)
+            if hasattr(self, "pr_srv_extra"):
+                self.pr_srv_extra.blockSignals(True)
+                self.pr_srv_extra.set_value(0 if is_inv_wide_srv else int(detail.get("extra_cost_total") or picked.get("extra_cost_share") or picked.get("side_cost") or 0))
+                self.pr_srv_extra.blockSignals(False)
+            if hasattr(self, "cb_srv_extra_mode"):
+                idx_em = self.cb_srv_extra_mode.findData(detail.get("extra_cost_mode") or "proportional")
+                self.cb_srv_extra_mode.blockSignals(True)
+                self.cb_srv_extra_mode.setCurrentIndex(idx_em if idx_em >= 0 else 0)
+                self.cb_srv_extra_mode.setVisible((not is_inv_wide_srv) and int(detail.get("extra_cost_total") or picked.get("extra_cost_share") or picked.get("side_cost") or 0) > 0)
+                self.cb_srv_extra_mode.blockSignals(False)
+            self._apply_loaded_bundle_to_form("srv", detail)
+            self.ed_srv_desc.setText(str(picked.get("description") or ""))
+        finally:
+            self._cart_loading["srv"] = False
+            self._set_cart_dirty_state("srv", False)
         self._refresh_srv_cart_ui()
 
     def _update_selected_service_record(self):
+        if not self._require_license_feature("services"):
+            return
+        if not self._require_license_write_allowed():
+            return
         if not self.selected_srv_rec_id and not getattr(self, "_editing_service_invoice_number", None):
             return
-        hdr_extra = self.pr_srv_extra.get_value() if hasattr(self, "pr_srv_extra") else 0
-        if hdr_extra > 0 and not self._require_license_feature("incidental_costs"):
+        hdr_extra_chk_u, _, is_inv_wide_srv_u = self._resolve_form_extra_cost("srv", list(getattr(self, "_srv_cart_items", []) or []))
+        hdr_extra = 0 if is_inv_wide_srv_u else (self.pr_srv_extra.get_value() if hasattr(self, "pr_srv_extra") else 0)
+        if (hdr_extra_chk_u > 0 or hdr_extra > 0 or any(int(it.get("item_extra_cost") or 0) > 0 for it in (getattr(self, "_srv_cart_items", None) or []))) and not self._require_license_feature("incidental_costs"):
             return
         inv_no = getattr(self, "_editing_service_invoice_number", None) or (
             self.ed_srv_inv.text().strip() if hasattr(self, "ed_srv_inv") else ""
         )
-        status_val = self.cb_srv_status.currentText().strip()
-        is_unsettled = status_val.startswith("تسویه‌نشده")
-        sub_val = self.cb_srv_subtype.currentText().strip() if ((not is_unsettled) and hasattr(self, "cb_srv_subtype")) else ""
-        is_inst = (not is_unsettled) and (sub_val == "تسویه اقساطی")
-        if is_inst and not self._require_license_feature("service_installments"):
+        try:
+            sp = self._collect_form_settlement_payload("srv", self.get_today_date_str())
+        except PermissionError as exc:
+            QMessageBox.warning(self, "محدودیت لایسنس", str(exc))
             return
-        if getattr(self, "_srv_cart_items", None) or is_inst or hdr_extra > 0:
+        if getattr(self, "_srv_cart_items", None) or sp["_has_schedule"] or sp["settlement_components"] is not None or hdr_extra > 0:
             if not inv_no:
+                QMessageBox.warning(self, "شماره فاکتور", "شماره فاکتور خدمت مشخص نیست.")
                 return
-            cart = list(getattr(self, "_srv_cart_items", []) or [])
+            raw_srv_cart = list(getattr(self, "_srv_cart_items", []) or [])
+            cart = list(raw_srv_cart)
             if len(cart) > 1 and not self._require_license_feature("multi_item_invoices"):
                 return
             if not cart:
                 d = self.cb_srv_select.currentData()
+                snap = getattr(self, "_loaded_srv_snapshot", None) or {}
+                use_cat = (
+                    isinstance(d, dict)
+                    and d.get("id") is not None
+                    and not (snap and snap.get("service_id") is not None and int(d["id"]) == int(snap["service_id"]))
+                )
+                q_i = self.cb_srv_qty.get_qty() if hasattr(self, "cb_srv_qty") else 1
+                unit_fee = self.pr_srv_fee.get_value()
                 cart = [{
-                    "service_id": int(d["id"]) if isinstance(d, dict) else None,
-                    "service_type": str(d.get("service_type") or "") if isinstance(d, dict) else "خدمات عمومی",
-                    "service_name": self.cb_srv_select.currentText().strip() or "خدمت",
-                    "service_fee": self.pr_srv_fee.get_value(),
-                    "side_cost": self.pr_srv_side.get_value(),
+                    "service_id": int(d["id"]) if use_cat else snap.get("service_id"),
+                    "service_type": str(d.get("service_type") or "") if use_cat else str(snap.get("service_type") or "خدمات عمومی"),
+                    "service_name": str(d.get("name") or "") if use_cat else str(snap.get("service_name") or "خدمت"),
+                    "historical_tariff": (
+                        int(d.get("default_fee") or snap.get("historical_tariff") or unit_fee or 0)
+                        if use_cat
+                        else int(snap.get("historical_tariff") or unit_fee or 0)
+                    ),
+                    "qty": q_i,
+                    "unit_service_fee": unit_fee,
+                    "service_fee": unit_fee * q_i,
+                    "variance_choice": self.vc_srv_fee.current_choice() if hasattr(self, "vc_srv_fee") else "",
                     "description": self.ed_srv_desc.text().strip(),
                 }]
-            is_chk = (not is_unsettled) and (sub_val == "تسویه چکی")
-            if is_chk and not self._require_license_feature("checks_manage"):
-                return
-            inst_plan = (
-                {
-                    "down_payment": self.pr_srv_paid.get_value(),
-                    "count": int(self.sp_srv_inst_count.value()),
-                    "interval_days": int(self.sp_srv_inst_interval.value()),
-                    "start_due_date": self.dt_srv_inst_start.get_date() or self.get_today_date_str(),
-                    "cal_type": self.get_active_calendar(),
-                    "first_installment_paid": bool(hasattr(self, "chk_srv_inst_first_paid") and self.chk_srv_inst_first_paid.isChecked()),
-                }
-                if is_inst else None
-            )
+            hdr_up_srv_extra, hdr_up_srv_mode, _ = self._resolve_form_extra_cost("srv", raw_srv_cart)
             op_name = str(self.active_employee.get("name") or "") if self.active_employee else "مدیر سیستم"
             ukwargs = {
                 "seller_employee_id": self.cb_srv_seller.currentData(),
@@ -11281,38 +12290,39 @@ class MainWindow(QMainWindow):
                 "customer_name": self.ed_srv_cust.text().strip(),
                 "customer_phone": self.ed_srv_phone.text().strip() if hasattr(self, "ed_srv_phone") else "",
                 "service_datetime": self.get_now_datetime_str(),
-                "settlement_status": status_val,
-                "settlement_subtype": sub_val,
-                "paid_amount": self.pr_srv_paid.get_value(),
-                "payment_type": ("installment" if is_inst else ("check" if is_chk else ("partial" if status_val == "تسویه جزئی" else "cash"))),
-                "check_due_date": self.dt_srv_chk_due.get_date() if (is_chk and hasattr(self, "dt_srv_chk_due")) else "",
-                "check_status": (self.cb_srv_chk_status.currentData() or "pending") if (is_chk and hasattr(self, "cb_srv_chk_status")) else "",
-                "installment_plan": inst_plan,
-                "extra_cost_total": hdr_extra,
-                "extra_cost_mode": (
-                    self.cb_srv_extra_mode.currentData()
-                    if hasattr(self, "cb_srv_extra_mode")
-                    else "proportional"
-                ),
+                "settlement_status": sp["settlement_status"],
+                "settlement_subtype": sp["settlement_subtype"],
+                "paid_amount": sp["paid_amount"],
+                "payment_type": sp["payment_type"],
+                "check_due_date": sp["check_due_date"],
+                "check_status": sp["check_status"],
+                "installment_plan": sp["installment_plan"],
+                "settlement_components": sp["settlement_components"],
+                "allow_excess_credit": sp["allow_excess_credit"],
+                "settlement_adjustment": int(sp.get("settlement_adjustment") or 0),
+                "extra_cost_total": hdr_up_srv_extra,
+                "extra_cost_mode": hdr_up_srv_mode,
                 "operator_name": op_name,
                 "expected_existing_version": getattr(self, "_selected_srv_invoice_version", None),
             }
             try:
-                self.db.update_service_invoice(inv_no, cart, **ukwargs)
-            except ConcurrencyConflictError as conflict:
-                choice = self._ask_concurrency_resolution(
-                    "تعارض ویرایش هم‌زمان فاکتور خدمت",
-                    conflict,
-                    [f"شماره فاکتور: {inv_no}"],
-                )
-                if choice == "reload":
-                    self.refresh_all_data()
-                    return
-                if choice == "overwrite":
-                    ukwargs["expected_existing_version"] = conflict.actual_version
-                    self.db.update_service_invoice(inv_no, cart, **ukwargs)
-                else:
-                    return
+                while True:
+                    try:
+                        self.db.update_service_invoice(inv_no, cart, **ukwargs)
+                        break
+                    except ConcurrencyConflictError as conflict:
+                        choice = self._ask_concurrency_resolution(
+                            "تعارض ویرایش هم‌زمان فاکتور خدمت",
+                            conflict,
+                            [f"شماره فاکتور: {inv_no}"],
+                        )
+                        if choice == "reload":
+                            self.refresh_all_data()
+                            return
+                        if choice == "overwrite":
+                            ukwargs["expected_existing_version"] = conflict.actual_version
+                            continue
+                        return
             except (ValueError, PermissionError, RuntimeError) as exc:
                 QMessageBox.critical(self, "خطا در ویرایش فاکتور خدمت", str(exc))
                 return
@@ -11321,45 +12331,43 @@ class MainWindow(QMainWindow):
             return
 
         expected_rv = getattr(self, "_selected_srv_rec_row_version", None)
+        q_i = self.cb_srv_qty.get_qty() if hasattr(self, "cb_srv_qty") else 1
+        unit_fee = self.pr_srv_fee.get_value()
         try:
-            self.db.update_service_record(
-                self.selected_srv_rec_id,
-                self.cb_srv_seller.currentData(),
-                self.ed_srv_cust.text().strip(),
-                self.pr_srv_fee.get_value(),
-                self.pr_srv_side.get_value(),
-                self.pr_srv_paid.get_value(),
-                self.ed_srv_desc.text().strip(),
-                self.cb_srv_status.currentText(),
-                expected_row_version=expected_rv,
-            )
-        except ConcurrencyConflictError as conflict:
-            live = conflict.live_row
-            choice = self._ask_concurrency_resolution(
-                "تعارض ویرایش هم‌زمان فاکتور خدمت",
-                conflict,
-                [f"مشتری زنده: {live.get('customer_name', '')} | مبلغ زنده: {live.get('service_fee', '')}"],
-            )
-            if choice == "reload":
-                self.refresh_all_data()
-                return
-            if choice == "overwrite":
-                self.db.update_service_record(
-                    self.selected_srv_rec_id,
-                    self.cb_srv_seller.currentData(),
-                    self.ed_srv_cust.text().strip(),
-                    self.pr_srv_fee.get_value(),
-                    self.pr_srv_side.get_value(),
-                    self.pr_srv_paid.get_value(),
-                    self.ed_srv_desc.text().strip(),
-                    self.cb_srv_status.currentText(),
-                    expected_row_version=conflict.actual_version,
-                )
-            else:
-                return
+            while True:
+                try:
+                    self.db.update_service_record(
+                        self.selected_srv_rec_id,
+                        self.cb_srv_seller.currentData(),
+                        self.ed_srv_cust.text().strip(),
+                        unit_fee * q_i,
+                        self.pr_srv_extra.get_value() if hasattr(self, "pr_srv_extra") else 0,
+                        self.pr_srv_paid.get_value(),
+                        self.ed_srv_desc.text().strip(),
+                        self.cb_srv_status.currentText(),
+                        expected_row_version=expected_rv,
+                        qty=q_i,
+                        unit_service_fee=unit_fee,
+                    )
+                    break
+                except ConcurrencyConflictError as conflict:
+                    live = conflict.live_row
+                    choice = self._ask_concurrency_resolution(
+                        "تعارض ویرایش هم‌زمان فاکتور خدمت",
+                        conflict,
+                        [f"مشتری زنده: {live.get('customer_name', '')} | مبلغ زنده: {live.get('service_fee', '')}"],
+                    )
+                    if choice == "reload":
+                        self.refresh_all_data()
+                        return
+                    if choice == "overwrite":
+                        expected_rv = conflict.actual_version
+                        continue
+                    return
         except (ValueError, PermissionError, RuntimeError) as exc:
             QMessageBox.critical(self, "خطا در ویرایش خدمت", str(exc))
             return
+        self._reset_service_after_submit()
         self.refresh_all_data()
 
     def _delete_selected_service_record(self):
@@ -11377,7 +12385,11 @@ class MainWindow(QMainWindow):
             if mode == "cancel":
                 return
             if mode == "full" and inv_no:
-                self.db.delete_full_invoice("service", inv_no)
+                try:
+                    self.db.delete_full_invoice("service", inv_no)
+                except Exception as exc:
+                    QMessageBox.critical(self, "خطا در حذف خدمت", str(exc))
+                    return
                 self._reset_service_after_submit()
                 self.refresh_all_data()
                 return
@@ -11387,7 +12399,11 @@ class MainWindow(QMainWindow):
             else f"آیا از حذف {len(ids)} ردیف خدمت اطمینان دارید؟"
         )
         if _ask_yes_no(self, "تأیید حذف خدمت", prompt) is True:
-            self.db.delete_service_records_batch(ids)
+            try:
+                self.db.delete_service_records_batch(ids)
+            except Exception as exc:
+                QMessageBox.critical(self, "خطا در حذف خدمت", str(exc))
+                return
             self._reset_service_after_submit()
             self.refresh_all_data()
 
@@ -11455,18 +12471,22 @@ class MainWindow(QMainWindow):
         grid.addWidget(QLabel("مسئول ارتقا:"), 3, 2)
         grid.addWidget(self.cb_upg_tech, 3, 3)
 
-        grid.addWidget(self.chk_upg_add_cost, 4, 0, 1, 4)
-        grid.addWidget(self.chk_upg_consume_stock, 5, 0, 1, 4)
+        grid.addWidget(QLabel("شماره سریال کالا:"), 4, 0)
+        grid.addWidget(self.ed_upg_serial, 4, 1, 1, 3)
+
+        grid.addWidget(self.chk_upg_add_cost, 5, 0, 1, 4)
+        grid.addWidget(self.chk_upg_consume_stock, 6, 0, 1, 4)
 
         upg_btn_row = QHBoxLayout()
         btn_clear_upg = QPushButton("پاک کردن فرم")
         btn_clear_upg.setObjectName("btnSecondary")
         btn_clear_upg.clicked.connect(self._clear_upgrade_form)
         btn_upg = QPushButton("🔧 ثبت ارتقای جدید")
-        btn_upg.clicked.connect(self._save_upgrade)
+        btn_upg.setObjectName("btnSuccess")
+        btn_upg.clicked.connect(self._create_new_upgrade)
         btn_edit_upg = QPushButton("✏️ ویرایش ارتقا")
-        btn_edit_upg.setObjectName("btnSuccess")
-        btn_edit_upg.clicked.connect(self._save_upgrade)
+        btn_edit_upg.setObjectName("btnEdit")
+        btn_edit_upg.clicked.connect(self._edit_selected_upgrade)
         btn_revert_upg = QPushButton("🗑️ حذف ارتقا و بازگردانی موجودی")
         btn_revert_upg.setObjectName("btnDanger")
         btn_revert_upg.clicked.connect(self._revert_selected_upgrade)
@@ -11475,7 +12495,7 @@ class MainWindow(QMainWindow):
         upg_btn_row.addWidget(btn_edit_upg)
         upg_btn_row.addWidget(btn_revert_upg)
         upg_btn_row.addStretch()
-        grid.addLayout(upg_btn_row, 6, 0, 1, 4)
+        grid.addLayout(upg_btn_row, 7, 0, 1, 4)
 
         layout.addWidget(gb)
 
@@ -11578,23 +12598,28 @@ class MainWindow(QMainWindow):
             warning_messages = []
             part_row = None
             if p_id is not None:
+                prev_deducted = 0
                 with self.db.get_connection() as conn:
                     part_row = conn.execute(
                         "SELECT remaining_qty, batch_code FROM batches WHERE id=?",
                         (p_id,),
                     ).fetchone()
+                    if was_edit:
+                        prev_upg = conn.execute(
+                            "SELECT part_batch_id, stock_deducted_qty FROM upgrades WHERE id=?",
+                            (int(self.selected_upgrade_id),),
+                        ).fetchone()
+                        if prev_upg and prev_upg["part_batch_id"] is not None and int(prev_upg["part_batch_id"]) == int(p_id):
+                            prev_deducted = max(0, int(prev_upg["stock_deducted_qty"] or 0))
                 requested_parts = (
                     self.cb_upg_target_qty.get_qty()
                     * self.cb_upg_part_qty.get_qty()
                 )
-                if consume_stock and (
-                    not part_row or int(part_row["remaining_qty"]) < requested_parts
-                ):
+                avail_parts = (int(part_row["remaining_qty"]) + prev_deducted) if part_row else 0
+                if consume_stock and (not part_row or avail_parts < requested_parts):
                     warning_messages.append(
                         f"موجودی قطعه «{part_row['batch_code'] if part_row else part_text}» "
-                        f"کافی نیست (موجودی: "
-                        f"{int(part_row['remaining_qty']) if part_row else 0}، "
-                        f"مقدار درخواستی: {requested_parts})."
+                        f"کافی نیست (موجودی: {avail_parts}، مقدار درخواستی: {requested_parts})."
                     )
             elif consume_stock:
                 consume_stock = False
@@ -11661,6 +12686,25 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "خطا در ارتقا", str(exc))
 
+    def _create_new_upgrade(self):
+        if not self._require_license_feature("upgrades"):
+            return
+        if not self._require_license_write_allowed():
+            return
+        self.selected_upgrade_id = None
+        self._selected_upgrade_row_version = None
+        self._save_upgrade()
+
+    def _edit_selected_upgrade(self):
+        if not self._require_license_feature("upgrades"):
+            return
+        if not self._require_license_write_allowed():
+            return
+        if not self.selected_upgrade_id:
+            QMessageBox.warning(self, "انتخاب ارتقا", "ابتدا یک ردیف ارتقا را از جدول پایین انتخاب کنید.")
+            return
+        self._save_upgrade()
+
     def _clear_upgrade_form(self):
         self.selected_upgrade_id = None
         self._selected_upgrade_row_version = None
@@ -11672,7 +12716,7 @@ class MainWindow(QMainWindow):
         self._select_default_operator(self.cb_upg_tech)
         self.cb_upg_target_qty.setCurrentText("1")
         self.cb_upg_part_qty.setCurrentText("1")
-        self.cb_upg_part_qty.setEnabled(0)
+        self.cb_upg_part_qty.setEnabled(True)
         self.pr_upg_labor.set_value(0)
         self.ed_upg_new_specs.clear()
         self.ed_upg_serial.clear()
@@ -11738,7 +12782,7 @@ class MainWindow(QMainWindow):
                     combo.setItemData(item_index, bidi_isolate_text(tooltip), Qt.ToolTipRole)
 
         target_index = self.cb_upg_target.findData(int(upgrade["target_batch_id"]))
-        part_index = self.cb_upg_part.findData(int(upgrade["part_batch_id"]))
+        part_index = self.cb_upg_part.findData(int(upgrade["part_batch_id"])) if upgrade["part_batch_id"] is not None else -1
         if target_index >= 0:
             self.cb_upg_target.setCurrentIndex(target_index)
         if part_index >= 0:
@@ -11756,6 +12800,8 @@ class MainWindow(QMainWindow):
         self.ed_upg_new_specs.setText(upgrade["new_specs"] or "")
         self.dt_upg_date.set_date(upgrade["upgrade_date"])
         self.ed_upg_serial.setText(upgrade["serial_number"] or "")
+        tech_idx = self.cb_upg_tech.findData(upgrade["technician_id"])
+        self.cb_upg_tech.setCurrentIndex(tech_idx if tech_idx >= 0 else -1)
         self.chk_upg_add_cost.setChecked(
             int(upgrade["added_cost_unit"] or 0) > int(upgrade["labor_cost_unit"] or 0)
         )
@@ -11766,6 +12812,8 @@ class MainWindow(QMainWindow):
 
 
     def _revert_selected_upgrade(self):
+        if not self._require_license_feature("upgrades"):
+            return
         if not self._require_license_write_allowed():
             return
         ids = self._selected_row_ids(self.tbl_upgrades)
@@ -11837,6 +12885,9 @@ class MainWindow(QMainWindow):
         v_sup.addLayout(h_sup)
 
         btn_sup_row = QHBoxLayout()
+        btn_clr_sup = QPushButton("پاک کردن فرم")
+        btn_clr_sup.setObjectName("btnSecondary")
+        btn_clr_sup.clicked.connect(self._clear_supplier_form)
         btn_add_sup = QPushButton("➕ افزودن تأمین‌کننده")
         btn_add_sup.clicked.connect(self._add_supplier)
         btn_edit_sup = QPushButton("✏️ ویرایش تأمین‌کننده")
@@ -11845,6 +12896,7 @@ class MainWindow(QMainWindow):
         btn_del_sup = QPushButton("🗑️ حذف تأمین‌کننده")
         btn_del_sup.setObjectName("btnDanger")
         btn_del_sup.clicked.connect(self._delete_supplier)
+        btn_sup_row.addWidget(btn_clr_sup)
         btn_sup_row.addWidget(btn_add_sup)
         btn_sup_row.addWidget(btn_edit_sup)
         btn_sup_row.addWidget(btn_del_sup)
@@ -11894,12 +12946,35 @@ class MainWindow(QMainWindow):
         tab_sb = QWidget()
         v_sb = QVBoxLayout(tab_sb)
         self.tbl_supplier_batches = self._create_table(
-            ["شناسه فاکتور خرید", "شناسه فاکتور تأمین‌کننده", "تاریخ خرید", "کالا", "تعداد", "مبلغ کل (تومان)", "پرداخت‌شده (تومان)", "نوع پرداخت", "وضعیت تسویه"]
+            [
+                "شناسه فاکتور خرید",
+                "شناسه فاکتور تأمین‌کننده",
+                "تأمین‌کننده",
+                "تاریخ خرید",
+                "کالا",
+                "تعداد",
+                "مبلغ کل (تومان)",
+                "پرداخت‌شده (تومان)",
+                "مانده و جهت حساب",
+                "نحوه تسویه",
+                "وضعیت تسویه",
+                "زمان‌بندی پرداخت",
+            ]
         )
         self.tbl_supplier_batches.setMinimumHeight(220)
         v_sb.addWidget(self.tbl_supplier_batches)
         sb_bar = QHBoxLayout()
-        self.btn_print_sup_batches = QPushButton("🖨️ چاپ فاکتورهای تأمین‌کننده")
+        sb_bar.addWidget(self._attach_table_search_input(self.tbl_supplier_batches, "supplier_batches", "🔍 جست‌وجو در فاکتورهای تأمین‌کننده..."), 1)
+        btn_sup_inv_detail = QPushButton("جزئیات")
+        btn_sup_inv_detail.setObjectName("btnSecondary")
+        btn_sup_inv_detail.clicked.connect(lambda: self._show_party_invoice_details(self.tbl_supplier_batches, "فاکتور خرید تأمین‌کننده"))
+        sb_bar.addWidget(btn_sup_inv_detail)
+        btn_sup_inv_cash = QPushButton("تسویه نقدی")
+        btn_sup_inv_cash.setObjectName("btnSuccess")
+        btn_sup_inv_cash.clicked.connect(lambda: self._open_party_invoice_cash_settle(self.tbl_supplier_batches, self.supplier_detail_tabs, getattr(self, "cb_sup_cash_invoice", None)))
+        sb_bar.addWidget(btn_sup_inv_cash)
+        self.btn_print_sup_batches = QPushButton("چاپ")
+        self.btn_print_sup_batches.setToolTip("چاپ فاکتورهای تأمین‌کننده")
         self.btn_print_sup_batches.setObjectName("btnSecondary")
         self.btn_print_sup_batches.clicked.connect(
             lambda: self._print_detail_table(
@@ -11910,21 +12985,77 @@ class MainWindow(QMainWindow):
             )
         )
         sb_bar.addWidget(self.btn_print_sup_batches)
-        sb_bar.addStretch(1)
         v_sb.addLayout(sb_bar)
-        self.supplier_detail_tabs.addTab(tab_sb, "🧾 فاکتورهای خرید")
+        self.supplier_detail_tabs.addTab(tab_sb, "فاکتورها")
+
+        tab_scash = self._build_party_cash_tab("supplier")
+        self.supplier_detail_tabs.addTab(tab_scash, "نقدی")
+
+        tab_sc = QWidget()
+        v_sc = QVBoxLayout(tab_sc)
+        self.tbl_supplier_checks = self._create_table(
+            ["شناسه چک", "شناسه فاکتور خرید", "تأمین‌کننده", "شماره چک", "مبلغ چک (تومان)", "سررسید چک", "وضعیت چک", "زمان‌بندی وصول", "تاریخ وصول", "توضیحات"]
+        )
+        self.tbl_supplier_checks.setMinimumHeight(220)
+        v_sc.addWidget(self.tbl_supplier_checks)
+        sc_bar = QHBoxLayout()
+        sc_bar.addWidget(self._attach_table_search_input(self.tbl_supplier_checks, "supplier_checks", "🔍 جست‌وجو در چک‌های پرداختی..."), 1)
+        btn_sup_chk_clear = QPushButton("✅ وصول شد")
+        btn_sup_chk_clear.setObjectName("btnSuccess")
+        btn_sup_chk_clear.clicked.connect(lambda: self._update_selected_check_status(self.tbl_supplier_checks, "cleared"))
+        btn_sup_chk_bounce = QPushButton("❌ برگشت خورد")
+        btn_sup_chk_bounce.setObjectName("btnDanger")
+        btn_sup_chk_bounce.clicked.connect(lambda: self._update_selected_check_status(self.tbl_supplier_checks, "bounced"))
+        btn_sup_chk_pending = QPushButton("⏳ در انتظار وصول")
+        btn_sup_chk_pending.setObjectName("btnSecondary")
+        btn_sup_chk_pending.clicked.connect(lambda: self._update_selected_check_status(self.tbl_supplier_checks, "pending"))
+        btn_sup_chk_recover = QPushButton("🔄 جبران چک برگشتی")
+        btn_sup_chk_recover.setObjectName("btnSecondary")
+        btn_sup_chk_recover.clicked.connect(lambda: self._open_bounced_check_recovery_dialog(self.tbl_supplier_checks))
+        self.btn_print_sup_checks = QPushButton("چاپ")
+        self.btn_print_sup_checks.setToolTip("چاپ چک‌های تأمین‌کننده")
+        self.btn_print_sup_checks.setObjectName("btnSecondary")
+        self.btn_print_sup_checks.clicked.connect(
+            lambda: self._print_detail_table(
+                self.tbl_supplier_checks,
+                "checks",
+                "گزارش چک‌های پرداختی تأمین‌کننده",
+                getattr(self, "lbl_selected_supplier_banner", None),
+            )
+        )
+        sc_bar.addWidget(btn_sup_chk_clear)
+        sc_bar.addWidget(btn_sup_chk_bounce)
+        sc_bar.addWidget(btn_sup_chk_pending)
+        sc_bar.addWidget(btn_sup_chk_recover)
+        sc_bar.addWidget(self.btn_print_sup_checks)
+        v_sc.addLayout(sc_bar)
+        self.supplier_detail_tabs.addTab(tab_sc, "چکی")
 
         tab_si = QWidget()
         v_si = QVBoxLayout(tab_si)
         self.tbl_supplier_installments = self._create_table(
-            ["شناسه قسط", "شناسه فاکتور خرید", "شماره قسط", "سررسید", "مبلغ قسط (تومان)", "پرداختی (تومان)", "مانده قسط (تومان)", "وضعیت", "تاریخ پرداخت"]
+            ["شناسه قسط", "شناسه فاکتور خرید", "تأمین‌کننده", "شماره قسط", "سررسید", "مبلغ قسط (تومان)", "پرداختی (تومان)", "مانده قسط (تومان)", "وضعیت", "زمان‌بندی پرداخت", "تاریخ پرداخت"]
         )
         self.tbl_supplier_installments.setMinimumHeight(220)
         self.tbl_supplier_installments.itemSelectionChanged.connect(self._on_supplier_installment_selected)
         v_si.addWidget(self.tbl_supplier_installments)
 
         sup_pay_bar = QHBoxLayout()
+        sup_pay_bar.addWidget(self._attach_table_search_input(self.tbl_supplier_installments, "supplier_installments", "🔍 جست‌وجو در اقساط تأمین‌کننده..."), 1)
         self.pr_sup_inst_pay_amt = PriceInput(self.db)
+        sup_pay_amt_wrap, self.vc_sup_inst_pay = self._wrap_price_with_variance(
+            self.pr_sup_inst_pay_amt,
+            context=pricing_domain.CONTEXT_PURCHASE,
+            scope="total",
+            is_settlement_field=True,
+        )
+        self._sup_inst_rem_due = 0
+        self.pr_sup_inst_pay_amt.valueChanged.connect(
+            lambda _v=0: self.vc_sup_inst_pay.set_comparison(
+                self.pr_sup_inst_pay_amt.get_value(),
+                getattr(self, "_sup_inst_rem_due", 0) or self.pr_sup_inst_pay_amt.get_value(),
+            )
+        )
         self.dt_sup_inst_pay_date = JalaliDateEdit(default_today=True)
         self.ed_sup_inst_pay_note = SmartLineEdit("")
         self.ed_sup_inst_pay_note.setPlaceholderText("یادداشت پرداخت قسط به تأمین‌کننده...")
@@ -11932,11 +13063,12 @@ class MainWindow(QMainWindow):
         self.btn_pay_sup_inst.setObjectName("btnSuccess")
         self.btn_pay_sup_inst.clicked.connect(self._pay_selected_supplier_installment)
         sup_pay_bar.addWidget(QLabel("مبلغ پرداخت (تومان):"))
-        sup_pay_bar.addWidget(self.pr_sup_inst_pay_amt)
+        sup_pay_bar.addWidget(sup_pay_amt_wrap)
         sup_pay_bar.addWidget(QLabel("تاریخ پرداخت:"))
         sup_pay_bar.addWidget(self.dt_sup_inst_pay_date)
         sup_pay_bar.addWidget(self.ed_sup_inst_pay_note, 1)
-        self.btn_print_sup_inst = QPushButton("🖨️ چاپ")
+        self.btn_print_sup_inst = QPushButton("چاپ")
+        self.btn_print_sup_inst.setToolTip("چاپ اقساط تأمین‌کننده")
         self.btn_print_sup_inst.setObjectName("btnSecondary")
         self.btn_print_sup_inst.clicked.connect(
             lambda: self._print_detail_table(
@@ -11949,38 +13081,7 @@ class MainWindow(QMainWindow):
         sup_pay_bar.addWidget(self.btn_pay_sup_inst)
         sup_pay_bar.addWidget(self.btn_print_sup_inst)
         v_si.addLayout(sup_pay_bar)
-        self.supplier_detail_tabs.addTab(tab_si, "📅 اقساط و پرداختی‌ها")
-
-        tab_sc = QWidget()
-        v_sc = QVBoxLayout(tab_sc)
-        self.tbl_supplier_checks = self._create_table(
-            ["شناسه چک", "شناسه فاکتور خرید", "تأمین‌کننده", "مبلغ چک (تومان)", "سررسید چک", "وضعیت چک", "تاریخ وصول"]
-        )
-        self.tbl_supplier_checks.setMinimumHeight(220)
-        v_sc.addWidget(self.tbl_supplier_checks)
-        sc_bar = QHBoxLayout()
-        btn_sup_chk_clear = QPushButton("✅ وصول شد")
-        btn_sup_chk_clear.setObjectName("btnSuccess")
-        btn_sup_chk_clear.clicked.connect(lambda: self._update_selected_check_status(self.tbl_supplier_checks, "cleared"))
-        btn_sup_chk_bounce = QPushButton("❌ برگشت خورد")
-        btn_sup_chk_bounce.setObjectName("btnDanger")
-        btn_sup_chk_bounce.clicked.connect(lambda: self._update_selected_check_status(self.tbl_supplier_checks, "bounced"))
-        self.btn_print_sup_checks = QPushButton("🖨️ چاپ چک‌ها")
-        self.btn_print_sup_checks.setObjectName("btnSecondary")
-        self.btn_print_sup_checks.clicked.connect(
-            lambda: self._print_detail_table(
-                self.tbl_supplier_checks,
-                "checks",
-                "گزارش چک‌های پرداختی تأمین‌کننده",
-                getattr(self, "lbl_selected_supplier_banner", None),
-            )
-        )
-        sc_bar.addWidget(btn_sup_chk_clear)
-        sc_bar.addWidget(btn_sup_chk_bounce)
-        sc_bar.addWidget(self.btn_print_sup_checks)
-        sc_bar.addStretch(1)
-        v_sc.addLayout(sc_bar)
-        self.supplier_detail_tabs.addTab(tab_sc, "💳 چک‌های پرداختی")
+        self.supplier_detail_tabs.addTab(tab_si, "اقساطی")
 
         v_ledger.addWidget(self.supplier_detail_tabs, 1)
 
@@ -11990,6 +13091,8 @@ class MainWindow(QMainWindow):
         self._add_scrollable_tab(tab, "🏭 تأمین‌کنندگان")
 
     def _add_supplier(self):
+        if not self._require_license_write_allowed():
+            return
         name = self.ed_sup_name.text().strip()
         if not name:
             QMessageBox.warning(self, "خطا", "نام تأمین‌کننده را وارد کنید.")
@@ -12039,69 +13142,524 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _show_party_invoice_details(self, tbl: QTableWidget, title: str):
+        rows = self._get_selected_row_indices(tbl)
+        if not rows:
+            QMessageBox.information(self, title, "لطفاً یک ردیف فاکتور را انتخاب کنید.")
+            return
+        r = rows[0]
+        parts = []
+        for c in range(tbl.columnCount()):
+            hdr = tbl.horizontalHeaderItem(c).text() if tbl.horizontalHeaderItem(c) else f"#{c + 1}"
+            val = tbl.item(r, c).text() if tbl.item(r, c) else "-"
+            parts.append(f"{hdr}: {val}")
+        QMessageBox.information(self, title, "\n".join(parts))
+
+    def _open_party_invoice_cash_settle(self, tbl: QTableWidget, detail_tabs: QTabWidget, cash_combo):
+        rows = self._get_selected_row_indices(tbl)
+        if not rows:
+            QMessageBox.information(self, "تسویه نقدی", "لطفاً یک ردیف فاکتور را انتخاب کنید.")
+            return
+        inv_txt = tbl.item(rows[0], 0).text().strip() if tbl.item(rows[0], 0) else ""
+        if detail_tabs is not None and detail_tabs.count() > 1:
+            detail_tabs.setCurrentIndex(1)
+        if cash_combo is not None and inv_txt:
+            for idx in range(cash_combo.count()):
+                cd = cash_combo.itemData(idx)
+                inv_k = str(cd[0] or "").strip() if isinstance(cd, (tuple, list)) and cd else str(cd or "").strip()
+                if inv_k == inv_txt or inv_txt in cash_combo.itemText(idx):
+                    cash_combo.setCurrentIndex(idx)
+                    break
+
+    def _build_party_cash_tab(self, party_kind: str) -> QWidget:
+        """Create unified dedicated Cash tab ('نقدی') for supplier or customer ledgers."""
+        is_sup = party_kind == "supplier"
+        prefix = "sup" if is_sup else "cust"
+        party_col = "تأمین‌کننده" if is_sup else "مشتری"
+        banner_widget = getattr(self, "lbl_selected_supplier_banner" if is_sup else "lbl_selected_customer_banner", None)
+
+        tab = QWidget()
+        v_box = QVBoxLayout(tab)
+        tbl = self._create_table(
+            [
+                "شناسه رویداد",
+                "شماره فاکتور",
+                party_col,
+                "زمان ثبت",
+                "نوع / وضعیت",
+                "مبلغ (تومان)",
+                "موعد / زمان‌بندی",
+                "اپراتور",
+                "کد پیگیری",
+                "توضیحات",
+            ]
+        )
+        tbl.setMinimumHeight(220)
+        setattr(self, f"tbl_{prefix}_cash", tbl)
+        v_box.addWidget(tbl)
+
+        form_row = QHBoxLayout()
+        cb_inv = SearchableComboBox()
+        cb_inv.setMinimumWidth(210)
+        pr_amt = PriceInput(self.db)
+        cash_amt_wrap, vc_cash = self._wrap_price_with_variance(
+            pr_amt,
+            context=pricing_domain.CONTEXT_PURCHASE if is_sup else pricing_domain.CONTEXT_CUSTOMER,
+            scope="total",
+            is_settlement_field=True,
+        )
+        ref_map_attr = f"_{prefix}_cash_inv_rem_map"
+        setattr(self, ref_map_attr, {})
+
+        def _sync_cash_var(*_):
+            cd = cb_inv.currentData()
+            inv_k = str(cd[0] or "") if isinstance(cd, (tuple, list)) and cd else ""
+            rem_ref = int((getattr(self, ref_map_attr, {}) or {}).get(inv_k, 0) or 0)
+            ent_v = pr_amt.get_value()
+            vc_cash.set_comparison(ent_v, rem_ref if rem_ref > 0 else ent_v)
+
+        cb_inv.currentIndexChanged.connect(_sync_cash_var)
+        pr_amt.valueChanged.connect(_sync_cash_var)
+        chk_sched = QCheckBox("نقدی زمان‌بندی‌شده")
+        dt_due = JalaliDateEdit(default_today=True, parent=self)
+        dt_due.setEnabled(False)
+        chk_sched.toggled.connect(dt_due.setEnabled)
+        ed_ref = SmartLineEdit("")
+        ed_ref.setPlaceholderText("کد پیگیری / ارجاع...")
+        ed_note = SmartLineEdit("")
+        ed_note.setPlaceholderText("توضیحات پرداخت نقدی...")
+        btn_record = QPushButton("💵 ثبت پرداخت نقدی")
+        btn_record.setObjectName("btnSuccess")
+        btn_record.clicked.connect(lambda: self._record_party_cash_payment(party_kind))
+        form_row.addWidget(QLabel("فاکتور:"))
+        form_row.addWidget(cb_inv)
+        form_row.addWidget(QLabel("مبلغ (تومان):"))
+        form_row.addWidget(cash_amt_wrap)
+        form_row.addWidget(chk_sched)
+        form_row.addWidget(QLabel("سررسید:"))
+        form_row.addWidget(dt_due)
+        form_row.addWidget(ed_ref)
+        form_row.addWidget(ed_note, 1)
+        form_row.addWidget(btn_record)
+        v_box.addLayout(form_row)
+
+        act_row = QHBoxLayout()
+        act_row.addWidget(
+            self._attach_table_search_input(
+                tbl,
+                f"{prefix}_cash",
+                f"🔍 جست‌وجو در پرداخت‌های نقدی {party_col}...",
+            ),
+            1,
+        )
+        btn_finalize = QPushButton("✅ نهایی‌سازی نقدی زمان‌بندی‌شده")
+        btn_finalize.setObjectName("btnSuccess")
+        btn_finalize.clicked.connect(lambda: self._act_on_selected_cash_event(tbl, "finalize"))
+        btn_cancel = QPushButton("❌ لغو موعد")
+        btn_cancel.setObjectName("btnDanger")
+        btn_cancel.clicked.connect(lambda: self._act_on_selected_cash_event(tbl, "cancel"))
+        btn_reverse = QPushButton("↩️ ابطال / برگشت پرداخت")
+        btn_reverse.setObjectName("btnSecondary")
+        btn_reverse.clicked.connect(lambda: self._act_on_selected_cash_event(tbl, "reverse"))
+        btn_print = QPushButton("چاپ")
+        btn_print.setToolTip(f"چاپ پرداخت‌های نقدی {party_col}")
+        btn_print.setObjectName("btnSecondary")
+        btn_print.clicked.connect(
+            lambda: self._print_detail_table(
+                tbl,
+                "suppliers" if is_sup else "customers",
+                f"گزارش پرداخت‌های نقدی {party_col}",
+                banner_widget,
+            )
+        )
+        act_row.addWidget(btn_finalize)
+        act_row.addWidget(btn_cancel)
+        act_row.addWidget(btn_reverse)
+        act_row.addWidget(btn_print)
+        v_box.addLayout(act_row)
+
+        setattr(self, f"cb_{prefix}_cash_invoice", cb_inv)
+        setattr(self, f"pr_{prefix}_cash_amt", pr_amt)
+        setattr(self, f"vc_{prefix}_cash", vc_cash)
+        setattr(self, f"chk_{prefix}_cash_sched", chk_sched)
+        setattr(self, f"dt_{prefix}_cash_due", dt_due)
+        setattr(self, f"ed_{prefix}_cash_ref", ed_ref)
+        setattr(self, f"ed_{prefix}_cash_note", ed_note)
+        return tab
+
+    def _populate_party_cash_tab(self, party_kind: str, data: dict):
+        is_sup = party_kind == "supplier"
+        prefix = "sup" if is_sup else "cust"
+        tbl = getattr(self, f"tbl_{prefix}_cash", None)
+        cb_inv = getattr(self, f"cb_{prefix}_cash_invoice", None)
+        cal = self.get_active_calendar()
+        tf = self.get_active_time_format()
+
+        if cb_inv is not None:
+            prev_data = cb_inv.currentData()
+            cb_inv.blockSignals(True)
+            cb_inv.clear()
+            inv_list = data.get("batches" if is_sup else "sales", [])
+            seen_keys = set()
+            agg: dict = {}
+            seen_inv_paid: set = set()
+            for rec in inv_list:
+                inv_no = str(rec.get("purchase_invoice_code") or rec.get("invoice_number") or "").strip() if is_sup else str(rec.get("invoice_number") or "").strip()
+                if not inv_no or inv_no == "-":
+                    continue
+                pname = str(rec.get("party_name") or "-")
+                tot_v = int(rec.get("total_amount") or 0)
+                paid_v = int(rec.get("paid_amount") or 0)
+                if inv_no not in agg:
+                    agg[inv_no] = {"party": pname, "total": 0, "paid": 0, "inv_tot_ovr": None, "inv_paid_ovr": None}
+                if rec.get("invoice_total_amount") is not None and rec.get("invoice_paid_amount") is not None:
+                    agg[inv_no]["inv_tot_ovr"] = int(rec["invoice_total_amount"])
+                    agg[inv_no]["inv_paid_ovr"] = int(rec["invoice_paid_amount"])
+                else:
+                    agg[inv_no]["total"] += tot_v
+                    agg[inv_no]["paid"] += paid_v
+            filter_pid = (
+                self.cb_sup_ledger_filter.currentData()
+                if is_sup and hasattr(self, "cb_sup_ledger_filter")
+                else (self.cb_cust_ledger_filter.currentData() if not is_sup and hasattr(self, "cb_cust_ledger_filter") else None)
+            )
+            inv_rem_map = {}
+            for inv_no, info in agg.items():
+                if inv_no in seen_keys:
+                    continue
+                seen_keys.add(inv_no)
+                eff_tot = info["inv_tot_ovr"] if info["inv_tot_ovr"] is not None else info["total"]
+                eff_paid = info["inv_paid_ovr"] if info["inv_paid_ovr"] is not None else info["paid"]
+                rem = max(0, eff_tot - eff_paid)
+                inv_rem_map[inv_no] = rem
+                lbl = f"{inv_no} | {info['party']} (مانده: {rem:,} ت)"
+                cb_inv.addItem(lbl, (inv_no, filter_pid))
+                cb_inv.setItemSearchText(cb_inv.count() - 1, f"{inv_no} {info['party']}")
+            setattr(self, f"_{prefix}_cash_inv_rem_map", inv_rem_map)
+            if prev_data is not None:
+                idx_found = cb_inv.findData(prev_data)
+                if idx_found >= 0:
+                    cb_inv.setCurrentIndex(idx_found)
+            cb_inv.blockSignals(False)
+
+        if tbl is not None:
+            cash_rows = []
+            for ev in data.get("cash_events", []):
+                occurred_disp = datetime_format.format_timestamp_for_display(
+                    ev.get("occurred_at_utc") or "",
+                    cal_type=cal,
+                    time_fmt=tf,
+                    tz_name=self.get_active_timezone(),
+                ) or "-"
+                due_raw = str(ev.get("due_date") or "").strip()
+                due_disp = (
+                    datetime_format.format_date_for_display(
+                        due_raw, cal_type=cal, tz_name=self.get_active_timezone()
+                    )
+                    if due_raw
+                    else "-"
+                )
+                timing = str(ev.get("timing_state") or "").strip()
+                due_col = f"{due_disp} ({timing})" if timing and due_disp != "-" else (timing or due_disp)
+                cash_rows.append([
+                    str(ev.get("event_uid") or ""),
+                    str(ev.get("invoice_number") or "-"),
+                    str(ev.get("party_name") or "-"),
+                    occurred_disp,
+                    str(ev.get("status_label") or settlement_domain.PROGRESS_SETTLED),
+                    f"{int(ev.get('amount') or 0):,}",
+                    due_col,
+                    str(ev.get("operator_name") or "-"),
+                    str(ev.get("reference") or "-"),
+                    str(ev.get("note") or "-"),
+                ])
+            self._populate_table_safely(tbl, cash_rows, highlight_col=4)
+
+    def _record_party_cash_payment(self, party_kind: str):
+        if not self._require_license_write_allowed():
+            return
+        is_sup = party_kind == "supplier"
+        prefix = "sup" if is_sup else "cust"
+        cb_inv = getattr(self, f"cb_{prefix}_cash_invoice", None)
+        pr_amt = getattr(self, f"pr_{prefix}_cash_amt", None)
+        chk_sched = getattr(self, f"chk_{prefix}_cash_sched", None)
+        dt_due = getattr(self, f"dt_{prefix}_cash_due", None)
+        ed_ref = getattr(self, f"ed_{prefix}_cash_ref", None)
+        ed_note = getattr(self, f"ed_{prefix}_cash_note", None)
+        cur_data = cb_inv.currentData() if cb_inv is not None else None
+        if isinstance(cur_data, (tuple, list)) and len(cur_data) >= 2:
+            inv_no, party_id = str(cur_data[0] or ""), cur_data[1]
+        else:
+            inv_no, party_id = str(cb_inv.currentText() or "").split("|")[0].strip(), None
+        if not inv_no:
+            QMessageBox.warning(self, "انتخاب فاکتور", "ابتدا یک فاکتور را برای ثبت پرداخت انتخاب کنید.")
+            return
+        amt = int(pr_amt.get_value()) if pr_amt is not None else 0
+        if amt <= 0:
+            QMessageBox.warning(self, "مبلغ نامعتبر", "مبلغ پرداخت باید بزرگ‌تر از صفر باشد.")
+            return
+        is_sched = bool(chk_sched is not None and chk_sched.isChecked())
+        due_str = (dt_due.get_date() if dt_due is not None else "") or ""
+        op_id = int(self.active_employee["id"]) if self.active_employee and self.active_employee.get("id") else None
+        op_name = str(self.active_employee.get("name") or "") if self.active_employee else "مدیر سیستم"
+        vc_cash = getattr(self, f"vc_{prefix}_cash", None)
+        try:
+            self.db.record_party_cash_settlement(
+                party_kind,
+                party_id,
+                inv_no,
+                amt,
+                is_scheduled=is_sched,
+                due_date=due_str,
+                operator_id=op_id,
+                operator_name=op_name,
+                reference=ed_ref.text().strip() if ed_ref is not None else "",
+                note=ed_note.text().strip() if ed_note is not None else "",
+                variance_choice=vc_cash.current_choice() if vc_cash is not None else "",
+            )
+            if pr_amt is not None:
+                pr_amt.set_value(0)
+            if ed_ref is not None:
+                ed_ref.clear()
+            if ed_note is not None:
+                ed_note.clear()
+            if chk_sched is not None:
+                chk_sched.setChecked(False)
+            self.refresh_all_data()
+            QMessageBox.information(self, "ثبت پرداخت نقدی", "رویداد پرداخت نقدی با موفقیت ثبت و همگام‌سازی شد.")
+        except Exception as exc:
+            QMessageBox.warning(self, "خطا در ثبت پرداخت نقدی", str(exc))
+
+    def _act_on_selected_cash_event(self, table: QTableWidget, action: str):
+        if not self._require_license_write_allowed():
+            return
+        items = table.selectedItems() if table is not None else []
+        if not items:
+            QMessageBox.warning(self, "انتخاب رویداد", "ابتدا یک ردیف از جدول پرداخت‌های نقدی انتخاب کنید.")
+            return
+        r = items[0].row()
+        event_uid = str(table.item(r, 0).text() if table.item(r, 0) else "").strip()
+        if not event_uid:
+            return
+        if action in ("cancel", "reverse"):
+            confirm_msg = (
+                "آیا از لغو این موعد پرداخت نقدی زمان‌بندی‌شده مطمئن هستید؟"
+                if action == "cancel"
+                else "آیا از ابطال / برگشت این پرداخت نقدی مطمئن هستید؟ (رویداد معکوس در تاریخچه ثبت می‌شود)"
+            )
+            if QMessageBox.question(self, "تأیید عملیات", confirm_msg, QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+                return
+        op_id = int(self.active_employee["id"]) if self.active_employee and self.active_employee.get("id") else None
+        op_name = str(self.active_employee.get("name") or "") if self.active_employee else "مدیر سیستم"
+        try:
+            self.db.update_scheduled_or_cash_event(
+                event_uid,
+                action,
+                operator_id=op_id,
+                operator_name=op_name,
+            )
+            self.refresh_all_data()
+        except Exception as exc:
+            QMessageBox.warning(self, "خطا در عملیات رویداد نقدی", str(exc))
+
+    def _open_bounced_check_recovery_dialog(self, table: QTableWidget):
+        """Open shared RTL dialog for bounced-check recovery (cash, replacement check, cleared, pending)."""
+        if not self._require_license_write_allowed():
+            return
+        if not self._require_license_feature("checks_manage"):
+            return
+        items = table.selectedItems() if table is not None else []
+        if not items:
+            QMessageBox.warning(self, "انتخاب چک", "ابتدا یک چک را از جدول چک‌ها انتخاب کنید.")
+            return
+        r = items[0].row()
+        check_id = int(table.item(r, 0).text())
+        inv_txt = table.item(r, 1).text() if table.item(r, 1) else "-"
+        party_txt = table.item(r, 2).text() if table.item(r, 2) else "-"
+        amt_txt = table.item(r, 4).text() if table.item(r, 4) else "0"
+        try:
+            default_amt = int(amt_txt.replace(",", "").strip() or 0)
+        except ValueError:
+            default_amt = 0
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("جبران یا پیگیری چک")
+        dlg.setLayoutDirection(Qt.RightToLeft)
+        dlg.setMinimumWidth(460)
+        v_d = QVBoxLayout(dlg)
+        v_d.addWidget(QLabel(f"فاکتور: {inv_txt}   |   طرف حساب: {party_txt}   |   مبلغ چک: {amt_txt} تومان"))
+        grid_d = QGridLayout()
+        cb_method = QComboBox()
+        cb_method.addItem("پرداخت نقدی جایگزین", "cash")
+        cb_method.addItem("ثبت چک جایگزین جدید", "replacement_check")
+        cb_method.addItem("وصول مجدد همین چک", "cleared")
+        cb_method.addItem("بازگشت به وضعیت در انتظار وصول", "pending")
+        is_sup_chk = table is getattr(self, "tbl_supplier_checks", None)
+        pr_rec = PriceInput(self.db)
+        pr_rec.set_value(default_amt)
+        rec_wrap, vc_rec = self._wrap_price_with_variance(
+            pr_rec,
+            context=pricing_domain.CONTEXT_PURCHASE if is_sup_chk else pricing_domain.CONTEXT_CUSTOMER,
+            scope="total",
+            is_settlement_field=True,
+        )
+        pr_rec.valueChanged.connect(
+            lambda _v=0: vc_rec.set_comparison(pr_rec.get_value(), default_amt if default_amt > 0 else pr_rec.get_value())
+        )
+        dt_rec = JalaliDateEdit(default_today=True, parent=dlg)
+        ed_ref = SmartLineEdit("")
+        ed_ref.setPlaceholderText("شماره چک جایگزین / کد پیگیری...")
+        dt_rep_due = JalaliDateEdit(default_today=True, parent=dlg)
+        dt_rep_due.setEnabled(False)
+        ed_note = SmartLineEdit("")
+        ed_note.setPlaceholderText("توضیحات جبران یا پیگیری...")
+
+        def _toggle_fields():
+            m = cb_method.currentData()
+            dt_rep_due.setEnabled(m == "replacement_check")
+            pr_rec.setEnabled(m in ("cash", "replacement_check"))
+            if pr_rec.isEnabled():
+                vc_rec.set_comparison(pr_rec.get_value(), default_amt if default_amt > 0 else pr_rec.get_value())
+            else:
+                vc_rec.set_comparison(0, 0)
+
+        cb_method.currentIndexChanged.connect(_toggle_fields)
+        _toggle_fields()
+
+        grid_d.addWidget(QLabel("روش جبران:"), 0, 0)
+        grid_d.addWidget(cb_method, 0, 1)
+        grid_d.addWidget(QLabel("مبلغ (تومان):"), 1, 0)
+        grid_d.addWidget(rec_wrap, 1, 1)
+        grid_d.addWidget(QLabel("تاریخ جبران / وصول:"), 2, 0)
+        grid_d.addWidget(dt_rec, 2, 1)
+        grid_d.addWidget(QLabel("سررسید چک جایگزین:"), 3, 0)
+        grid_d.addWidget(dt_rep_due, 3, 1)
+        grid_d.addWidget(QLabel("شماره ارجاع / چک:"), 4, 0)
+        grid_d.addWidget(ed_ref, 4, 1)
+        grid_d.addWidget(QLabel("توضیحات:"), 5, 0)
+        grid_d.addWidget(ed_note, 5, 1)
+        v_d.addLayout(grid_d)
+
+        btns = QHBoxLayout()
+        btn_ok = QPushButton("✅ ثبت جبران")
+        btn_ok.setObjectName("btnSuccess")
+        btn_cancel = QPushButton("انصراف")
+        btn_cancel.setObjectName("btnSecondary")
+        btn_cancel.clicked.connect(dlg.reject)
+        btn_ok.clicked.connect(dlg.accept)
+        btns.addStretch(1)
+        btns.addWidget(btn_ok)
+        btns.addWidget(btn_cancel)
+        v_d.addLayout(btns)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        op_id = int(self.active_employee["id"]) if self.active_employee and self.active_employee.get("id") else None
+        op_name = str(self.active_employee.get("name") or "") if self.active_employee else "مدیر سیستم"
+        try:
+            self.db.recover_bounced_check(
+                check_id,
+                str(cb_method.currentData() or "cash"),
+                int(pr_rec.get_value()) if pr_rec.isEnabled() else None,
+                replacement_due_date=dt_rep_due.get_date() or self.get_today_date_str(),
+                replacement_reference=ed_ref.text().strip(),
+                payment_date=dt_rec.get_date() or self.get_today_date_str(),
+                operator_id=op_id,
+                operator_name=op_name,
+                note=ed_note.text().strip(),
+                variance_choice=vc_rec.current_choice(),
+            )
+            self.refresh_all_data()
+            QMessageBox.information(self, "جبران ثبت شد", "عملیات جبران و به‌روزرسانی چک با موفقیت ثبت شد.")
+        except Exception as exc:
+            QMessageBox.warning(self, "خطا در جبران چک", str(exc))
+
     def _populate_supplier_detail_tables(self, data: dict):
         sup = data.get("supplier") or {}
+        batches = data.get("batches", [])
+        tot_sup_amt = sum(int(b.get("total_amount") or 0) for b in batches)
+        tot_sup_paid = sum(int(b.get("paid_amount") or 0) for b in batches)
+        net_sup_bal = tot_sup_amt - tot_sup_paid
+        _, dir_txt = settlement_domain.party_balance_label("supplier", net_sup_bal, detailed=True)
         if hasattr(self, "lbl_selected_supplier_banner"):
             if not sup:
-                self.lbl_selected_supplier_banner.setText("نمایش فاکتورها، اقساط و چک‌های همه تأمین‌کنندگان")
+                self.lbl_selected_supplier_banner.setText(
+                    f"همه تأمین‌کنندگان  |  جمع کل: {tot_sup_amt:,} ت  |  پرداختی: {tot_sup_paid:,} ت  |  {abs(net_sup_bal):,} ت ({dir_txt})"
+                )
             else:
                 sname = sup.get("name") or "-"
                 sphone = sup.get("phone") or "-"
                 self.lbl_selected_supplier_banner.setText(
-                    f"تأمین‌کننده انتخابی: {sname}   |   تلفن: {sphone}"
+                    f"تأمین‌کننده: {sname} ({sphone})  |  جمع: {tot_sup_amt:,} ت  |  پرداختی: {tot_sup_paid:,} ت  |  {abs(net_sup_bal):,} ت ({dir_txt})"
                 )
         if hasattr(self, "tbl_supplier_batches"):
             b_rows = []
-            for b in data.get("batches", []):
+            for b in batches:
                 tot_amt = int(b.get("total_amount") or 0)
                 paid_amt = int(b.get("paid_amount") or 0)
+                rem_amt = tot_amt - paid_amt
+                _, b_dir_lbl = settlement_domain.party_balance_label("supplier", rem_amt, detailed=True)
+                rem_txt = f"{abs(rem_amt):,} ({b_dir_lbl})" if rem_amt != 0 else "۰"
                 st_norm = normalize_settlement_status_label(
                     b.get("settlement_status") or "", b.get("payment_type") or "", paid_amt, tot_amt
                 )
                 sub_norm = resolve_detailed_settlement_subtype(
                     b.get("payment_type") or "", st_norm, b.get("settlement_subtype") or "", is_purchase=True
                 )
+                timing_lbl = str(b.get("timing_state") or "").strip() or ("—" if st_norm == settlement_domain.PROGRESS_SETTLED else "")
                 b_rows.append([
                     b.get("purchase_invoice_code") or b.get("batch_code") or "-",
                     b.get("invoice_number") or "-",
+                    b.get("party_name") or "-",
                     b.get("purchase_date") or "-",
                     b.get("product_label") or "-",
                     int(b.get("initial_qty") or 0),
                     f"{tot_amt:,}",
                     f"{paid_amt:,}",
+                    rem_txt,
                     sub_norm,
                     st_norm,
+                    timing_lbl,
                 ])
-            self._populate_table_safely(self.tbl_supplier_batches, b_rows, highlight_col=8)
+            self._populate_table_safely(self.tbl_supplier_batches, b_rows, highlight_col=10)
+        self._populate_party_cash_tab("supplier", data)
         if hasattr(self, "tbl_supplier_installments"):
-            st_fa = {"pending": "در انتظار", "partial": "پرداخت جزئی", "paid": "پرداخت‌شده"}
             i_rows = []
             for ins in data.get("installments", []):
                 due_v = int(ins.get("due_amount") or 0)
                 paid_v = int(ins.get("paid_amount") or 0)
                 rem_v = max(0, due_v - paid_v)
+                raw_st = str(ins.get("status") or "pending")
+                st_lbl = (
+                    settlement_domain.PROGRESS_SETTLED
+                    if raw_st == "paid" or rem_v == 0
+                    else (settlement_domain.PROGRESS_PARTIAL if raw_st == "partial" or paid_v > 0 else settlement_domain.PROGRESS_UNSETTLED)
+                )
+                timing_v = str(ins.get("timing_state") or "").strip() or (
+                    "—" if rem_v == 0 else settlement_domain.evaluate_due_timing(ins.get("due_date"), is_paid=(rem_v == 0))
+                )
                 i_rows.append([
                     int(ins["id"]),
                     ins.get("purchase_invoice_code") or "-",
+                    ins.get("party_name") or "-",
                     int(ins.get("installment_no") or 1),
                     ins.get("due_date") or "-",
                     f"{due_v:,}",
                     f"{paid_v:,}",
                     f"{rem_v:,}",
-                    st_fa.get(str(ins.get("status") or "pending"), str(ins.get("status") or "-")),
+                    st_lbl,
+                    timing_v or "—",
                     ins.get("paid_date") or "-",
                 ])
-            self._populate_table_safely(self.tbl_supplier_installments, i_rows, highlight_col=7)
+            self._populate_table_safely(self.tbl_supplier_installments, i_rows, highlight_col=8)
         if hasattr(self, "tbl_supplier_checks"):
             st_fa_map = {"pending": "در انتظار وصول", "cleared": "وصول شده", "bounced": "برگشتی"}
             chk_source = data.get("checks")
             if chk_source is None:
                 all_chk = self.db.list_checks(direction="payable")
                 sup_id = sup.get("id")
-                sup_name = sup.get("name")
                 chk_source = [
                     ch for ch in all_chk
-                    if not sup_id or ch.get("supplier_id") == sup_id or ch.get("party_name") == sup_name
+                    if sup_id is None or ch.get("supplier_id") == sup_id
                 ]
             chk_rows = []
             for ch in chk_source:
@@ -12110,12 +13668,15 @@ class MainWindow(QMainWindow):
                     int(ch["id"]),
                     ch.get("invoice_number") or "-",
                     ch.get("party_name") or "-",
+                    ch.get("check_number") or "-",
                     f"{int(ch.get('amount') or 0):,}",
                     ch.get("due_date") or "-",
                     st_fa_map.get(st_code, st_code),
+                    str(ch.get("timing_state") or "—") if st_code != "cleared" else "—",
                     ch.get("cleared_date") or "-",
+                    ch.get("notes") or "-",
                 ])
-            self._populate_table_safely(self.tbl_supplier_checks, chk_rows, highlight_col=5)
+            self._populate_table_safely(self.tbl_supplier_checks, chk_rows, highlight_col=6)
 
     def _on_supplier_installment_selected(self):
         items = self.tbl_supplier_installments.selectedItems()
@@ -12133,7 +13694,11 @@ class MainWindow(QMainWindow):
             ).fetchone()
         if row:
             self._selected_supplier_installment_row_version = int(row["row_version"] or 1)
-            self.pr_sup_inst_pay_amt.set_value(max(0, int(row["due_amount"]) - int(row["paid_amount"])))
+            rem_sup = max(0, int(row["due_amount"]) - int(row["paid_amount"]))
+            self._sup_inst_rem_due = rem_sup
+            self.pr_sup_inst_pay_amt.set_value(rem_sup)
+            if hasattr(self, "vc_sup_inst_pay"):
+                self.vc_sup_inst_pay.set_comparison(rem_sup, rem_sup)
 
     def _pay_selected_supplier_installment(self):
         if not self._require_license_feature("supplier_installments"):
@@ -12157,6 +13722,7 @@ class MainWindow(QMainWindow):
                 notes=self.ed_sup_inst_pay_note.text().strip(),
                 operator_name=op,
                 expected_row_version=getattr(self, "_selected_supplier_installment_row_version", None),
+                variance_choice=self.vc_sup_inst_pay.current_choice() if hasattr(self, "vc_sup_inst_pay") else "",
             )
             self.ed_sup_inst_pay_note.clear()
             self.refresh_all_data()
@@ -12164,7 +13730,17 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "خطا در ثبت پرداخت قسط", str(exc))
 
+    def _clear_supplier_form(self):
+        self.selected_supplier_id = None
+        self._selected_supplier_row_version = None
+        self.ed_sup_name.clear()
+        self.ed_sup_phone.clear()
+        self.ed_sup_addr.clear()
+        self.tbl_suppliers.clearSelection()
+
     def _update_supplier(self):
+        if not self._require_license_write_allowed():
+            return
         if not self.selected_supplier_id:
             QMessageBox.warning(
                 self, "انتخاب تأمین‌کننده", "ابتدا یک تأمین‌کننده را از جدول انتخاب کنید."
@@ -12373,12 +13949,34 @@ class MainWindow(QMainWindow):
         tab_csales = QWidget()
         v_sales = QVBoxLayout(tab_csales)
         self.tbl_cust_sales = self._create_table(
-            ["شناسه فاکتور فروش", "تاریخ فروش", "کالا", "تعداد", "مبلغ کل (تومان)", "پرداختی (تومان)", "نوع فروش", "وضعیت تسویه"]
+            [
+                "شناسه فاکتور فروش",
+                "مشتری",
+                "تاریخ فروش",
+                "کالا",
+                "تعداد",
+                "مبلغ کل (تومان)",
+                "پرداختی (تومان)",
+                "مانده و جهت حساب",
+                "نحوه تسویه",
+                "وضعیت تسویه",
+                "زمان‌بندی پرداخت",
+            ]
         )
         self.tbl_cust_sales.setMinimumHeight(220)
         v_sales.addWidget(self.tbl_cust_sales)
         cs_bar = QHBoxLayout()
-        self.btn_print_cust_sales = QPushButton("🖨️ چاپ فاکتورهای مشتری")
+        cs_bar.addWidget(self._attach_table_search_input(self.tbl_cust_sales, "cust_sales", "🔍 جست‌وجو در فاکتورهای مشتری..."), 1)
+        btn_cust_inv_detail = QPushButton("جزئیات")
+        btn_cust_inv_detail.setObjectName("btnSecondary")
+        btn_cust_inv_detail.clicked.connect(lambda: self._show_party_invoice_details(self.tbl_cust_sales, "فاکتور فروش/خدمت مشتری"))
+        cs_bar.addWidget(btn_cust_inv_detail)
+        btn_cust_inv_cash = QPushButton("تسویه نقدی")
+        btn_cust_inv_cash.setObjectName("btnSuccess")
+        btn_cust_inv_cash.clicked.connect(lambda: self._open_party_invoice_cash_settle(self.tbl_cust_sales, self.cust_detail_tabs, getattr(self, "cb_cust_cash_invoice", None)))
+        cs_bar.addWidget(btn_cust_inv_cash)
+        self.btn_print_cust_sales = QPushButton("چاپ")
+        self.btn_print_cust_sales.setToolTip("چاپ فاکتورهای مشتری")
         self.btn_print_cust_sales.setObjectName("btnSecondary")
         self.btn_print_cust_sales.clicked.connect(
             lambda: self._print_detail_table(
@@ -12389,21 +13987,77 @@ class MainWindow(QMainWindow):
             )
         )
         cs_bar.addWidget(self.btn_print_cust_sales)
-        cs_bar.addStretch(1)
         v_sales.addLayout(cs_bar)
-        self.cust_detail_tabs.addTab(tab_csales, "🧾 فاکتورهای مشتری")
+        self.cust_detail_tabs.addTab(tab_csales, "فاکتورها")
+
+        tab_ccash = self._build_party_cash_tab("customer")
+        self.cust_detail_tabs.addTab(tab_ccash, "نقدی")
+
+        tab_cchk = QWidget()
+        v_cchk = QVBoxLayout(tab_cchk)
+        self.tbl_cust_checks = self._create_table(
+            ["شناسه چک", "شناسه فاکتور فروش", "مشتری", "شماره چک", "مبلغ چک (تومان)", "سررسید چک", "وضعیت چک", "زمان‌بندی وصول", "تاریخ وصول", "توضیحات"]
+        )
+        self.tbl_cust_checks.setMinimumHeight(220)
+        v_cchk.addWidget(self.tbl_cust_checks)
+        chk_bar = QHBoxLayout()
+        chk_bar.addWidget(self._attach_table_search_input(self.tbl_cust_checks, "cust_checks", "🔍 جست‌وجو در چک‌های مشتری..."), 1)
+        btn_cust_chk_clear = QPushButton("✅ وصول شد")
+        btn_cust_chk_clear.setObjectName("btnSuccess")
+        btn_cust_chk_clear.clicked.connect(lambda: self._update_selected_check_status(self.tbl_cust_checks, "cleared"))
+        btn_cust_chk_bounce = QPushButton("❌ برگشت خورد")
+        btn_cust_chk_bounce.setObjectName("btnDanger")
+        btn_cust_chk_bounce.clicked.connect(lambda: self._update_selected_check_status(self.tbl_cust_checks, "bounced"))
+        btn_cust_chk_pending = QPushButton("⏳ در انتظار وصول")
+        btn_cust_chk_pending.setObjectName("btnSecondary")
+        btn_cust_chk_pending.clicked.connect(lambda: self._update_selected_check_status(self.tbl_cust_checks, "pending"))
+        btn_cust_chk_recover = QPushButton("🔄 جبران چک برگشتی")
+        btn_cust_chk_recover.setObjectName("btnSecondary")
+        btn_cust_chk_recover.clicked.connect(lambda: self._open_bounced_check_recovery_dialog(self.tbl_cust_checks))
+        self.btn_print_cust_checks = QPushButton("چاپ")
+        self.btn_print_cust_checks.setToolTip("چاپ چک‌های مشتری")
+        self.btn_print_cust_checks.setObjectName("btnSecondary")
+        self.btn_print_cust_checks.clicked.connect(
+            lambda: self._print_detail_table(
+                self.tbl_cust_checks,
+                "checks",
+                "گزارش چک‌های مشتری",
+                getattr(self, "lbl_selected_customer_banner", None),
+            )
+        )
+        chk_bar.addWidget(btn_cust_chk_clear)
+        chk_bar.addWidget(btn_cust_chk_bounce)
+        chk_bar.addWidget(btn_cust_chk_pending)
+        chk_bar.addWidget(btn_cust_chk_recover)
+        chk_bar.addWidget(self.btn_print_cust_checks)
+        v_cchk.addLayout(chk_bar)
+        self.cust_detail_tabs.addTab(tab_cchk, "چکی")
 
         tab_cinst = QWidget()
         v_inst = QVBoxLayout(tab_cinst)
         self.tbl_cust_installments = self._create_table(
-            ["شناسه قسط", "شناسه فاکتور فروش", "شماره قسط", "سررسید", "مبلغ قسط (تومان)", "پرداختی (تومان)", "مانده قسط (تومان)", "وضعیت", "تاریخ پرداخت"]
+            ["شناسه قسط", "شناسه فاکتور فروش", "مشتری", "شماره قسط", "سررسید", "مبلغ قسط (تومان)", "پرداختی (تومان)", "مانده قسط (تومان)", "وضعیت", "زمان‌بندی پرداخت", "تاریخ پرداخت"]
         )
         self.tbl_cust_installments.setMinimumHeight(220)
         self.tbl_cust_installments.itemSelectionChanged.connect(self._on_installment_selected)
         v_inst.addWidget(self.tbl_cust_installments)
 
         pay_bar = QHBoxLayout()
+        pay_bar.addWidget(self._attach_table_search_input(self.tbl_cust_installments, "cust_installments", "🔍 جست‌وجو در اقساط مشتری..."), 1)
         self.pr_inst_pay_amt = PriceInput(self.db)
+        cust_pay_amt_wrap, self.vc_cust_inst_pay = self._wrap_price_with_variance(
+            self.pr_inst_pay_amt,
+            context=pricing_domain.CONTEXT_CUSTOMER,
+            scope="total",
+            is_settlement_field=True,
+        )
+        self._cust_inst_rem_due = 0
+        self.pr_inst_pay_amt.valueChanged.connect(
+            lambda _v=0: self.vc_cust_inst_pay.set_comparison(
+                self.pr_inst_pay_amt.get_value(),
+                getattr(self, "_cust_inst_rem_due", 0) or self.pr_inst_pay_amt.get_value(),
+            )
+        )
         self.dt_inst_pay_date = JalaliDateEdit(default_today=True)
         self.ed_inst_pay_note = SmartLineEdit("")
         self.ed_inst_pay_note.setPlaceholderText("یادداشت پرداخت قسط...")
@@ -12411,11 +14065,12 @@ class MainWindow(QMainWindow):
         self.btn_pay_inst.setObjectName("btnSuccess")
         self.btn_pay_inst.clicked.connect(self._pay_selected_installment)
         pay_bar.addWidget(QLabel("مبلغ پرداخت (تومان):"))
-        pay_bar.addWidget(self.pr_inst_pay_amt)
+        pay_bar.addWidget(cust_pay_amt_wrap)
         pay_bar.addWidget(QLabel("تاریخ پرداخت:"))
         pay_bar.addWidget(self.dt_inst_pay_date)
         pay_bar.addWidget(self.ed_inst_pay_note, 1)
-        self.btn_print_cust_inst = QPushButton("🖨️ چاپ")
+        self.btn_print_cust_inst = QPushButton("چاپ")
+        self.btn_print_cust_inst.setToolTip("چاپ اقساط مشتری")
         self.btn_print_cust_inst.setObjectName("btnSecondary")
         self.btn_print_cust_inst.clicked.connect(
             lambda: self._print_detail_table(
@@ -12428,38 +14083,7 @@ class MainWindow(QMainWindow):
         pay_bar.addWidget(self.btn_pay_inst)
         pay_bar.addWidget(self.btn_print_cust_inst)
         v_inst.addLayout(pay_bar)
-        self.cust_detail_tabs.addTab(tab_cinst, "📅 دفتر اقساط")
-
-        tab_cchk = QWidget()
-        v_cchk = QVBoxLayout(tab_cchk)
-        self.tbl_cust_checks = self._create_table(
-            ["شناسه چک", "شناسه فاکتور فروش", "مبلغ چک (تومان)", "سررسید چک", "وضعیت چک", "تاریخ وصول", "توضیحات"]
-        )
-        self.tbl_cust_checks.setMinimumHeight(220)
-        v_cchk.addWidget(self.tbl_cust_checks)
-        chk_bar = QHBoxLayout()
-        btn_cust_chk_clear = QPushButton("✅ وصول شد")
-        btn_cust_chk_clear.setObjectName("btnSuccess")
-        btn_cust_chk_clear.clicked.connect(lambda: self._update_selected_check_status(self.tbl_cust_checks, "cleared"))
-        btn_cust_chk_bounce = QPushButton("❌ برگشت خورد")
-        btn_cust_chk_bounce.setObjectName("btnDanger")
-        btn_cust_chk_bounce.clicked.connect(lambda: self._update_selected_check_status(self.tbl_cust_checks, "bounced"))
-        self.btn_print_cust_checks = QPushButton("🖨️ چاپ چک‌ها")
-        self.btn_print_cust_checks.setObjectName("btnSecondary")
-        self.btn_print_cust_checks.clicked.connect(
-            lambda: self._print_detail_table(
-                self.tbl_cust_checks,
-                "checks",
-                "گزارش چک‌های مشتری",
-                getattr(self, "lbl_selected_customer_banner", None),
-            )
-        )
-        chk_bar.addWidget(btn_cust_chk_clear)
-        chk_bar.addWidget(btn_cust_chk_bounce)
-        chk_bar.addWidget(self.btn_print_cust_checks)
-        chk_bar.addStretch(1)
-        v_cchk.addLayout(chk_bar)
-        self.cust_detail_tabs.addTab(tab_cchk, "🧾 چک‌های مشتریان")
+        self.cust_detail_tabs.addTab(tab_cinst, "اقساطی")
 
         v_ledger.addWidget(self.cust_detail_tabs)
         v_c_ledger.addWidget(gb_ledger, 1)
@@ -12530,65 +14154,90 @@ class MainWindow(QMainWindow):
 
     def _populate_customer_detail_tables(self, data: dict):
         cust = data.get("customer") or {}
+        sales_list = data.get("sales", [])
+        tot_c_amt = sum(int(s.get("total_amount") or 0) for s in sales_list)
+        tot_c_paid = 0
+        seen_c_inv: set[tuple[str, str]] = set()
+        for s in sales_list:
+            gk = (str(s.get("record_kind") or "sale"), str(s.get("invoice_number") or f"row-{s.get('id')}"))
+            if s.get("invoice_paid_amount") is not None:
+                if gk not in seen_c_inv:
+                    seen_c_inv.add(gk)
+                    tot_c_paid += int(s.get("invoice_paid_amount") or 0)
+            else:
+                tot_c_paid += int(s.get("paid_amount") or 0)
+        net_c_bal = tot_c_amt - tot_c_paid
+        _, c_dir_txt = settlement_domain.party_balance_label("customer", net_c_bal, detailed=True)
         if hasattr(self, "lbl_selected_customer_banner"):
             if not cust:
-                self.lbl_selected_customer_banner.setText("نمایش فاکتورها، اقساط و چک‌های همه مشتریان")
+                self.lbl_selected_customer_banner.setText(
+                    f"همه مشتریان  |  جمع کل: {tot_c_amt:,} ت  |  دریافتی: {tot_c_paid:,} ت  |  {abs(net_c_bal):,} ت ({c_dir_txt})"
+                )
             else:
                 cname = cust.get("name") or "-"
                 cphone = cust.get("phone") or "-"
                 self.lbl_selected_customer_banner.setText(
-                    f"مشتری انتخابی: {cname}   |   تلفن: {cphone}"
+                    f"مشتری: {cname} ({cphone})  |  جمع: {tot_c_amt:,} ت  |  دریافتی: {tot_c_paid:,} ت  |  {abs(net_c_bal):,} ت ({c_dir_txt})"
                 )
         sales_rows = []
-        for s in data.get("sales", []):
+        for s in sales_list:
             tot_amt = int(s.get("total_amount") or 0)
             paid_amt = int(s.get("paid_amount") or 0)
+            rem_amt = tot_amt - paid_amt
+            _, s_dir_lbl = settlement_domain.party_balance_label("customer", rem_amt, detailed=True)
+            rem_txt = f"{abs(rem_amt):,} ({s_dir_lbl})" if rem_amt != 0 else "۰"
             st_norm = normalize_settlement_status_label(
                 s.get("settlement_status") or "", s.get("payment_type") or "", paid_amt, tot_amt
             )
             sub_norm = resolve_detailed_settlement_subtype(
                 s.get("payment_type") or "", st_norm, s.get("settlement_subtype") or ""
             )
+            timing_lbl = str(s.get("timing_state") or "").strip() or ("—" if st_norm == settlement_domain.PROGRESS_SETTLED else "")
             sales_rows.append([
                 s.get("invoice_number") or "-",
+                s.get("party_name") or "-",
                 s.get("sale_datetime") or "-",
                 s.get("product_label") or "-",
                 int(s.get("qty") or 0),
                 f"{tot_amt:,}",
                 f"{paid_amt:,}",
+                rem_txt,
                 sub_norm,
                 st_norm,
+                timing_lbl,
             ])
-        self._populate_table_safely(self.tbl_cust_sales, sales_rows)
+        self._populate_table_safely(self.tbl_cust_sales, sales_rows, highlight_col=9)
+        self._populate_party_cash_tab("customer", data)
 
-        today = self.get_today_date_str()[:10]
         inst_rows = []
         for ip in data.get("installments", []):
             due_amt = int(ip.get("due_amount") or 0)
             paid_amt = int(ip.get("paid_amount") or 0)
             rem_amt = max(0, due_amt - paid_amt)
             raw_st = str(ip.get("status") or "pending")
+            st_lbl = (
+                settlement_domain.PROGRESS_SETTLED
+                if raw_st == "paid" or rem_amt == 0
+                else (settlement_domain.PROGRESS_PARTIAL if raw_st == "partial" or paid_amt > 0 else settlement_domain.PROGRESS_UNSETTLED)
+            )
             due_d = str(ip.get("due_date") or "")
-            if raw_st == "paid":
-                st_fa = "پرداخت‌شده"
-            elif today and due_d[:10] < today:
-                st_fa = "معوق (گذشته از سررسید)"
-            elif raw_st == "partial":
-                st_fa = "پرداخت جزئی"
-            else:
-                st_fa = "در انتظار سررسید"
+            timing_v = str(ip.get("timing_state") or "").strip() or (
+                "—" if rem_amt == 0 else settlement_domain.evaluate_due_timing(due_d, is_paid=(rem_amt == 0))
+            )
             inst_rows.append([
                 int(ip["id"]),
                 ip.get("invoice_number") or "-",
+                ip.get("party_name") or "-",
                 int(ip.get("installment_no") or 1),
                 due_d or "-",
                 f"{due_amt:,}",
                 f"{paid_amt:,}",
                 f"{rem_amt:,}",
-                st_fa,
+                st_lbl,
+                timing_v or "—",
                 ip.get("paid_date") or "-",
             ])
-        self._populate_table_safely(self.tbl_cust_installments, inst_rows)
+        self._populate_table_safely(self.tbl_cust_installments, inst_rows, highlight_col=8)
         self.selected_installment_id = None
         self._selected_installment_row_version = None
 
@@ -12600,13 +14249,16 @@ class MainWindow(QMainWindow):
                 chk_rows.append([
                     int(ch["id"]),
                     ch.get("invoice_number") or "-",
+                    ch.get("party_name") or "-",
+                    ch.get("check_number") or "-",
                     f"{int(ch.get('amount') or 0):,}",
                     ch.get("due_date") or "-",
                     st_fa_map.get(st_code, st_code),
+                    str(ch.get("timing_state") or "—") if st_code != "cleared" else "—",
                     ch.get("cleared_date") or "-",
                     ch.get("notes") or "-",
                 ])
-            self._populate_table_safely(self.tbl_cust_checks, chk_rows, highlight_col=4)
+            self._populate_table_safely(self.tbl_cust_checks, chk_rows, highlight_col=6)
 
     def _update_selected_check_status(self, table: QTableWidget, new_status: str):
         if not self._require_license_write_allowed():
@@ -12619,10 +14271,11 @@ class MainWindow(QMainWindow):
             return
         r = items[0].row()
         cid = int(table.item(r, 0).text())
+        op_id = int(self.active_employee["id"]) if self.active_employee and self.active_employee.get("id") else None
         op = str(self.active_employee.get("name") or "") if self.active_employee else "مدیر سیستم"
         c_date = self.get_today_date_str() if new_status == "cleared" else ""
         try:
-            self.db.update_check_status(cid, new_status, cleared_date=c_date, operator_name=op)
+            self.db.update_check_status(cid, new_status, cleared_date=c_date, operator_name=op, operator_id=op_id)
             self.refresh_all_data()
         except Exception as exc:
             QMessageBox.warning(self, "خطا در تغییر وضعیت چک", str(exc))
@@ -12721,7 +14374,10 @@ class MainWindow(QMainWindow):
         if row:
             self._selected_installment_row_version = int(row["row_version"] or 1)
             rem = max(0, int(row["due_amount"]) - int(row["paid_amount"]))
+            self._cust_inst_rem_due = rem
             self.pr_inst_pay_amt.set_value(rem)
+            if hasattr(self, "vc_cust_inst_pay"):
+                self.vc_cust_inst_pay.set_comparison(rem, rem)
 
     def _pay_selected_installment(self):
         if not self._require_license_feature("installments"):
@@ -12745,6 +14401,7 @@ class MainWindow(QMainWindow):
                 notes=self.ed_inst_pay_note.text().strip(),
                 operator_name=op,
                 expected_row_version=self._selected_installment_row_version,
+                variance_choice=self.vc_cust_inst_pay.current_choice() if hasattr(self, "vc_cust_inst_pay") else "",
             )
             self.ed_inst_pay_note.clear()
             self.refresh_all_data()
@@ -12794,7 +14451,11 @@ class MainWindow(QMainWindow):
                 int(r.get("invoice_count") or 0),
                 f"{int(r.get('total_purchases') or 0):,}",
                 f"{int(r.get('total_paid') or 0):,}",
-                f"{int(r.get('remaining_debt') or 0):,}",
+                (
+                    f"{abs(int(r.get('remaining_debt') or 0)):,} ({settlement_domain.party_balance_label('customer', int(r.get('remaining_debt') or 0), detailed=True)[1]})"
+                    if int(r.get('remaining_debt') or 0) != 0
+                    else "0"
+                ),
                 int(r.get("overdue_count") or 0),
                 f"{int(r.get('pending_checks_count') or 0)} ({int(r.get('pending_checks_amount') or 0):,})",
             ]
@@ -12841,7 +14502,7 @@ class MainWindow(QMainWindow):
         self.cb_rep_preset.setCurrentText("همه زمان‌ها")
 
         self.dt_rep_from = JalaliDateEdit(default_today=False)
-        self.dt_rep_from.set_date("1405/01/01")
+        self.dt_rep_from.set_date("1390/01/01")
         self.dt_rep_to = JalaliDateEdit(default_today=True)
 
         self.cb_rep_emp = SearchableComboBox()
@@ -12969,7 +14630,6 @@ class MainWindow(QMainWindow):
             ["همه زمان‌ها", "امروز", "هفته گذشته", "یک ماه گذشته", "سال گذشته", "بازه دستی"]
         )
         self.dt_chart_from = JalaliDateEdit(default_today=False)
-        self.dt_chart_from.set_date("1400/01/01")
         self.dt_chart_to = JalaliDateEdit(default_today=True)
 
         self.cb_chart_top_n = QComboBox()
@@ -13009,7 +14669,8 @@ class MainWindow(QMainWindow):
         btn_chart_png = QPushButton("🖼️ ذخیره تصویر PNG")
         btn_chart_png.setObjectName("btnSecondary")
         btn_chart_png.clicked.connect(self._export_chart_png)
-        btn_chart_print = QPushButton("🖨️ چاپ / خروجی Word")
+        btn_chart_print = QPushButton("چاپ")
+        btn_chart_print.setToolTip("پیش‌نمایش چاپ و خروجی Word نمودار")
         btn_chart_print.setObjectName("btnSuccess")
         btn_chart_print.clicked.connect(self._print_current_chart_report)
         chart_btns.addWidget(btn_chart_refresh)
@@ -13043,6 +14704,7 @@ class MainWindow(QMainWindow):
         self.dt_chart_to.dateChanged.connect(self._refresh_charts_view)
 
         self._add_scrollable_tab(tab, "📊 گزارش‌های نموداری")
+        self._on_chart_preset_changed()
 
     def _on_chart_metric_auto_type(self):
         metric = self.cb_chart_metric.currentData()
@@ -13066,41 +14728,71 @@ class MainWindow(QMainWindow):
     def _on_chart_preset_changed(self):
         preset = self.cb_chart_preset.currentText()
         cal = self.get_active_calendar()
-        today_g = date.today()
+        tz_name = self.get_active_timezone() if hasattr(self, "get_active_timezone") else datetime_format.DEFAULT_TIMEZONE
+        today_g = datetime_format.today_gregorian(tz_name=tz_name)
 
         def _fmt_offset(days_ago: int) -> str:
             g = today_g - timedelta(days=days_ago)
             y, m, d = datetime_format.from_gregorian_date(g, cal)
             return f"{y:04d}/{m:02d}/{d:02d}"
 
-        if preset == "همه زمان‌ها":
-            self.dt_chart_from.set_date("1990/01/01" if cal == CALENDAR_GREGORIAN else "1400/01/01")
-            self.dt_chart_to.set_date("2100/12/31" if cal == CALENDAR_GREGORIAN else "1600/12/29")
-        elif preset == "امروز":
-            s = _fmt_offset(0)
-            self.dt_chart_from.set_date(s)
-            self.dt_chart_to.set_date(s)
-        elif preset == "هفته گذشته":
-            self.dt_chart_from.set_date(_fmt_offset(7))
-            self.dt_chart_to.set_date(_fmt_offset(0))
-        elif preset == "یک ماه گذشته":
-            self.dt_chart_from.set_date(_fmt_offset(30))
-            self.dt_chart_to.set_date(_fmt_offset(0))
-        elif preset == "سال گذشته":
-            self.dt_chart_from.set_date(_fmt_offset(365))
-            self.dt_chart_to.set_date(_fmt_offset(0))
+        self.dt_chart_from.blockSignals(True)
+        self.dt_chart_to.blockSignals(True)
+        try:
+            if hasattr(self.dt_chart_from, "set_calendar_format"):
+                self.dt_chart_from.set_calendar_format(cal, convert_existing=False)
+            if hasattr(self.dt_chart_to, "set_calendar_format"):
+                self.dt_chart_to.set_calendar_format(cal, convert_existing=False)
+            if preset == "همه زمان‌ها":
+                y_min, y_max = datetime_format.CALENDAR_YEAR_BOUNDS.get(cal, (1390, 1600))
+                max_end_d = datetime_format.get_calendar_month_days(y_max, 12, cal)
+                self.dt_chart_from.set_date(f"{y_min:04d}/01/01")
+                self.dt_chart_to.set_date(f"{y_max:04d}/12/{max_end_d:02d}")
+            elif preset == "امروز":
+                s = _fmt_offset(0)
+                self.dt_chart_from.set_date(s)
+                self.dt_chart_to.set_date(s)
+            elif preset == "هفته گذشته":
+                self.dt_chart_from.set_date(_fmt_offset(7))
+                self.dt_chart_to.set_date(_fmt_offset(0))
+            elif preset == "یک ماه گذشته":
+                self.dt_chart_from.set_date(_fmt_offset(30))
+                self.dt_chart_to.set_date(_fmt_offset(0))
+            elif preset == "سال گذشته":
+                self.dt_chart_from.set_date(_fmt_offset(365))
+                self.dt_chart_to.set_date(_fmt_offset(0))
+        finally:
+            self.dt_chart_from.blockSignals(False)
+            self.dt_chart_to.blockSignals(False)
         self._refresh_charts_view()
 
     def _refresh_charts_view(self):
         if not hasattr(self, "chart_canvas") or not hasattr(self, "db"):
             return
+        eff_lang = self.get_active_language() if hasattr(self, "get_active_language") else "fa"
+        if hasattr(self.chart_canvas, "set_language"):
+            self.chart_canvas.set_language(eff_lang)
         if not self._is_license_feature_enabled("charts_analytics"):
             if hasattr(self, "tbl_charts_summary"):
                 self._populate_table_safely(self.tbl_charts_summary, [])
+            self.chart_canvas.set_data(title="", subtitle="", chart_type="bar", items=[], lang=eff_lang)
             if hasattr(self, "lbl_chart_kpis"):
-                self.lbl_chart_kpis.setText("گزارش‌های نموداری و تحلیلی در سطح لایسنس فعلی غیرفعال است.")
+                self.lbl_chart_kpis.setText(
+                    i18n.translate_ui_text("گزارش‌های نموداری و تحلیلی در سطح لایسنس فعلی غیرفعال است.", eff_lang)
+                )
             return
+        grants = self._permission_grants()
+        if "charts.view" not in grants:
+            if hasattr(self, "tbl_charts_summary"):
+                self._populate_table_safely(self.tbl_charts_summary, [])
+            self.chart_canvas.set_data(title="", subtitle="", chart_type="bar", items=[], lang=eff_lang)
+            if hasattr(self, "lbl_chart_kpis"):
+                self.lbl_chart_kpis.setText("دسترسی به گزارش‌های نموداری برای کاربر فعلی مجاز نیست.")
+            return
+        allow_profit = "dashboard.metric.profit_today" in grants or self._is_full_admin()
         metric = self.cb_chart_metric.currentData() or "best_selling_qty"
+        if not allow_profit and metric in ("most_profitable", "trend_profit"):
+            metric = "best_selling_qty"
         ctype = self.cb_chart_type.currentData() or "bar"
         top_n = int(self.cb_chart_top_n.currentData() or 10)
         cat = self.cb_chart_cat.currentText()
@@ -13120,25 +14812,30 @@ class MainWindow(QMainWindow):
         if metric == "best_selling_qty":
             unit = "عدد"
             for r in data["best_selling"]:
-                items.append({"label": r["label"], "value": r["qty"], "extra": f"فروش: {r['revenue']:,} ت | سود: {r['profit']:,} ت"})
+                extra = f"فروش: {r['revenue']:,} ت" + (f" | سود: {r['profit']:,} ت" if allow_profit else "")
+                items.append({"label": r["label"], "value": r["qty"], "extra": extra})
         elif metric == "best_selling_rev":
             for r in data["best_selling"]:
-                items.append({"label": r["label"], "value": r["revenue"], "extra": f"تعداد: {r['qty']:,} | سود: {r['profit']:,} ت"})
+                extra = f"تعداد: {r['qty']:,}" + (f" | سود: {r['profit']:,} ت" if allow_profit else "")
+                items.append({"label": r["label"], "value": r["revenue"], "extra": extra})
         elif metric == "most_profitable":
             for r in data["most_profitable"]:
                 items.append({"label": r["label"], "value": r["profit"], "extra": f"فروش: {r['revenue']:,} ت | تعداد: {r['qty']:,}"})
         elif metric == "trend_rev":
             for r in data["time_trend"]:
-                items.append({"label": r["date"], "value": r["revenue"], "extra": f"سود: {r['profit']:,} ت | تعداد: {r['qty']:,}"})
+                extra = f"تعداد: {r['qty']:,}" + (f" | سود: {r['profit']:,} ت" if allow_profit else "")
+                items.append({"label": r["date"], "value": r["revenue"], "extra": extra})
         elif metric == "trend_profit":
             for r in data["time_trend"]:
                 items.append({"label": r["date"], "value": r["profit"], "extra": f"فروش: {r['revenue']:,} ت | تعداد: {r['qty']:,}"})
         elif metric == "by_category":
             for r in data["by_category"]:
-                items.append({"label": r["label"], "value": r["revenue"], "extra": f"سود: {r['profit']:,} ت | تعداد: {r['qty']:,}"})
+                extra = f"تعداد: {r['qty']:,}" + (f" | سود: {r['profit']:,} ت" if allow_profit else "")
+                items.append({"label": r["label"], "value": r["revenue"], "extra": extra})
         elif metric == "by_seller":
             for r in data["by_seller"]:
-                items.append({"label": r["label"], "value": r["revenue"], "extra": f"سود: {r['profit']:,} ت | {r['invoices']} فاکتور"})
+                extra = f"{r['invoices']} فاکتور" + (f" | سود: {r['profit']:,} ت" if allow_profit else "")
+                items.append({"label": r["label"], "value": r["revenue"], "extra": extra})
         elif metric == "payment_mix":
             pm = data["payment_mix"]
             items = [
@@ -13156,11 +14853,11 @@ class MainWindow(QMainWindow):
             chart_type=ctype,
             items=items,
             unit_label=unit,
+            lang=eff_lang,
         )
         total_val = sum(float(x["value"]) for x in items)
-        self.lbl_chart_kpis.setText(
-            f"{title}   |   تعداد اقلام: {len(items)}   |   جمع کل شاخص: {int(round(total_val)):,} {unit}"
-        )
+        kpi_raw = f"{title}   |   تعداد اقلام: {len(items)}   |   جمع کل شاخص: {int(round(total_val)):,} {unit}"
+        self.lbl_chart_kpis.setText(i18n.translate_ui_text(kpi_raw, eff_lang) if eff_lang == "en" else kpi_raw)
         tbl_rows = [
             [x["label"], f"{int(round(float(x['value']))):,} {unit}", x.get("extra") or "-"]
             for x in items
@@ -13169,6 +14866,9 @@ class MainWindow(QMainWindow):
 
     def _export_chart_png(self):
         if not self._require_license_feature("charts_analytics"):
+            return
+        if "charts.export" not in self._permission_grants():
+            QMessageBox.warning(self, "عدم دسترسی", "دسترسی خروجی نمودار برای کاربر فعلی مجاز نیست.")
             return
         suggested_png = default_print_filename("Daqiq_Chart", "png", self.get_active_calendar())
         path, _ = QFileDialog.getSaveFileName(
@@ -13189,10 +14889,13 @@ class MainWindow(QMainWindow):
             return None
         if not self._require_license_feature("print_invoices"):
             return None
+        if self.active_employee and "charts.export" not in self._permission_grants() and not self._is_full_admin():
+            QMessageBox.warning(self, "دسترسی محدود", "دسترسی چاپ/خروجی نمودار برای این کاربر فعال نیست.")
+            return None
         headers = [self.tbl_charts_summary.horizontalHeaderItem(c).text() for c in range(self.tbl_charts_summary.columnCount())]
         matrix = [
             [
-                self.tbl_charts_summary.item(r, c).text() if self.tbl_charts_summary.item(r, c) else ""
+                strip_bidi_controls(self.tbl_charts_summary.item(r, c).text()) if self.tbl_charts_summary.item(r, c) else ""
                 for c in range(self.tbl_charts_summary.columnCount())
             ]
             for r in range(self.tbl_charts_summary.rowCount())
@@ -13200,24 +14903,26 @@ class MainWindow(QMainWindow):
         if not matrix:
             QMessageBox.information(self, "چاپ نمودار", "داده‌ای برای چاپ در نمودار فعلی وجود ندارد.")
             return None
-        shop_info = {"shop_name": self.db.get_setting("shop_name", "فروشگاه دقیق"), "print_time": self.get_now_datetime_str()}
+        shop_info = self._build_print_shop_info()
         chart_png = self.chart_canvas.render_png_bytes(width=2400, height=1150, print_bw=True)
         spec = build_section_table_spec(
             "charts",
             headers,
             matrix,
             report_title=self.cb_chart_metric.currentText(),
-            summary_text=self.lbl_chart_kpis.text(),
+            summary_text=strip_bidi_controls(self.lbl_chart_kpis.text()),
             chart_png_bytes=chart_png,
             shop_info=shop_info,
         )
-        def _render_chart(is_a5=True, _spec=spec):
-            return render_spec_to_html(_spec, is_a5=is_a5)
+        def _render_chart(is_a5=True, orientation=None, _spec=spec):
+            return render_spec_to_html(_spec, is_a5=is_a5, orientation=orientation)
         _render_chart.spec = spec
+        dlg_prefix = "Print Preview" if spec.lang == "en" else "پیش‌نمایش چاپ"
         dlg = PrintPreviewDialog(
             _render_chart,
-            title=f"پیش‌نمایش چاپ — {spec.title}",
-            default_paper="A5",
+            title=f"{dlg_prefix} — {spec.title}",
+            default_paper=spec.recommended_paper,
+            default_orientation=spec.recommended_orientation,
             word_export_guard=lambda: self._require_license_feature("word_export"),
             parent=self,
         )
@@ -13226,13 +14931,41 @@ class MainWindow(QMainWindow):
         dlg.exec()
         return dlg
 
+    def _restricted_report_columns(self) -> set[str]:
+        """Columns blocked at service/report boundary for employees lacking cost/profit/module grants."""
+        if not getattr(self, "active_employee", None) or self._is_full_admin():
+            return set()
+        grants = self._permission_grants()
+        restricted: set[str] = set()
+        if "batches.view" not in grants:
+            restricted.update({
+                "قیمت خرید واحد", "بهای تمام‌شده واحد", "بهای تمام‌شده واحد فروش",
+                "هزینه ارتقا واحد", "کل بهای تمام‌شده محموله", "میانگین بهای تمام‌شده",
+                "بهای تمام‌شده / هزینه جانبی", "درصد سود (%) محموله", "درصد بازدهی سرمایه (%)",
+                "بهای کل محموله (تومان)", "هزینه جانبی کل", "پرداخت‌شده خرید",
+                "مانده بدهی خرید", "تأمین‌کننده", "مسئول خرید",
+            })
+        if "dashboard.metric.profit_today" not in grants:
+            restricted.update({
+                "سود واحد", "سود کل", "سود هر واحد", "سود کل فروش",
+                "سود خالص (تومان)", "سود خالص خدمت", "سود خالص خدمات (تومان)", "سود محقق‌شده (تومان)",
+                "سود محقق‌شده فعلی", "سود بالقوه موجودی باقی‌مانده",
+                "کل سود پیش‌بینی‌شده محموله", "سود ناخالص تجمعی (تومان)",
+                "سود حاصل از فروش (تومان)", "مجموع سودآوری برای فروشگاه (تومان)",
+                "سود فروش (تومان)", "سود خدمات (تومان)", "مجموع سودآوری (تومان)",
+                "درصد سود (%)", "درصد سود (%) محموله", "درصد بازدهی سرمایه (%)",
+            })
+        return restricted
+
     def _sync_reports_tab_combo(self):
         if not hasattr(self, "cb_rep_type"):
             return
-        current_rep = self.cb_rep_type.currentText()
+        current_rep = i18n.translate_ui_text(self.cb_rep_type.currentText(), "fa")
         self.cb_rep_type.blockSignals(True)
         self.cb_rep_type.clear()
 
+        candidates = []
+        grants = self._permission_grants() if getattr(self, "active_employee", None) else set(ALL_PERMISSION_KEYS)
         if self._is_scoped_access():
             permission = self._permission_policy(self.active_employee.get("permissions") or "")
             if "ثبت خرید و انبارداری" in permission:
@@ -13253,33 +14986,57 @@ class MainWindow(QMainWindow):
                 ]
             self.cb_rep_type.addItems(allowed_reports)
         else:
-            self.cb_rep_type.addItem("همه (گزارش جامع خرید، فروش و خدمات)")
-            self.cb_rep_type.insertSeparator(self.cb_rep_type.count())
-            self.cb_rep_type.addItems([
-                "۱. گزارش کامل تمام فروش‌ها",
-                "۱۱. گزارش تخفیف‌ها و تشدیدهای فروش",
-                "۱۲. گزارش کامل خدمات انجام‌شده",
-            ])
-            self.cb_rep_type.insertSeparator(self.cb_rep_type.count())
-            self.cb_rep_type.addItems([
-                "۲. گزارش کامل تمام خریدها (محموله‌ها)",
-                "۹. گزارش بدهی به تأمین‌کنندگان",
-            ])
-            self.cb_rep_type.insertSeparator(self.cb_rep_type.count())
-            self.cb_rep_type.addItems([
-                "۳. گزارش موجودی فعلی کالاها",
-                "۴. گزارش موجودی و سود به تفکیک محموله",
-                "۵. گزارش سود تجمعی هر کالا",
-                "۶. گزارش سود و عملکرد هر محموله",
-                "۸. گزارش کالاهای کم‌موجود (نیازمند خرید)",
-            ])
-            self.cb_rep_type.insertSeparator(self.cb_rep_type.count())
-            self.cb_rep_type.addItem("۷. گزارش جامع عملکرد هر کاربر / فروشنده")
-            self.cb_rep_type.addItem("۱۰. گزارش فاکتورهای تسویه‌نشده (طلب و بدهی)")
-            self.cb_rep_type.addItem("۱۳. گزارش اقساط و بدهی مشتریان")
-            self.cb_rep_type.addItem("۱۴. گزارش عملکرد بازه‌ای کاربران")
-            self.cb_rep_type.addItem("۱۵. گزارش پیش‌فاکتورها")
-            self.cb_rep_type.addItem("۱۶. گزارش اقساط تأمین‌کنندگان")
+            candidates = []
+            if {"sales.view", "batches.view", "services.view"}.intersection(grants):
+                candidates.append(("همه (گزارش جامع خرید، فروش و خدمات)", None))
+            if "sales.view" in grants:
+                candidates.extend([
+                    ("۱. گزارش کامل تمام فروش‌ها", None),
+                    ("۱۱. گزارش تخفیف‌ها و تشدیدهای فروش", None),
+                ])
+            if "services.view" in grants:
+                candidates.append(("۱۲. گزارش کامل خدمات انجام‌شده", None))
+            if "batches.view" in grants:
+                candidates.extend([
+                    ("SEP", None),
+                    ("۲. گزارش کامل تمام خریدها (محموله‌ها)", None),
+                    ("۹. گزارش بدهی به تأمین‌کنندگان", None),
+                    ("SEP", None),
+                    ("۳. گزارش موجودی فعلی کالاها", None),
+                    ("۴. گزارش موجودی و سود به تفکیک محموله", None),
+                    ("۵. گزارش سود تجمعی هر کالا", None),
+                    ("۶. گزارش سود و عملکرد هر محموله", None),
+                    ("۸. گزارش کالاهای کم‌موجود (نیازمند خرید)", None),
+                ])
+            elif "products.view" in grants:
+                candidates.extend([
+                    ("SEP", None),
+                    ("۳. گزارش موجودی فعلی کالاها", None),
+                    ("۸. گزارش کالاهای کم‌موجود (نیازمند خرید)", None),
+                ])
+            candidates.append(("SEP", None))
+            if "employees.view" in grants or self._is_full_admin():
+                candidates.append(("۷. گزارش جامع عملکرد هر کاربر / فروشنده", None))
+            candidates.append(("۱۰. گزارش فاکتورهای تسویه‌نشده (طلب و بدهی)", None))
+            if "sales.view" in grants or "services.view" in grants:
+                candidates.append(("۱۳. گزارش اقساط و بدهی مشتریان", None))
+            if "employees.view" in grants or self._is_full_admin():
+                candidates.append(("۱۴. گزارش عملکرد بازه‌ای کاربران", None))
+            if "proforma.view" in grants or "sales.view" in grants:
+                candidates.append(("۱۵. گزارش پیش‌فاکتورها", None))
+            if "suppliers.view" in grants or "batches.view" in grants:
+                candidates.append(("۱۶. گزارش اقساط تأمین‌کنندگان", None))
+        active_lang = self.get_active_language()
+        if not candidates:
+            pass
+        else:
+            for item_lbl, _ in candidates:
+                if item_lbl == "SEP":
+                    if self.cb_rep_type.count() > 0:
+                        self.cb_rep_type.insertSeparator(self.cb_rep_type.count())
+                else:
+                    disp_lbl = i18n.translate_ui_text(item_lbl, active_lang) if active_lang == "en" else item_lbl
+                    self.cb_rep_type.addItem(disp_lbl)
 
         custom_defs = self._get_custom_report_definitions()
         if custom_defs:
@@ -13288,11 +15045,12 @@ class MainWindow(QMainWindow):
                 self.cb_rep_type.addItem(name)
 
         if current_rep:
-            idx = self.cb_rep_type.findText(current_rep)
-            if idx >= 0:
-                self.cb_rep_type.setCurrentIndex(idx)
-            else:
-                self.cb_rep_type.setCurrentIndex(0)
+            match_idx = -1
+            for i in range(self.cb_rep_type.count()):
+                if i18n.translate_ui_text(self.cb_rep_type.itemText(i), "fa") == current_rep:
+                    match_idx = i
+                    break
+            self.cb_rep_type.setCurrentIndex(match_idx if match_idx >= 0 else 0)
         else:
             self.cb_rep_type.setCurrentIndex(0)
         self.cb_rep_type.blockSignals(False)
@@ -13301,45 +15059,52 @@ class MainWindow(QMainWindow):
         preset = self.cb_rep_preset.currentText()
         cal = self.get_active_calendar()
         self._sync_date_widgets_calendar()
-        today_g = date.today()
+        tz_name = self.get_active_timezone() if hasattr(self, "get_active_timezone") else datetime_format.DEFAULT_TIMEZONE
+        today_g = datetime_format.today_gregorian(tz_name=tz_name)
 
         def _fmt_offset(days_ago: int) -> str:
             g = today_g - timedelta(days=days_ago)
             y, m, d = datetime_format.from_gregorian_date(g, cal)
             return f"{y:04d}/{m:02d}/{d:02d}"
 
-        if preset == "همه زمان‌ها":
-            if cal == CALENDAR_GREGORIAN:
-                self.dt_rep_from.set_date("1990/01/01")
-                self.dt_rep_to.set_date("2100/12/31")
-            elif cal == CALENDAR_HIJRI:
-                self.dt_rep_from.set_date("1430/01/01")
-                self.dt_rep_to.set_date("1550/12/29")
-            else:
-                self.dt_rep_from.set_date("1400/01/01")
-                self.dt_rep_to.set_date("1600/12/29")
-        elif preset == "امروز":
-            s = _fmt_offset(0)
-            self.dt_rep_from.set_date(s)
-            self.dt_rep_to.set_date(s)
-        elif preset == "دیروز":
-            s = _fmt_offset(1)
-            self.dt_rep_from.set_date(s)
-            self.dt_rep_to.set_date(s)
-        elif preset == "هفته گذشته":
-            self.dt_rep_from.set_date(_fmt_offset(7))
-            self.dt_rep_to.set_date(_fmt_offset(0))
-        elif preset == "یک ماه گذشته":
-            self.dt_rep_from.set_date(_fmt_offset(30))
-            self.dt_rep_to.set_date(_fmt_offset(0))
-        elif preset == "سال گذشته":
-            self.dt_rep_from.set_date(_fmt_offset(365))
-            self.dt_rep_to.set_date(_fmt_offset(0))
+        self.dt_rep_from.blockSignals(True)
+        self.dt_rep_to.blockSignals(True)
+        try:
+            if preset == "همه زمان‌ها":
+                y_min, y_max = datetime_format.CALENDAR_YEAR_BOUNDS.get(cal, (1390, 1600))
+                max_end_d = datetime_format.get_calendar_month_days(y_max, 12, cal)
+                self.dt_rep_from.set_date(f"{y_min:04d}/01/01")
+                self.dt_rep_to.set_date(f"{y_max:04d}/12/{max_end_d:02d}")
+            elif preset == "امروز":
+                s = _fmt_offset(0)
+                self.dt_rep_from.set_date(s)
+                self.dt_rep_to.set_date(s)
+            elif preset == "دیروز":
+                s = _fmt_offset(1)
+                self.dt_rep_from.set_date(s)
+                self.dt_rep_to.set_date(s)
+            elif preset == "هفته گذشته":
+                self.dt_rep_from.set_date(_fmt_offset(7))
+                self.dt_rep_to.set_date(_fmt_offset(0))
+            elif preset == "یک ماه گذشته":
+                self.dt_rep_from.set_date(_fmt_offset(30))
+                self.dt_rep_to.set_date(_fmt_offset(0))
+            elif preset == "سال گذشته":
+                self.dt_rep_from.set_date(_fmt_offset(365))
+                self.dt_rep_to.set_date(_fmt_offset(0))
+        finally:
+            self.dt_rep_from.blockSignals(False)
+            self.dt_rep_to.blockSignals(False)
 
         self._update_report_live()
 
     def _update_report_live(self):
-        rep_type = self.cb_rep_type.currentText()
+        rep_type = i18n.translate_ui_text(self.cb_rep_type.currentText(), "fa")
+        grants = self._permission_grants() if getattr(self, "active_employee", None) else set(ALL_PERMISSION_KEYS)
+        if getattr(self, "active_employee", None) and "reports.view" not in grants:
+            self._populate_table_safely(self.tbl_report, [])
+            self.lbl_rep_totals.setText("دسترسی مشاهده گزارش‌ها برای کاربر فعلی مجاز نیست.")
+            return
         active_cal = self.get_active_calendar()
         d_from = self.dt_rep_from.get_date()
         d_to = self.dt_rep_to.get_date()
@@ -13359,6 +15124,13 @@ class MainWindow(QMainWindow):
 
         cat = self.cb_rep_cat.currentText().strip()
         q_txt = self.ed_rep_search.text().strip().lower()
+        chk_fa_common = {"pending": "در انتظار وصول", "cleared": "وصول شده", "bounced": "برگشتی"}
+        allow_profit = ("dashboard.metric.profit_today" in grants) or self._is_full_admin()
+        allow_sales = ("sales.view" in grants) or self._is_full_admin()
+        allow_batches = ("batches.view" in grants) or self._is_full_admin()
+        allow_services = ("services.view" in grants) or self._is_full_admin()
+        allow_customers = ("customers.view" in grants) or allow_sales
+        allow_suppliers = ("suppliers.view" in grants) or allow_batches
 
         headers = []
         rows_data = []
@@ -13370,7 +15142,7 @@ class MainWindow(QMainWindow):
                 headers = list(REPORT_AVAILABLE_COLUMNS["همه (گزارش جامع خرید، فروش و خدمات)"])
                 s_rows = conn.execute("""
                     SELECT 'فروش کالا' as t_type, s.invoice_number as ref, s.sale_datetime as dt,
-                           COALESCE(s.updated_at, s.created_at) AS _activity_at,
+                           s.created_at, s.updated_at, COALESCE(s.updated_at, s.created_at) AS _activity_at,
                            p.code, p.category, p.sub_category, (p.brand || ' ' || p.model) as title,
                            COALESCE(NULLIF(s.specifications,''), NULLIF(b.final_specs,''), NULLIF(b.initial_specs,''), '') as specs,
                            e.id as emp_id, e.name as emp_name, s.customer_name as party,
@@ -13379,18 +15151,22 @@ class MainWindow(QMainWindow):
                            (s.total_amount + COALESCE(s.extra_cost_share, 0)) as amt,
                            s.paid_amount as paid, s.total_profit as prof, s.settlement_status as st,
                            s.payment_type as ptype, s.settlement_subtype as sub_st,
-                           s.check_due_date as chk_due, s.check_status as chk_st
+                           s.check_due_date as chk_due, s.check_status as chk_st,
+                           COALESCE(sb.timing_state, '') AS sb_timing,
+                           COALESCE(sb.overpaid_credit, 0) AS sb_overpaid,
+                           ROW_NUMBER() OVER (PARTITION BY s.invoice_number ORDER BY s.id ASC) AS inv_rn
                     FROM sales s
                     JOIN products p ON s.product_id=p.id
                     LEFT JOIN batches b ON s.batch_id=b.id
                     LEFT JOIN employees e ON s.seller_employee_id=e.id
-                """).fetchall()
+                    LEFT JOIN settlement_bundles sb ON sb.ref_type='sale' AND sb.invoice_number=s.invoice_number
+                """).fetchall() if allow_sales else []
 
                 b_rows = conn.execute("""
                     SELECT 'خرید محموله' as t_type,
                            COALESCE(NULLIF(TRIM(b.purchase_invoice_code), ''), b.batch_code) as ref,
                            b.purchase_date as dt,
-                           COALESCE(b.created_at, b.updated_at) AS _activity_at,
+                           b.created_at, b.updated_at, COALESCE(b.updated_at, b.created_at) AS _activity_at,
                            p.code, p.category, p.sub_category, (p.brand || ' ' || p.model) as title,
                            COALESCE(NULLIF(b.final_specs,''), NULLIF(b.initial_specs,''), '') as specs,
                            e.id as emp_id, e.name as emp_name, COALESCE(sup.name,b.supplier_name_snapshot) as party,
@@ -13399,29 +15175,39 @@ class MainWindow(QMainWindow):
                            (b.unit_purchase_price * b.initial_qty + b.extra_cost_total) as amt,
                            b.paid_amount as paid, 0 as prof, b.settlement_status as st,
                            b.payment_type as ptype, b.settlement_subtype as sub_st,
-                           b.check_due_date as chk_due, b.check_status as chk_st
+                           b.check_due_date as chk_due, b.check_status as chk_st,
+                           COALESCE(sb.timing_state, '') AS sb_timing,
+                           COALESCE(sb.overpaid_credit, 0) AS sb_overpaid,
+                           ROW_NUMBER() OVER (PARTITION BY COALESCE(NULLIF(TRIM(b.purchase_invoice_code), ''), b.batch_code) ORDER BY b.id ASC) AS inv_rn
                     FROM batches b
                     JOIN products p ON b.product_id=p.id
                     LEFT JOIN employees e ON b.buyer_employee_id=e.id
                     LEFT JOIN suppliers sup ON b.supplier_id=sup.id
-                """).fetchall()
+                    LEFT JOIN settlement_bundles sb ON sb.ref_type='batch' AND sb.invoice_number=COALESCE(NULLIF(TRIM(b.purchase_invoice_code), ''), b.batch_code)
+                """).fetchall() if allow_batches else []
 
                 srv_rows = conn.execute("""
                     SELECT 'خدمات' as t_type, sr.invoice_number as ref, sr.service_datetime as dt,
-                           COALESCE(sr.updated_at, sr.created_at) AS _activity_at,
+                           sr.created_at, sr.updated_at, COALESCE(sr.updated_at, sr.created_at) AS _activity_at,
                            COALESCE(sc.code, sr.invoice_number, '-') as code, 'خدمات' as category, sr.service_type as sub_category,
                            sr.service_name as title, COALESCE(sr.description, '') as specs, e.id as emp_id, e.name as emp_name,
-                           sr.customer_name as party, 1 as qty, sr.service_fee as u_price,
-                           sr.service_fee as sug_price, sr.side_cost as cost_total,
+                           sr.customer_name as party, COALESCE(sr.qty, 1) as qty,
+                           COALESCE(NULLIF(sr.unit_service_fee, 0), sr.service_fee) as u_price,
+                           COALESCE(NULLIF(sr.historical_tariff, 0), NULLIF(sr.unit_service_fee, 0), sr.service_fee) as sug_price,
+                           COALESCE(NULLIF(sr.extra_cost_share, 0), sr.side_cost, 0) as cost_total,
                            (sr.service_fee + COALESCE(sr.extra_cost_share, 0)) as amt, sr.paid_amount as paid,
                            sr.net_profit as prof, sr.settlement_status as st,
                            sr.payment_type as ptype, sr.settlement_subtype as sub_st,
                            sr.check_due_date as chk_due, sr.check_status as chk_st,
-                           sr.technician_employee_id as technician_id
+                           sr.technician_employee_id as technician_id,
+                           COALESCE(sb.timing_state, '') AS sb_timing,
+                           COALESCE(sb.overpaid_credit, 0) AS sb_overpaid,
+                           ROW_NUMBER() OVER (PARTITION BY sr.invoice_number ORDER BY sr.id ASC) AS inv_rn
                     FROM service_records sr
                     LEFT JOIN service_catalog sc ON sc.id=sr.service_id
                     LEFT JOIN employees e ON sr.seller_employee_id=e.id
-                """).fetchall()
+                    LEFT JOIN settlement_bundles sb ON sb.ref_type='service' AND sb.invoice_number=sr.invoice_number
+                """).fetchall() if allow_services else []
 
                 total_income = 0
                 total_buy = 0
@@ -13435,7 +15221,8 @@ class MainWindow(QMainWindow):
                             continue
                     elif not employee_is_visible(r["emp_id"]):
                         continue
-                    if emp_id and r["emp_id"] != emp_id:
+                    row_tech_id = r["technician_id"] if "technician_id" in r.keys() else None
+                    if emp_id and emp_id not in (r["emp_id"], row_tech_id):
                         continue
                     if cat and cat != "همه دسته‌ها" and r["category"] != cat:
                         continue
@@ -13446,18 +15233,16 @@ class MainWindow(QMainWindow):
                     amt = int(r["amt"])
                     paid = int(r["paid"])
                     rem_balance = receivable_balance(amt, paid, r["st"])
-                    prof = int(r["prof"])
-                    if r["t_type"] == "فروش کالا":
-                        diff_str = format_Signed_diff(r["u_price"], r["sug_price"], r["qty"])
-                    elif r["t_type"] == "خدمات":
-                        adjustment, rem_balance = service_financial_breakdown(
-                            amt, paid, r["st"]
-                        )
-                        diff_str = f"{adjustment:+,}" if adjustment else "0"
-                    else:
-                        diff_str = "0"
+                    prof = int(r["prof"]) if allow_profit else 0
+                    is_buy_row = (r["t_type"] == "خرید محموله")
+                    disc_amt = max(0, (int(r["sug_price"] or 0) - int(r["u_price"] or 0)) * max(1, int(r["qty"] or 1)))
+                    markup_amt = max(0, (int(r["u_price"] or 0) - int(r["sug_price"] or 0)) * max(1, int(r["qty"] or 1)))
+                    overpaid_row = max(0, paid - amt) + (int(r["sb_overpaid"] or 0) if int(r["inv_rn"] or 1) == 1 else 0)
+                    credit_col_v = overpaid_row
+                    debt_col_v = rem_balance
+                    prog_st = settlement_domain.normalize_settlement_status_label(r["st"], r["ptype"], paid, amt)
 
-                    if r["t_type"] == "خرید محموله":
+                    if is_buy_row:
                         total_buy += amt
                     else:
                         total_income += amt
@@ -13469,6 +15254,8 @@ class MainWindow(QMainWindow):
                             r["t_type"],
                             r["ref"],
                             r["dt"],
+                            r["created_at"] or "-",
+                            r["updated_at"] or "-",
                             r["code"],
                             r["category"],
                             r["sub_category"] or "-",
@@ -13478,27 +15265,31 @@ class MainWindow(QMainWindow):
                             r["party"] or "-",
                             r["qty"],
                             f"{int(r['u_price']):,}",
-                            diff_str,
+                            f"{disc_amt:,}",
+                            f"{markup_amt:,}",
                             f"{int(r['cost_total']):,}",
                             f"{amt:,}",
                             f"{paid:,}",
                             f"{rem_balance:,}",
+                            f"{credit_col_v:,}",
+                            f"{debt_col_v:,}",
                             f"{prof:,}",
-                            r["st"],
+                            prog_st,
+                            r["sb_timing"] or "-",
                             resolve_detailed_settlement_subtype(
                                 r["ptype"] or "",
                                 r["st"] or "",
                                 r["sub_st"] or "",
-                                is_purchase=(r["t_type"] == "خرید محموله"),
+                                is_purchase=is_buy_row,
                             ),
                             r["chk_due"] or "-",
-                            {"pending": "در انتظار وصول", "cleared": "وصول شده", "bounced": "برگشتی"}.get(str(r["chk_st"] or ""), "-"),
+                            chk_fa_common.get(str(r["chk_st"] or ""), "-"),
                         ]
                     )
                 summary_text = (
                     f"مجموع فروش و خدمات: {total_income:,} تومان   |   "
-                    f"مجموع خریدها: {total_buy:,} تومان   |   "
-                    f"سود خالص کل: {total_profit:,} تومان"
+                    f"مجموع خریدها: {total_buy:,} تومان"
+                    + (f"   |   سود خالص کل: {total_profit:,} تومان" if allow_profit else "")
                 )
 
             # ۱. گزارش کامل تمام فروش‌ها / ۱۱. تخفیف‌ها و تشدیدهای فروش
@@ -13518,15 +15309,18 @@ class MainWindow(QMainWindow):
                            p.brand, p.model, b.batch_code, b.purchase_invoice_code,
                            b.invoice_number as supplier_invoice_number,
                            b.final_specs, b.initial_specs,
-                           e.name as emp_name
+                           e.name as emp_name,
+                           COALESCE(sb.overpaid_credit, 0) AS sb_overpaid_credit,
+                           COALESCE(sb.timing_state, '') AS sb_timing,
+                           ROW_NUMBER() OVER (PARTITION BY s.invoice_number ORDER BY s.id ASC) AS inv_rn
                     FROM sales s
                     JOIN products p ON s.product_id=p.id
                     JOIN batches b ON s.batch_id=b.id
                     LEFT JOIN employees e ON s.seller_employee_id=e.id
+                    LEFT JOIN settlement_bundles sb ON sb.ref_type='sale' AND sb.invoice_number=s.invoice_number
                     ORDER BY s.updated_at DESC, s.id DESC
-                """).fetchall()
+                """).fetchall() if allow_sales else []
                 sum_sale, sum_prof, sum_disc = 0, 0, 0
-                chk_fa_s = {"pending": "در انتظار وصول", "cleared": "وصول شده", "bounced": "برگشتی"}
                 for r in q:
                     dt = (r["sale_datetime"] or "")[:10]
                     if not datetime_format.is_date_in_range(dt, d_from, d_to, active_cal):
@@ -13544,10 +15338,18 @@ class MainWindow(QMainWindow):
                     extra_s = int(r["extra_cost_share"] or 0)
                     row_tot = int(r["total_amount"]) + extra_s
                     sum_sale += row_tot
-                    sum_prof += int(r["total_profit"])
+                    if allow_profit:
+                        sum_prof += int(r["total_profit"])
                     sum_disc += int(r["total_discount"])
-                    rem_pay = receivable_balance(row_tot, r["paid_amount"], r["settlement_status"])
-                    signed_str = format_Signed_diff(r["actual_unit_price"], r["suggested_unit_price"], r["qty"])
+                    paid_s = int(r["paid_amount"] or 0)
+                    rem_pay = receivable_balance(row_tot, paid_s, r["settlement_status"])
+                    row_disc = int(r["total_discount"] or 0)
+                    row_markup = int(r["price_Markup_unit"] or 0) * int(r["qty"] or 1)
+                    row_credit = max(0, paid_s - row_tot) + (int(r["sb_overpaid_credit"] or 0) if int(r["inv_rn"] or 1) == 1 else 0)
+                    row_debt = rem_pay
+                    prog_st = settlement_domain.normalize_settlement_status_label(
+                        r["settlement_status"], r["payment_type"], paid_s, row_tot
+                    )
                     war_str = f"{r['warranty_company'] or ''} ({r['warranty_end'] or ''})".strip(" ()") or "-"
                     colors_disp = "، ".join(self._decode_colors(r["colors_json"])) or "-"
                     rows_data.append([
@@ -13559,6 +15361,8 @@ class MainWindow(QMainWindow):
                         r["serial_number"] or "-",
                         f"{r['brand']} {r['model']}".strip() or r["sub_category"],
                         r["sale_datetime"],
+                        r["created_at"] or "-",
+                        r["updated_at"] or "-",
                         r["purchase_invoice_code"] or r["batch_code"],
                         r["emp_name"] or "-",
                         r["customer_name"] or "-",
@@ -13567,13 +15371,17 @@ class MainWindow(QMainWindow):
                         f"{r['suggested_unit_price']:,}",
                         f"{r['actual_unit_price']:,}",
                         f"{r['unit_cost_price']:,}",
-                        signed_str,
-                        f"{r['unit_profit']:,}",
-                        f"{r['total_profit']:,}",
+                        f"{row_disc:,}",
+                        f"{row_markup:,}",
+                        f"{(int(r['unit_profit']) if allow_profit else 0):,}",
+                        f"{(int(r['total_profit']) if allow_profit else 0):,}",
                         f"{row_tot:,}",
-                        f"{r['paid_amount']:,}",
+                        f"{paid_s:,}",
                         f"{rem_pay:,}",
-                        r["settlement_status"],
+                        f"{row_credit:,}",
+                        f"{row_debt:,}",
+                        prog_st,
+                        r["sb_timing"] or "-",
                         resolve_detailed_settlement_subtype(
                             r["payment_type"] if "payment_type" in r.keys() else "",
                             r["settlement_status"] or "",
@@ -13581,7 +15389,7 @@ class MainWindow(QMainWindow):
                             is_purchase=False,
                         ),
                         r["check_due_date"] or "-",
-                        chk_fa_s.get(str(r["check_status"] or ""), "-"),
+                        chk_fa_common.get(str(r["check_status"] or ""), "-"),
                         war_str,
                         colors_disp,
                         r["specifications"] or r["final_specs"] or r["initial_specs"] or "-",
@@ -13591,21 +15399,26 @@ class MainWindow(QMainWindow):
                 summary_text = (
                     f"تعداد ردیف فروش: {len(rows_data)}   |   "
                     f"مجموع فروش: {sum_sale:,} تومان   |   "
-                    f"مجموع تخفیف‌ها: {sum_disc:,} تومان   |   "
-                    f"سود کل فروش: {sum_prof:,} تومان"
+                    f"مجموع تخفیف‌ها: {sum_disc:,} تومان"
+                    + (f"   |   سود کل فروش: {sum_prof:,} تومان" if allow_profit else "")
                 )
 
             elif rep_type.startswith("۱۱."):
                 headers = list(REPORT_AVAILABLE_COLUMNS["۱۱. گزارش تخفیف‌ها و تشدیدهای فروش"])
                 q = conn.execute("""
                     SELECT s.invoice_number, s.sale_datetime, s.qty, s.suggested_unit_price,
-                           s.actual_unit_price, s.customer_name, s.seller_employee_id, s.updated_at,
+                           s.actual_unit_price, s.total_amount, COALESCE(s.extra_cost_share, 0) AS extra_cost_share,
+                           s.paid_amount, s.settlement_status, s.customer_name, s.seller_employee_id,
+                           s.created_at, s.updated_at,
+                           COALESCE(sb.overpaid_credit, 0) AS sb_overpaid,
+                           ROW_NUMBER() OVER (PARTITION BY s.invoice_number ORDER BY s.id ASC) AS inv_rn,
                            p.code, p.category, p.sub_category, p.brand, p.model, e.name AS emp_name
                     FROM sales s
                     JOIN products p ON s.product_id=p.id
                     LEFT JOIN employees e ON s.seller_employee_id=e.id
+                    LEFT JOIN settlement_bundles sb ON sb.ref_type='sale' AND sb.invoice_number=s.invoice_number
                     ORDER BY s.updated_at DESC, s.id DESC
-                """).fetchall()
+                """).fetchall() if allow_sales else []
                 tot_disc_k, tot_markup_k = 0, 0
                 for r in q:
                     dt = (r["sale_datetime"] or "")[:10]
@@ -13630,11 +15443,18 @@ class MainWindow(QMainWindow):
                     t_mark = u_mark * qty
                     tot_disc_k += t_disc
                     tot_markup_k += t_mark
-                    pct_eff = round(((act - sug) * 100.0 / sug), 1) if sug > 0 else 0.0
+                    vc_r11 = pricing_domain.classify_variance(act, sug, qty=qty, context=pricing_domain.CONTEXT_CUSTOMER)
+                    pct_eff = round((abs(act - sug) * 100.0 / sug), 1) if sug > 0 else 0.0
+                    row_tot = int(r["total_amount"] or 0) + int(r["extra_cost_share"] or 0)
+                    paid_s = int(r["paid_amount"] or 0)
+                    rem_s = receivable_balance(row_tot, paid_s, r["settlement_status"])
+                    cred_s = max(0, paid_s - row_tot) + (int(r["sb_overpaid"] or 0) if int(r["inv_rn"] or 1) == 1 else 0)
                     rows_data.append([
                         r["updated_at"] or r["sale_datetime"] or "",
                         r["invoice_number"],
                         r["sale_datetime"],
+                        r["created_at"] or "-",
+                        r["updated_at"] or "-",
                         r["code"],
                         f"{r['brand']} {r['model']}".strip() or r["sub_category"],
                         r["emp_name"] or "-",
@@ -13646,8 +15466,12 @@ class MainWindow(QMainWindow):
                         f"{t_disc:,}",
                         f"{u_mark:,}",
                         f"{t_mark:,}",
-                        format_Signed_diff(act, sug, qty),
-                        f"{pct_eff:+.1f}%",
+                        vc_r11.direction_label,
+                        f"{pct_eff:.1f}% ({vc_r11.direction_label})",
+                        f"{paid_s:,}",
+                        f"{rem_s:,}",
+                        f"{cred_s:,}",
+                        f"{rem_s:,}",
                     ])
                 summary_text = (
                     f"تعداد اقلام با تغییر قیمت: {len(rows_data)}   |   "
@@ -13681,15 +15505,18 @@ class MainWindow(QMainWindow):
                            p.code, p.category, p.sub_category, p.brand, p.model,
                            COALESCE(sup.name,b.supplier_name_snapshot) as sup_name, e.name as emp_name,
                            COALESCE((SELECT SUM(total_profit) FROM sales s WHERE s.batch_id=b.id), 0) as batch_profit,
-                           COALESCE((SELECT SUM(total_amount) FROM sales s WHERE s.batch_id=b.id), 0) as batch_rev
+                           COALESCE((SELECT SUM(total_amount) FROM sales s WHERE s.batch_id=b.id), 0) as batch_rev,
+                           COALESCE(sb.timing_state, '') AS sb_timing,
+                           COALESCE(sb.overpaid_credit, 0) AS sb_overpaid,
+                           ROW_NUMBER() OVER (PARTITION BY COALESCE(NULLIF(TRIM(b.purchase_invoice_code), ''), b.batch_code) ORDER BY b.id ASC) AS inv_rn
                     FROM batches b
                     JOIN products p ON b.product_id=p.id
                     LEFT JOIN suppliers sup ON b.supplier_id=sup.id
                     LEFT JOIN employees e ON b.buyer_employee_id=e.id
+                    LEFT JOIN settlement_bundles sb ON sb.ref_type='batch' AND sb.invoice_number=COALESCE(NULLIF(TRIM(b.purchase_invoice_code), ''), b.batch_code)
                     ORDER BY b.updated_at DESC, b.id DESC
-                """).fetchall()
+                """).fetchall() if allow_batches else []
                 sum_buy, sum_debt, sum_b_prof = 0, 0, 0
-                chk_fa_b = {"pending": "در انتظار وصول", "cleared": "وصول شده", "bounced": "برگشتی"}
                 for r in q:
                     if not datetime_format.is_date_in_range(r["purchase_date"], d_from, d_to, active_cal):
                         continue
@@ -13705,14 +15532,20 @@ class MainWindow(QMainWindow):
                         continue
 
                     total_buy = (int(r["unit_purchase_price"]) * int(r["initial_qty"])) + int(r["extra_cost_total"])
-                    debt = receivable_balance(total_buy, r["paid_amount"], r["settlement_status"])
+                    paid_b = int(r["paid_amount"] or 0)
+                    debt = receivable_balance(total_buy, paid_b, r["settlement_status"])
                     if rep_type.startswith("۹.") and debt == 0:
                         continue
                     sum_buy += total_buy
                     sum_debt += debt
-                    sum_b_prof += int(r["batch_profit"])
+                    if allow_profit:
+                        sum_b_prof += int(r["batch_profit"])
                     prod_title = f"{r['brand']} {r['model']}".strip() or r["sub_category"]
                     sort_ts = r["updated_at"] or r["purchase_date"] or ""
+                    b_credit = max(0, paid_b - total_buy) + (int(r["sb_overpaid"] or 0) if int(r["inv_rn"] or 1) == 1 else 0)
+                    b_prog = settlement_domain.normalize_settlement_status_label(
+                        r["settlement_status"], r["payment_type"], paid_b, total_buy
+                    )
                     if rep_type.startswith("۲."):
                         colors_disp = "، ".join(self._decode_colors(r["colors_json"])) or "-"
                         specs_disp = " | ".join(
@@ -13729,6 +15562,8 @@ class MainWindow(QMainWindow):
                             r["sup_name"] or "-",
                             r["emp_name"] or "-",
                             r["purchase_date"],
+                            r["created_at"] or "-",
+                            r["updated_at"] or "-",
                             int(r["initial_qty"]),
                             int(r["sold_qty"]),
                             int(r["remaining_qty"]),
@@ -13738,7 +15573,10 @@ class MainWindow(QMainWindow):
                             f"{int(r['unit_cost_price']):,}",
                             f"{int(r['suggested_sell_price']):,}",
                             r["profit_pct"],
-                            r["settlement_status"],
+                            "0",
+                            "0",
+                            b_prog,
+                            r["sb_timing"] or "-",
                             resolve_detailed_settlement_subtype(
                                 r["payment_type"] if "payment_type" in r.keys() else "",
                                 r["settlement_status"] or "",
@@ -13746,8 +15584,10 @@ class MainWindow(QMainWindow):
                                 is_purchase=True,
                             ),
                             r["check_due_date"] or "-",
-                            chk_fa_b.get(str(r["check_status"] or ""), "-"),
-                            f"{int(r['paid_amount']):,}",
+                            chk_fa_common.get(str(r["check_status"] or ""), "-"),
+                            f"{paid_b:,}",
+                            f"{debt:,}",
+                            f"{b_credit:,}",
                             f"{debt:,}",
                             specs_disp,
                             f"{total_buy:,}",
@@ -13769,6 +15609,8 @@ class MainWindow(QMainWindow):
                             r["profit_pct"],
                             f"{inv_val:,}",
                             f"{int(r['batch_profit']):,}",
+                            r["created_at"] or "-",
+                            r["updated_at"] or "-",
                         ])
                     elif rep_type.startswith("۶."):
                         tot_cost_all = int(r["initial_qty"]) * int(r["unit_cost_price"])
@@ -13791,6 +15633,8 @@ class MainWindow(QMainWindow):
                             f"{pot_rem:,}",
                             f"{proj_tot:,}",
                             f"{roi_pct:.1f}%",
+                            r["created_at"] or "-",
+                            r["updated_at"] or "-",
                         ])
                     else:
                         rows_data.append([
@@ -13802,10 +15646,17 @@ class MainWindow(QMainWindow):
                             prod_title,
                             r["sup_name"] or "-",
                             r["purchase_date"],
+                            r["created_at"] or "-",
+                            r["updated_at"] or "-",
                             f"{total_buy:,}",
-                            f"{int(r['paid_amount']):,}",
+                            "0",
+                            "0",
+                            f"{paid_b:,}",
                             f"{debt:,}",
-                            r["settlement_status"],
+                            f"{b_credit:,}",
+                            f"{debt:,}",
+                            b_prog,
+                            r["sb_timing"] or "-",
                             resolve_detailed_settlement_subtype(
                                 r["payment_type"] if "payment_type" in r.keys() else "",
                                 r["settlement_status"] or "",
@@ -13813,12 +15664,12 @@ class MainWindow(QMainWindow):
                                 is_purchase=True,
                             ),
                             r["check_due_date"] or "-",
-                            chk_fa_b.get(str(r["check_status"] or ""), "-"),
+                            chk_fa_common.get(str(r["check_status"] or ""), "-"),
                         ])
                 summary_text = (
-                    f"کل مبلغ خرید محموله‌ها: {sum_buy:,} تومان   |   "
-                    f"سود تحقق‌یافته: {sum_b_prof:,} تومان   |   "
-                    f"مانده بدهی به تأمین‌کنندگان: {sum_debt:,} تومان"
+                    f"کل مبلغ خرید محموله‌ها: {sum_buy:,} تومان"
+                    + (f"   |   سود تحقق‌یافته: {sum_b_prof:,} تومان" if allow_profit else "")
+                    + f"   |   مانده بدهی به تأمین‌کنندگان: {sum_debt:,} تومان"
                 )
 
             # ۳، ۵، ۸. گزارش موجودی و سود به تفکیک کالا
@@ -13840,27 +15691,34 @@ class MainWindow(QMainWindow):
                 elif visible_employee_ids:
                     scope_ids = tuple(sorted(visible_employee_ids))
                     scope_marks = ",".join("?" for _ in scope_ids)
-                    batch_owner_filter = f" AND b.buyer_employee_id IN ({scope_marks})"
+                    batch_owner_filter = "" if rep_type.startswith("۸.") else f" AND b.buyer_employee_id IN ({scope_marks})"
                     sale_owner_filter = f" AND s.seller_employee_id IN ({scope_marks})"
-                    product_scope_params = (*scope_ids, *scope_ids, *scope_ids, *scope_ids, *scope_ids, *scope_ids, *scope_ids)
+                    product_scope_params = (
+                        (*scope_ids, *scope_ids, *scope_ids)
+                        if rep_type.startswith("۸.")
+                        else (*scope_ids, *scope_ids, *scope_ids, *scope_ids, *scope_ids, *scope_ids, *scope_ids)
+                    )
                 else:
                     batch_owner_filter = " AND 0=1"
                     sale_owner_filter = " AND 0=1"
                     product_scope_params = ()
-                q = conn.execute(f"""
-                    SELECT p.id, p.code, p.serial_number, p.name, p.category, p.sub_category, p.brand, p.model,
-                           p.specs_json, p.description, p.reorder_point, p.default_profit_pct,
-                           p.is_active, p.created_at, p.updated_at,
-                           COALESCE((SELECT SUM(initial_qty) FROM batches b WHERE b.product_id=p.id{batch_owner_filter}), 0) as init_qty,
-                           COALESCE((SELECT SUM(remaining_qty) FROM batches b WHERE b.product_id=p.id{batch_owner_filter}), 0) as rem_qty,
-                           COALESCE((SELECT SUM(sold_qty) FROM batches b WHERE b.product_id=p.id{batch_owner_filter}), 0) as s_qty,
-                           COALESCE((SELECT AVG(unit_cost_price) FROM batches b WHERE b.product_id=p.id{batch_owner_filter}), 0) as avg_cost,
-                           COALESCE((SELECT AVG(actual_unit_price) FROM sales s WHERE s.product_id=p.id{sale_owner_filter}), 0) as avg_sell,
-                           COALESCE((SELECT SUM(total_amount) FROM sales s WHERE s.product_id=p.id{sale_owner_filter}), 0) as prod_rev,
-                           COALESCE((SELECT SUM(total_profit) FROM sales s WHERE s.product_id=p.id{sale_owner_filter}), 0) as prod_prof
-                    FROM products p
-                    ORDER BY p.updated_at DESC, p.id DESC
-                """, product_scope_params).fetchall()
+                if visible_employee_ids is not None and len(visible_employee_ids) == 0 and rep_type.startswith("۸."):
+                    q = []
+                else:
+                    q = conn.execute(f"""
+                        SELECT p.id, p.code, p.serial_number, p.name, p.category, p.sub_category, p.brand, p.model,
+                               p.specs_json, p.description, p.reorder_point, p.default_profit_pct,
+                               p.is_active, p.created_at, p.updated_at,
+                               COALESCE((SELECT SUM(initial_qty) FROM batches b WHERE b.product_id=p.id{batch_owner_filter}), 0) as init_qty,
+                               COALESCE((SELECT SUM(remaining_qty) FROM batches b WHERE b.product_id=p.id{batch_owner_filter}), 0) as rem_qty,
+                               COALESCE((SELECT SUM(sold_qty) FROM batches b WHERE b.product_id=p.id{batch_owner_filter}), 0) as s_qty,
+                               COALESCE((SELECT AVG(unit_cost_price) FROM batches b WHERE b.product_id=p.id{batch_owner_filter}), 0) as avg_cost,
+                               COALESCE((SELECT AVG(actual_unit_price) FROM sales s WHERE s.product_id=p.id{sale_owner_filter}), 0) as avg_sell,
+                               COALESCE((SELECT SUM(total_amount) FROM sales s WHERE s.product_id=p.id{sale_owner_filter}), 0) as prod_rev,
+                               COALESCE((SELECT SUM(total_profit) FROM sales s WHERE s.product_id=p.id{sale_owner_filter}), 0) as prod_prof
+                        FROM products p
+                        ORDER BY p.updated_at DESC, p.id DESC
+                    """, product_scope_params).fetchall()
                 sum_stock, sum_prof = 0, 0
                 for r in q:
                     if cat and cat != "همه دسته‌ها" and r["category"] != cat:
@@ -13876,7 +15734,8 @@ class MainWindow(QMainWindow):
                         continue
 
                     sum_stock += rem
-                    sum_prof += int(r["prod_prof"])
+                    if allow_profit:
+                        sum_prof += int(r["prod_prof"])
                     st = "ناموجود" if rem <= 0 else ("کم‌موجود" if rem <= reorder else "موجود")
                     sort_ts = r["updated_at"] or ""
                     if rep_type.startswith("۳."):
@@ -13896,6 +15755,8 @@ class MainWindow(QMainWindow):
                             r["default_profit_pct"],
                             st,
                             r["description"] or "-",
+                            r["created_at"] or "-",
+                            r["updated_at"] or "-",
                         ])
                     elif rep_type.startswith("۵."):
                         rows_data.append([
@@ -13911,6 +15772,8 @@ class MainWindow(QMainWindow):
                             f"{int(round(r['avg_sell'] or 0)):,}",
                             f"{int(r['prod_rev']):,}",
                             f"{int(r['prod_prof']):,}",
+                            r["created_at"] or "-",
+                            r["updated_at"] or "-",
                         ])
                     else:
                         rows_data.append([
@@ -13923,11 +15786,13 @@ class MainWindow(QMainWindow):
                             reorder,
                             max(0, reorder - rem),
                             st,
+                            r["created_at"] or "-",
+                            r["updated_at"] or "-",
                         ])
                 summary_text = (
                     f"تعداد کالاها: {len(rows_data)}   |   "
-                    f"مجموع موجودی فیزیکی: {sum_stock:,} عدد   |   "
-                    f"سود تجمعی کالاها: {sum_prof:,} تومان"
+                    f"مجموع موجودی فیزیکی: {sum_stock:,} عدد"
+                    + (f"   |   سود تجمعی کالاها: {sum_prof:,} تومان" if allow_profit else "")
                 )
 
             # ۷. گزارش جامع عملکرد هر کاربر
@@ -13949,12 +15814,12 @@ class MainWindow(QMainWindow):
                             (e["id"],),
                         ).fetchall()
                         if datetime_format.is_date_in_range(r["sale_datetime"], d_from, d_to, active_cal)
-                    ]
+                    ] if allow_sales else []
                     s_stat = {
                         "cnt": len(s_rows),
                         "items_cnt": sum(int(r["qty"]) for r in s_rows),
                         "amt": sum(int(r["total_amount"]) for r in s_rows),
-                        "prof": sum(int(r["total_profit"]) for r in s_rows),
+                        "prof": sum(int(r["total_profit"]) for r in s_rows) if allow_profit else 0,
                     }
                     srv_rows = [
                         r for r in conn.execute(
@@ -13962,11 +15827,11 @@ class MainWindow(QMainWindow):
                             (e["id"],),
                         ).fetchall()
                         if datetime_format.is_date_in_range(r["service_datetime"], d_from, d_to, active_cal)
-                    ]
+                    ] if allow_services else []
                     srv_stat = {
                         "cnt": len(srv_rows),
                         "rev": sum(int(r["service_fee"]) for r in srv_rows),
-                        "prof": sum(int(r["net_profit"]) for r in srv_rows),
+                        "prof": sum(int(r["net_profit"]) for r in srv_rows) if allow_profit else 0,
                     }
                     tot_emp_prof = int(s_stat["prof"]) + int(srv_stat["prof"])
                     rows_data.append(
@@ -13983,6 +15848,8 @@ class MainWindow(QMainWindow):
                             f"{int(srv_stat['rev']):,}",
                             f"{int(srv_stat['prof']):,}",
                             f"{tot_emp_prof:,}",
+                            e["created_at"] or "-",
+                            e["updated_at"] or "-",
                         ]
                     )
                 summary_text = "گزارش جامع عملکرد خرید، فروش و خدمات کارکنان در بازه زمانی انتخابی"
@@ -13991,94 +15858,202 @@ class MainWindow(QMainWindow):
             elif rep_type.startswith("۱۰."):
                 headers = list(REPORT_AVAILABLE_COLUMNS["۱۰. گزارش فاکتورهای تسویه‌نشده (طلب و بدهی)"])
                 sum_receivable, sum_payable = 0, 0
-                chk_fa_u = {"pending": "در انتظار وصول", "cleared": "وصول شده", "bounced": "برگشتی"}
-                for r in self._execute_scoped_query(conn, """
-                    SELECT s.id, s.invoice_number, s.seller_employee_id,
-                           s.customer_name, s.total_amount, COALESCE(s.extra_cost_share, 0) AS extra_cost_share,
-                           s.paid_amount, s.settlement_status, s.payment_type, s.settlement_subtype,
-                           s.check_due_date, s.check_status, s.sale_datetime,
-                           s.updated_at, e.name as emp_name
-                    FROM sales s LEFT JOIN employees e ON s.seller_employee_id=e.id
-                    WHERE s.settlement_status != 'تسویه‌شده'
-                """, "s.seller_employee_id").fetchall():
-                    line_tot = int(r["total_amount"]) + int(r["extra_cost_share"] or 0)
-                    rem_amt = receivable_balance(line_tot, r["paid_amount"], r["settlement_status"])
-                    if rem_amt <= 0:
-                        continue
-                    sum_receivable += rem_amt
-                    rows_data.append([
-                        r["updated_at"] or r["sale_datetime"] or "",
-                        "فروش کالا (طلب از مشتری)",
-                        r["invoice_number"],
-                        r["sale_datetime"],
-                        r["customer_name"] or "مشتری",
-                        r["emp_name"] or "-",
-                        f"{line_tot:,}",
-                        f"{int(r['paid_amount']):,}",
-                        f"{rem_amt:,}",
-                        r["settlement_status"],
-                        resolve_detailed_settlement_subtype(r["payment_type"] or "", r["settlement_status"] or "", r["settlement_subtype"] or "", is_purchase=False),
-                        r["check_due_date"] or "-",
-                        chk_fa_u.get(str(r["check_status"] or ""), "-"),
-                    ])
-                for r in self._execute_scoped_query(conn, """
-                    SELECT b.id, b.batch_code, b.purchase_invoice_code, b.buyer_employee_id,
-                           b.purchase_date, b.initial_qty, b.unit_purchase_price, b.extra_cost_total,
-                           b.paid_amount, b.settlement_status, b.payment_type, b.settlement_subtype,
-                           b.check_due_date, b.check_status, b.supplier_name_snapshot, b.updated_at,
-                           COALESCE(sup.name,b.supplier_name_snapshot) as sup_name, e.name as emp_name
-                    FROM batches b
-                    LEFT JOIN suppliers sup ON b.supplier_id=sup.id LEFT JOIN employees e ON b.buyer_employee_id=e.id
-                    WHERE b.settlement_status != 'تسویه‌شده'
-                """, "b.buyer_employee_id").fetchall():
-                    tot = (int(r["unit_purchase_price"]) * int(r["initial_qty"])) + int(r["extra_cost_total"])
-                    rem_amt = receivable_balance(tot, r["paid_amount"], r["settlement_status"])
-                    if rem_amt <= 0:
-                        continue
-                    sum_payable += rem_amt
-                    rows_data.append([
-                        r["updated_at"] or r["purchase_date"] or "",
-                        "خرید محموله (بدهی به تأمین‌کننده)",
-                        r["purchase_invoice_code"] or r["batch_code"],
-                        r["purchase_date"],
-                        r["sup_name"] or "تأمین‌کننده",
-                        r["emp_name"] or "-",
-                        f"{tot:,}",
-                        f"{int(r['paid_amount']):,}",
-                        f"{rem_amt:,}",
-                        r["settlement_status"],
-                        resolve_detailed_settlement_subtype(r["payment_type"] or "", r["settlement_status"] or "", r["settlement_subtype"] or "", is_purchase=True),
-                        r["check_due_date"] or "-",
-                        chk_fa_u.get(str(r["check_status"] or ""), "-"),
-                    ])
-                for r in self._execute_scoped_query(conn, """
-                    SELECT sr.id, sr.invoice_number, sr.seller_employee_id, sr.technician_employee_id,
-                           sr.customer_name, (sr.service_fee + COALESCE(sr.extra_cost_share, 0)) AS service_fee, sr.paid_amount, sr.settlement_status,
-                           sr.payment_type, sr.settlement_subtype, sr.check_due_date, sr.check_status,
-                           sr.service_datetime, sr.updated_at, e.name as emp_name
-                    FROM service_records sr
-                    LEFT JOIN employees e ON sr.seller_employee_id=e.id
-                    WHERE sr.settlement_status != 'تسویه‌شده'
-                """, "sr.seller_employee_id", "sr.technician_employee_id").fetchall():
-                    rem_amt = receivable_balance(r["service_fee"], r["paid_amount"], r["settlement_status"])
-                    if rem_amt <= 0:
-                        continue
-                    sum_receivable += rem_amt
-                    rows_data.append([
-                        r["updated_at"] or r["service_datetime"] or "",
-                        "فاکتور خدمات (طلب از مشتری)",
-                        r["invoice_number"],
-                        r["service_datetime"],
-                        r["customer_name"] or "مشتری",
-                        r["emp_name"] or "-",
-                        f"{int(r['service_fee']):,}",
-                        f"{int(r['paid_amount']):,}",
-                        f"{rem_amt:,}",
-                        r["settlement_status"],
-                        resolve_detailed_settlement_subtype(r["payment_type"] or "", r["settlement_status"] or "", r["settlement_subtype"] or "", is_purchase=False),
-                        r["check_due_date"] or "-",
-                        chk_fa_u.get(str(r["check_status"] or ""), "-"),
-                    ])
+                def _live_r10_timing(comps_raw: str, tot_amt: int, paid_amt: int, fallback_t: str) -> str:
+                    try:
+                        comps = json.loads(comps_raw or "[]") if comps_raw else []
+                        if comps:
+                            ev = settlement_domain.evaluate_settlement(
+                                tot_amt,
+                                comps,
+                                [],
+                                settled_paid_override=paid_amt,
+                                tz_name=self.get_active_timezone(),
+                            )
+                            return str(ev.timing_state or "") or "-"
+                    except Exception:
+                        pass
+                    return str(fallback_t or "").strip() or "-"
+
+                seen_r10_sb: set = set()
+                if allow_sales:
+                    for r in self._execute_scoped_query(conn, """
+                        SELECT s.id, s.invoice_number, s.seller_employee_id,
+                               s.customer_name, s.total_amount, COALESCE(s.extra_cost_share, 0) AS extra_cost_share,
+                               s.total_discount, s.price_Markup_unit, s.qty,
+                               s.paid_amount, s.settlement_status, s.payment_type, s.settlement_subtype,
+                               s.check_due_date, s.check_status, s.sale_datetime,
+                               s.created_at, s.updated_at, e.name as emp_name,
+                               COALESCE(sb.progress_state, '') AS sb_progress,
+                               COALESCE(sb.timing_state, '') AS sb_timing,
+                               COALESCE(sb.components_json, '[]') AS sb_components,
+                               COALESCE(sb.overpaid_credit, 0) AS sb_overpaid
+                        FROM sales s
+                        LEFT JOIN employees e ON s.seller_employee_id=e.id
+                        LEFT JOIN settlement_bundles sb ON sb.ref_type='sale' AND sb.invoice_number=s.invoice_number
+                        WHERE COALESCE(NULLIF(TRIM(sb.progress_state), ''), s.settlement_status) <> 'تسویه شده'
+                    """, "s.seller_employee_id").fetchall():
+                        if emp_id and r["seller_employee_id"] != emp_id:
+                            continue
+                        if not datetime_format.is_date_in_range(r["sale_datetime"], d_from, d_to, active_cal):
+                            continue
+                        if q_txt and q_txt not in f"{r['invoice_number']} {r['customer_name']} {r['emp_name']}".lower():
+                            continue
+                        line_tot = int(r["total_amount"]) + int(r["extra_cost_share"] or 0)
+                        paid_v = int(r["paid_amount"] or 0)
+                        rem_amt = receivable_balance(line_tot, paid_v, r["settlement_status"])
+                        if rem_amt <= 0:
+                            continue
+                        sum_receivable += rem_amt
+                        sb_k = ("sale", str(r["invoice_number"] or ""))
+                        ov_r10 = int(r["sb_overpaid"] or 0) if sb_k not in seen_r10_sb else 0
+                        seen_r10_sb.add(sb_k)
+                        disc_v = int(r["total_discount"] or 0)
+                        mark_v = int(r["price_Markup_unit"] or 0) * max(1, int(r["qty"] or 1))
+                        prog_st = settlement_domain.normalize_settlement_status_label(
+                            r["settlement_status"], r["payment_type"], paid_v, line_tot
+                        )
+                        rows_data.append([
+                            r["updated_at"] or r["sale_datetime"] or "",
+                            "فروش کالا (بدهی مشتری به فروشگاه)",
+                            r["invoice_number"],
+                            r["sale_datetime"],
+                            r["created_at"] or "-",
+                            r["updated_at"] or "-",
+                            r["customer_name"] or "مشتری",
+                            r["emp_name"] or "-",
+                            f"{line_tot:,}",
+                            f"{disc_v:,}",
+                            f"{mark_v:,}",
+                            f"{paid_v:,}",
+                            f"{rem_amt:,}",
+                            f"{ov_r10:,}",
+                            f"{rem_amt:,}",
+                            prog_st,
+                            _live_r10_timing(r["sb_components"], line_tot, paid_v, r["sb_timing"]),
+                            resolve_detailed_settlement_subtype(r["payment_type"] or "", r["settlement_status"] or "", r["settlement_subtype"] or "", is_purchase=False),
+                            r["check_due_date"] or "-",
+                            chk_fa_common.get(str(r["check_status"] or ""), "-"),
+                        ])
+                if allow_batches:
+                    for r in self._execute_scoped_query(conn, """
+                        SELECT b.id, b.batch_code, b.purchase_invoice_code, b.buyer_employee_id,
+                               b.purchase_date, b.initial_qty, b.unit_purchase_price, b.extra_cost_total,
+                               b.paid_amount, b.settlement_status, b.payment_type, b.settlement_subtype,
+                               b.check_due_date, b.check_status, b.supplier_name_snapshot, b.created_at, b.updated_at,
+                               COALESCE(sup.name,b.supplier_name_snapshot) as sup_name, e.name as emp_name,
+                               COALESCE(sb.progress_state, '') AS sb_progress,
+                               COALESCE(sb.timing_state, '') AS sb_timing,
+                               COALESCE(sb.components_json, '[]') AS sb_components,
+                               COALESCE(sb.overpaid_credit, 0) AS sb_overpaid
+                        FROM batches b
+                        LEFT JOIN suppliers sup ON b.supplier_id=sup.id LEFT JOIN employees e ON b.buyer_employee_id=e.id
+                        LEFT JOIN settlement_bundles sb ON sb.ref_type='batch' AND sb.invoice_number=COALESCE(NULLIF(TRIM(b.purchase_invoice_code), ''), b.batch_code)
+                        WHERE COALESCE(NULLIF(TRIM(sb.progress_state), ''), b.settlement_status) <> 'تسویه شده'
+                    """, "b.buyer_employee_id").fetchall():
+                        if emp_id and r["buyer_employee_id"] != emp_id:
+                            continue
+                        if not datetime_format.is_date_in_range(r["purchase_date"], d_from, d_to, active_cal):
+                            continue
+                        inv_b_lbl = str(r["purchase_invoice_code"] or r["batch_code"] or "")
+                        if q_txt and q_txt not in f"{inv_b_lbl} {r['sup_name']} {r['emp_name']}".lower():
+                            continue
+                        tot = (int(r["unit_purchase_price"]) * int(r["initial_qty"])) + int(r["extra_cost_total"])
+                        paid_v = int(r["paid_amount"] or 0)
+                        rem_amt = receivable_balance(tot, paid_v, r["settlement_status"])
+                        if rem_amt <= 0:
+                            continue
+                        sum_payable += rem_amt
+                        sb_k = ("batch", inv_b_lbl)
+                        ov_r10 = int(r["sb_overpaid"] or 0) if sb_k not in seen_r10_sb else 0
+                        seen_r10_sb.add(sb_k)
+                        prog_st = settlement_domain.normalize_settlement_status_label(
+                            r["settlement_status"], r["payment_type"], paid_v, tot
+                        )
+                        rows_data.append([
+                            r["updated_at"] or r["purchase_date"] or "",
+                            "خرید محموله (بدهی فروشگاه به تأمین‌کننده)",
+                            inv_b_lbl,
+                            r["purchase_date"],
+                            r["created_at"] or "-",
+                            r["updated_at"] or "-",
+                            r["sup_name"] or "تأمین‌کننده",
+                            r["emp_name"] or "-",
+                            f"{tot:,}",
+                            "0",
+                            "0",
+                            f"{paid_v:,}",
+                            f"{rem_amt:,}",
+                            f"{ov_r10:,}",
+                            f"{rem_amt:,}",
+                            prog_st,
+                            _live_r10_timing(r["sb_components"], tot, paid_v, r["sb_timing"]),
+                            resolve_detailed_settlement_subtype(r["payment_type"] or "", r["settlement_status"] or "", r["settlement_subtype"] or "", is_purchase=True),
+                            r["check_due_date"] or "-",
+                            chk_fa_common.get(str(r["check_status"] or ""), "-"),
+                        ])
+                if allow_services:
+                    for r in self._execute_scoped_query(conn, """
+                        SELECT sr.id, sr.invoice_number, sr.seller_employee_id, sr.technician_employee_id,
+                               sr.customer_name, (sr.service_fee + COALESCE(sr.extra_cost_share, 0)) AS service_fee,
+                               COALESCE(sr.qty, 1) AS qty, sr.historical_tariff, COALESCE(sr.unit_service_fee, sr.service_fee) AS unit_fee,
+                               sr.paid_amount, sr.settlement_status,
+                               sr.payment_type, sr.settlement_subtype, sr.check_due_date, sr.check_status,
+                               sr.service_datetime, sr.created_at, sr.updated_at, e.name as emp_name,
+                               COALESCE(sb.progress_state, '') AS sb_progress,
+                               COALESCE(sb.timing_state, '') AS sb_timing,
+                               COALESCE(sb.components_json, '[]') AS sb_components,
+                               COALESCE(sb.overpaid_credit, 0) AS sb_overpaid
+                        FROM service_records sr
+                        LEFT JOIN employees e ON sr.seller_employee_id=e.id
+                        LEFT JOIN settlement_bundles sb ON sb.ref_type='service' AND sb.invoice_number=sr.invoice_number
+                        WHERE COALESCE(NULLIF(TRIM(sb.progress_state), ''), sr.settlement_status) <> 'تسویه شده'
+                    """, "sr.seller_employee_id", "sr.technician_employee_id").fetchall():
+                        if emp_id and r["seller_employee_id"] != emp_id and r["technician_employee_id"] != emp_id:
+                            continue
+                        if not datetime_format.is_date_in_range(r["service_datetime"], d_from, d_to, active_cal):
+                            continue
+                        if q_txt and q_txt not in f"{r['invoice_number']} {r['customer_name']} {r['emp_name']}".lower():
+                            continue
+                        tot_v = int(r["service_fee"])
+                        paid_v = int(r["paid_amount"] or 0)
+                        rem_amt = receivable_balance(tot_v, paid_v, r["settlement_status"])
+                        if rem_amt <= 0:
+                            continue
+                        sum_receivable += rem_amt
+                        sb_k = ("service", str(r["invoice_number"] or ""))
+                        ov_r10 = int(r["sb_overpaid"] or 0) if sb_k not in seen_r10_sb else 0
+                        seen_r10_sb.add(sb_k)
+                        vc_s10 = pricing_domain.classify_variance(
+                            int(r["unit_fee"] or 0),
+                            int(r["historical_tariff"] or r["unit_fee"] or 0),
+                            qty=max(1, int(r["qty"] or 1)),
+                            context=pricing_domain.CONTEXT_CUSTOMER,
+                        )
+                        prog_st = settlement_domain.normalize_settlement_status_label(
+                            r["settlement_status"], r["payment_type"], paid_v, tot_v
+                        )
+                        rows_data.append([
+                            r["updated_at"] or r["service_datetime"] or "",
+                            "فاکتور خدمات (بدهی مشتری به فروشگاه)",
+                            r["invoice_number"],
+                            r["service_datetime"],
+                            r["created_at"] or "-",
+                            r["updated_at"] or "-",
+                            r["customer_name"] or "مشتری",
+                            r["emp_name"] or "-",
+                            f"{tot_v:,}",
+                            f"{vc_s10.discount_amount:,}",
+                            f"{vc_s10.markup_amount:,}",
+                            f"{paid_v:,}",
+                            f"{rem_amt:,}",
+                            f"{ov_r10:,}",
+                            f"{rem_amt:,}",
+                            prog_st,
+                            _live_r10_timing(r["sb_components"], tot_v, paid_v, r["sb_timing"]),
+                            resolve_detailed_settlement_subtype(r["payment_type"] or "", r["settlement_status"] or "", r["settlement_subtype"] or "", is_purchase=False),
+                            r["check_due_date"] or "-",
+                            chk_fa_common.get(str(r["check_status"] or ""), "-"),
+                        ])
                 summary_text = (
                     f"مجموع طلب از مشتریان: {sum_receivable:,} تومان   |   "
                     f"مجموع بدهی به تأمین‌کنندگان: {sum_payable:,} تومان"
@@ -14091,20 +16066,25 @@ class MainWindow(QMainWindow):
                     SELECT sr.id, sr.invoice_number, sr.service_id, sr.seller_employee_id,
                            sr.technician_employee_id, sr.service_type, sr.service_name,
                            sr.customer_name, sr.historical_tariff, sr.service_fee, sr.side_cost,
+                           COALESCE(sr.qty, 1) AS qty,
+                           COALESCE(NULLIF(sr.unit_service_fee, 0), sr.service_fee) AS unit_service_fee,
                            COALESCE(sr.extra_cost_share, 0) AS extra_cost_share,
                            sr.paid_amount, sr.net_profit, sr.settlement_status, sr.service_datetime,
                            sr.description, sr.payment_type, sr.settlement_subtype, sr.check_due_date, sr.check_status,
                            sr.created_at, sr.updated_at,
                            COALESCE(sc.code, sr.invoice_number, '-') AS srv_code,
-                           e.name as seller_name, tech.name as tech_name
+                           e.name as seller_name, tech.name as tech_name,
+                           COALESCE(sb.overpaid_credit, 0) AS sb_overpaid_credit,
+                           COALESCE(sb.timing_state, '') AS sb_timing,
+                           ROW_NUMBER() OVER (PARTITION BY sr.invoice_number ORDER BY sr.id ASC) AS inv_rn
                     FROM service_records sr
                     LEFT JOIN service_catalog sc ON sc.id=sr.service_id
                     LEFT JOIN employees e ON sr.seller_employee_id=e.id
                     LEFT JOIN employees tech ON sr.technician_employee_id=tech.id
+                    LEFT JOIN settlement_bundles sb ON sb.ref_type='service' AND sb.invoice_number=sr.invoice_number
                     ORDER BY sr.updated_at DESC, sr.id DESC
-                """).fetchall()
-                sum_fee, sum_side, sum_net, sum_adjustment, sum_receivable = 0, 0, 0, 0, 0
-                chk_fa = {"pending": "در انتظار وصول", "cleared": "وصول شده", "bounced": "برگشتی"}
+                """).fetchall() if allow_services else []
+                sum_fee, sum_side, sum_net, sum_disc_s, sum_mark_s, sum_receivable = 0, 0, 0, 0, 0, 0
                 for r in q:
                     dt = (r["service_datetime"] or "")[:10]
                     if not datetime_format.is_date_in_range(dt, d_from, d_to, active_cal):
@@ -14115,33 +16095,55 @@ class MainWindow(QMainWindow):
                         continue
                     if q_txt and q_txt not in f"{r['invoice_number']} {r['srv_code']} {r['service_name']} {r['customer_name']} {r['description']}".lower():
                         continue
-                    srv_extra = int(r["side_cost"] or 0) + int(r["extra_cost_share"] or 0)
-                    sum_fee += int(r["service_fee"])
-                    sum_side += srv_extra
-                    sum_net += int(r["net_profit"])
-                    adjustment, rem_srv = service_financial_breakdown(
-                        r["service_fee"], r["paid_amount"], r["settlement_status"]
+                    srv_extra = int(r["extra_cost_share"] or 0) or int(r["side_cost"] or 0)
+                    srv_q = max(1, int(r["qty"] or 1))
+                    srv_unit_fee = int(r["unit_service_fee"] or (int(r["service_fee"] or 0) // srv_q))
+                    srv_tariff_u = int(r["historical_tariff"] or srv_unit_fee or 0)
+                    srv_fee = int(r["service_fee"] or 0)
+                    srv_paid = int(r["paid_amount"] or 0)
+                    srv_vc = pricing_domain.classify_variance(srv_unit_fee, srv_tariff_u, qty=srv_q, context=pricing_domain.CONTEXT_CUSTOMER)
+                    srv_disc = srv_vc.discount_amount
+                    srv_mark = srv_vc.markup_amount
+                    srv_bill = srv_fee + srv_extra
+                    rem_srv = receivable_balance(srv_bill, srv_paid, r["settlement_status"])
+                    srv_credit = max(0, srv_paid - srv_bill) + (int(r["sb_overpaid_credit"] or 0) if int(r["inv_rn"] or 1) == 1 else 0)
+                    prog_st = settlement_domain.normalize_settlement_status_label(
+                        r["settlement_status"], r["payment_type"], srv_paid, srv_bill
                     )
-                    sum_adjustment += adjustment
+                    sum_fee += srv_fee
+                    sum_side += srv_extra
+                    if allow_profit:
+                        sum_net += int(r["net_profit"])
+                    sum_disc_s += srv_disc
+                    sum_mark_s += srv_mark
                     sum_receivable += rem_srv
                     rows_data.append([
                         r["updated_at"] or r["service_datetime"] or "",
                         int(r["id"]),
                         r["invoice_number"],
                         r["service_datetime"],
+                        r["created_at"] or "-",
+                        r["updated_at"] or "-",
                         r["srv_code"] or "-",
                         r["service_type"],
                         r["service_name"],
                         r["seller_name"] or "-",
                         r["tech_name"] or "-",
                         r["customer_name"] or "-",
-                        f"{int(r['historical_tariff'] or r['service_fee']):,}",
-                        f"{int(r['service_fee']):,}",
+                        srv_q,
+                        f"{srv_tariff_u:,}",
+                        f"{srv_unit_fee:,}",
+                        f"{srv_fee:,}",
                         f"{srv_extra:,}",
-                        f"{int(r['paid_amount']):,}",
-                        f"{adjustment:+,}" if adjustment else "0",
+                        f"{srv_bill:,}",
+                        f"{srv_paid:,}",
                         f"{rem_srv:,}",
-                        r["settlement_status"],
+                        f"{srv_disc:,}",
+                        f"{srv_mark:,}",
+                        f"{srv_credit:,}",
+                        f"{rem_srv:,}",
+                        prog_st,
+                        r["sb_timing"] or "-",
                         resolve_detailed_settlement_subtype(
                             r["payment_type"] if "payment_type" in r.keys() else "",
                             r["settlement_status"] or "",
@@ -14149,16 +16151,17 @@ class MainWindow(QMainWindow):
                             is_purchase=False,
                         ),
                         r["check_due_date"] or "-",
-                        chk_fa.get(str(r["check_status"] or ""), "-"),
-                        f"{int(r['net_profit']):,}",
+                        chk_fa_common.get(str(r["check_status"] or ""), "-"),
+                        f"{int(r['net_profit']) if allow_profit else 0:,}",
                         r["description"] or "-",
                     ])
                 summary_text = (
                     f"کل هزینه خدمات: {sum_fee:,} تومان   |   "
-                    f"تخفیف/تشدید: {sum_adjustment:+,} تومان   |   "
-                    f"طلب خدمات: {sum_receivable:,} تومان   |   "
-                    f"هزینه‌های جانبی: {sum_side:,} تومان   |   "
-                    f"سود خالص خدمات: {sum_net:,} تومان"
+                    f"تخفیف: {sum_disc_s:,} تومان   |   "
+                    f"تشدید: {sum_mark_s:,} تومان   |   "
+                    f"بدهی خدمات: {sum_receivable:,} تومان   |   "
+                    f"هزینه‌های جانبی: {sum_side:,} تومان"
+                    + (f"   |   سود خالص خدمات: {sum_net:,} تومان" if allow_profit else "")
                 )
 
             # ۱۳. گزارش اقساط و بدهی مشتریان
@@ -14167,19 +16170,37 @@ class MainWindow(QMainWindow):
                 q = conn.execute("""
                     SELECT ip.id, c.name AS cust_name, c.phone AS cust_phone,
                            COALESCE(s.invoice_number, sr.invoice_number, '-') AS invoice_number,
+                           pl.sale_id AS plan_sale_id,
+                           pl.service_record_id AS plan_srv_id,
+                           s.seller_employee_id AS sale_seller_id,
+                           sr.seller_employee_id AS srv_seller_id,
+                           sr.technician_employee_id AS srv_tech_id,
                            ip.installment_no, ip.due_date,
-                           ip.due_amount, ip.paid_amount, ip.status, ip.updated_at,
-                           pl.first_installment_paid
+                           ip.due_amount, ip.paid_amount, ip.status, ip.created_at, ip.updated_at,
+                           pl.first_installment_paid,
+                           COALESCE(ip.due_timezone, pl.due_timezone, 'Asia/Tehran') AS due_tz
                     FROM installment_payments ip
                     JOIN installment_plans pl ON pl.id = ip.plan_id
                     LEFT JOIN customers c ON c.id = pl.customer_id
                     LEFT JOIN sales s ON s.id = pl.sale_id
                     LEFT JOIN service_records sr ON sr.id = pl.service_record_id
                     ORDER BY ip.due_date ASC, ip.id ASC
-                """).fetchall()
+                """).fetchall() if (allow_sales or allow_services) else []
                 tot_due, tot_paid, tot_rem = 0, 0, 0
-                today_s = self.get_today_date_str()[:10]
                 for r in q:
+                    if r["plan_sale_id"] is not None and not allow_sales:
+                        continue
+                    if r["plan_srv_id"] is not None and not allow_services:
+                        continue
+                    if not (
+                        (r["sale_seller_id"] is not None and employee_is_visible(r["sale_seller_id"]))
+                        or ((r["srv_seller_id"] is not None or r["srv_tech_id"] is not None)
+                            and service_is_visible(r["srv_seller_id"], r["srv_tech_id"]))
+                        or (r["sale_seller_id"] is None and r["srv_seller_id"] is None and r["srv_tech_id"] is None and visible_employee_ids is None)
+                    ):
+                        continue
+                    if emp_id and emp_id not in (r["sale_seller_id"], r["srv_seller_id"], r["srv_tech_id"]):
+                        continue
                     d_only = str(r["due_date"] or "")[:10]
                     if d_only and not datetime_format.is_date_in_range(d_only, d_from, d_to, active_cal):
                         continue
@@ -14188,11 +16209,17 @@ class MainWindow(QMainWindow):
                     due_v = int(r["due_amount"] or 0)
                     paid_v = int(r["paid_amount"] or 0)
                     rem_v = max(0, due_v - paid_v)
+                    cred_v = max(0, paid_v - due_v)
                     tot_due += due_v
                     tot_paid += paid_v
                     tot_rem += rem_v
-                    st_raw = str(r["status"] or "pending")
-                    st_label = "پرداخت‌شده" if st_raw == "paid" else ("معوق" if (today_s and d_only < today_s) else ("جزئی" if st_raw == "partial" else "در انتظار"))
+                    prog_st = settlement_domain.normalize_settlement_status_label("", "installment", paid_v, due_v)
+                    timing_st = settlement_domain.evaluate_due_timing(
+                        d_only,
+                        is_check=False,
+                        is_paid=(rem_v == 0),
+                        tz_name=str(r["due_tz"] or settlement_domain.DEFAULT_TIMEZONE_NAME),
+                    ) if rem_v > 0 else settlement_domain.PROGRESS_SETTLED
                     rows_data.append([
                         r["updated_at"] or d_only or "",
                         int(r["id"]),
@@ -14201,15 +16228,22 @@ class MainWindow(QMainWindow):
                         r["invoice_number"] or "-",
                         int(r["installment_no"] or 1),
                         r["due_date"] or "-",
+                        r["created_at"] or "-",
+                        r["updated_at"] or "-",
                         f"{due_v:,}",
                         f"{paid_v:,}",
                         f"{rem_v:,}",
-                        st_label,
+                        "0",
+                        "0",
+                        f"{cred_v:,}",
+                        f"{rem_v:,}",
+                        prog_st,
+                        timing_st,
                         "بله" if int(r["first_installment_paid"] or 0) else "خیر",
                     ])
                 summary_text = (
                     f"کل اقساط بازه: {tot_due:,} تومان   |   "
-                    f"وصول‌شده: {tot_paid:,} تومان   |   "
+                    f"پرداخت شده: {tot_paid:,} تومان   |   "
                     f"مانده مطالبات اقساطی: {tot_rem:,} تومان"
                 )
 
@@ -14228,9 +16262,10 @@ class MainWindow(QMainWindow):
                     if q_txt and q_txt not in f"{pr['name']} {pr['role']}".lower():
                         continue
                     tot_rev_u += int(pr["sale_revenue"])
-                    tot_prof_u += int(pr["total_profit"])
+                    if allow_profit:
+                        tot_prof_u += int(pr["total_profit"])
                     rows_data.append([
-                        "",
+                        pr.get("updated_at") or pr.get("created_at") or "",
                         pr["employee_id"],
                         pr["name"],
                         pr["role"],
@@ -14246,23 +16281,28 @@ class MainWindow(QMainWindow):
                         f"{pr['upgrade_labor']:,}",
                         f"{pr['installments_collected']:,}",
                         f"{pr['total_profit']:,}",
+                        pr.get("created_at") or "-",
+                        pr.get("updated_at") or "-",
                     ])
                 summary_text = (
                     f"تعداد کاربران: {len(rows_data)}   |   "
-                    f"جمع فروش بازه: {tot_rev_u:,} تومان   |   "
-                    f"مجموع سودآوری: {tot_prof_u:,} تومان"
+                    f"جمع فروش بازه: {tot_rev_u:,} تومان"
+                    + (f"   |   مجموع سودآوری: {tot_prof_u:,} تومان" if allow_profit else "")
                 )
 
             # ۱۵. گزارش پیش‌فاکتورها
             elif rep_type.startswith("۱۵."):
                 headers = list(REPORT_AVAILABLE_COLUMNS["۱۵. گزارش پیش‌فاکتورها"])
+                allow_proforma = ("proforma.view" in grants) or allow_sales
                 pf_rows = self.db.list_proforma_invoices(
                     include_converted=True,
                     visible_employee_ids=self._visible_employee_ids(),
-                )
+                ) if allow_proforma else []
                 tot_pf = 0
                 st_pf_fa = {"open": "باز", "converted": "تبدیل‌شده", "expired": "منقضی", "cancelled": "لغوشده"}
                 for pf in pf_rows:
+                    if emp_id and pf.get("seller_employee_id") != emp_id:
+                        continue
                     d_only = str(pf.get("proforma_datetime") or "")[:10]
                     if d_only and not datetime_format.is_date_in_range(d_only, d_from, d_to, active_cal):
                         continue
@@ -14274,32 +16314,54 @@ class MainWindow(QMainWindow):
                     ).strip() or "-"
                     if q_txt and q_txt not in f"{pf.get('proforma_number')} {pf.get('customer_name')} {pf.get('customer_phone')} {conv_inv}".lower():
                         continue
-                    tot_pf += int(pf.get("total_amount") or 0)
+                    pf_tot = int(pf.get("total_amount") or 0)
+                    pf_paid = int(pf.get("paid_amount") or 0)
+                    pf_rem = receivable_balance(pf_tot, pf_paid, pf.get("settlement_status"))
+                    pf_cred = max(0, pf_paid - pf_tot)
+                    tot_pf += pf_tot
+                    mode_fa = pricing_domain.EXTRA_MODE_LABELS.get(
+                        pricing_domain.normalize_extra_cost_mode(pf.get("extra_cost_mode") or "proportional"),
+                        pricing_domain.EXTRA_MODE_LABEL_PROPORTIONAL,
+                    )
+                    prog_pf = settlement_domain.normalize_settlement_status_label(
+                        pf.get("settlement_status"), pf.get("payment_type"), pf_paid, pf_tot
+                    )
                     rows_data.append([
                         pf.get("updated_at") or pf.get("proforma_datetime") or "",
                         int(pf["id"]),
                         pf.get("proforma_number") or "-",
                         pf.get("proforma_datetime") or "-",
                         pf.get("valid_until") or "-",
+                        pf.get("created_at") or "-",
+                        pf.get("updated_at") or "-",
                         pf.get("customer_name") or "-",
                         pf.get("customer_phone") or "-",
                         pf.get("seller_name") or "-",
                         int(pf.get("item_count") or 0),
-                        f"{int(pf.get('total_amount') or 0):,}",
+                        f"{int(pf.get('extra_cost_total') or 0):,}",
+                        f"{pf_tot:,}",
+                        "0",
+                        "0",
+                        f"{pf_paid:,}",
+                        f"{pf_rem:,}",
+                        f"{pf_cred:,}",
+                        f"{pf_rem:,}",
                         st_pf_fa.get(str(pf.get("status") or "open"), str(pf.get("status") or "open")),
+                        prog_pf,
                         conv_inv,
-                        pf.get("notes") or "-",
+                        f"{pf.get('notes') or '-'} ({mode_fa})" if pf.get("extra_cost_total") else (pf.get("notes") or "-"),
                     ])
                 summary_text = f"تعداد پیش‌فاکتور: {len(rows_data)}   |   جمع کل مبلغ پیش‌فاکتورها: {tot_pf:,} تومان"
 
             # ۱۶. گزارش اقساط تأمین‌کنندگان
             elif rep_type.startswith("۱۶."):
                 headers = list(REPORT_AVAILABLE_COLUMNS["۱۶. گزارش اقساط تأمین‌کنندگان"])
-                today_s = self.get_today_date_str()[:10]
                 tot_due, tot_paid, tot_rem = 0, 0, 0
                 si_rows = conn.execute("""
                     SELECT sp.id, sp.installment_no, sp.due_date, sp.due_amount, sp.paid_amount,
-                           sp.status, sp.updated_at,
+                           sp.status, sp.created_at, sp.updated_at,
+                           COALESCE(sp.due_timezone, pl.due_timezone, 'Asia/Tehran') AS due_tz,
+                           b.buyer_employee_id,
                            sup.name AS supplier_name, sup.phone AS supplier_phone,
                            COALESCE(NULLIF(TRIM(pl.purchase_invoice_code), ''), b.purchase_invoice_code, b.batch_code, '-') AS purchase_invoice_code,
                            COALESCE(b.invoice_number, '-') AS supplier_invoice_number
@@ -14308,8 +16370,12 @@ class MainWindow(QMainWindow):
                     LEFT JOIN suppliers sup ON sup.id = pl.supplier_id
                     LEFT JOIN batches b ON b.id = pl.batch_id
                     ORDER BY sp.due_date ASC, sp.id ASC
-                """).fetchall()
+                """).fetchall() if (allow_batches or allow_suppliers) else []
                 for si in si_rows:
+                    if not employee_is_visible(si["buyer_employee_id"]):
+                        continue
+                    if emp_id and si["buyer_employee_id"] != emp_id:
+                        continue
                     d_only = str(si["due_date"] or "")[:10]
                     if d_only and not datetime_format.is_date_in_range(d_only, d_from, d_to, active_cal):
                         continue
@@ -14318,11 +16384,17 @@ class MainWindow(QMainWindow):
                     due_v = int(si["due_amount"] or 0)
                     paid_v = int(si["paid_amount"] or 0)
                     rem_v = max(0, due_v - paid_v)
+                    cred_v = max(0, paid_v - due_v)
                     tot_due += due_v
                     tot_paid += paid_v
                     tot_rem += rem_v
-                    st_raw = str(si["status"] or "pending")
-                    st_label = "پرداخت‌شده" if st_raw == "paid" else ("معوق" if (today_s and d_only < today_s) else ("جزئی" if st_raw == "partial" else "در انتظار"))
+                    prog_st = settlement_domain.normalize_settlement_status_label("", "installment", paid_v, due_v)
+                    timing_st = settlement_domain.evaluate_due_timing(
+                        d_only,
+                        is_check=False,
+                        is_paid=(rem_v == 0),
+                        tz_name=str(si["due_tz"] or settlement_domain.DEFAULT_TIMEZONE_NAME),
+                    ) if rem_v > 0 else settlement_domain.PROGRESS_SETTLED
                     rows_data.append([
                         si["updated_at"] or si["due_date"] or "",
                         int(si["id"]),
@@ -14332,14 +16404,21 @@ class MainWindow(QMainWindow):
                         si["supplier_invoice_number"] or "-",
                         int(si["installment_no"] or 1),
                         si["due_date"] or "-",
+                        si["created_at"] or "-",
+                        si["updated_at"] or "-",
                         f"{due_v:,}",
                         f"{paid_v:,}",
                         f"{rem_v:,}",
-                        st_label,
+                        "0",
+                        "0",
+                        f"{cred_v:,}",
+                        f"{rem_v:,}",
+                        prog_st,
+                        timing_st,
                     ])
                 summary_text = (
                     f"کل اقساط بازه: {tot_due:,} تومان   |   "
-                    f"پرداخت‌شده: {tot_paid:,} تومان   |   "
+                    f"پرداخت شده: {tot_paid:,} تومان   |   "
                     f"مانده بدهی اقساط تأمین‌کننده: {tot_rem:,} تومان"
                 )
 
@@ -14347,7 +16426,10 @@ class MainWindow(QMainWindow):
                 custom_defs = self._get_custom_report_definitions()
                 exp_cfgs = self._get_report_excel_export_configs()
                 if rep_type in custom_defs:
-                    selected_cols = exp_cfgs.get(rep_type, custom_defs[rep_type])
+                    selected_cols = list(exp_cfgs.get(rep_type, custom_defs[rep_type]))
+                    restricted_custom = self._restricted_report_columns()
+                    if restricted_custom:
+                        selected_cols = [c for c in selected_cols if c not in restricted_custom]
                     headers = list(selected_cols)
                     joined_query = conn.execute("""
                         SELECT s.id as sale_id, s.invoice_number, s.sale_datetime, s.qty,
@@ -14357,7 +16439,9 @@ class MainWindow(QMainWindow):
                                s.settlement_status, s.payment_type, s.settlement_subtype, s.check_due_date, s.check_status,
                                s.warranty_company, s.warranty_end,
                                s.serial_number, s.customer_name, s.customer_phone,
-                               s.specifications, s.colors_json, s.updated_at, s.seller_employee_id,
+                               s.specifications, s.colors_json, s.created_at, s.updated_at, s.seller_employee_id,
+                               COALESCE(sb.timing_state, '') AS sb_timing,
+                               COALESCE(sb.overpaid_credit, 0) AS sb_overpaid,
                                p.code as p_code, p.serial_number as prod_serial, p.category,
                                p.sub_category, p.brand, p.model, p.specs_json, p.description as prod_desc,
                                p.reorder_point, p.default_profit_pct,
@@ -14380,9 +16464,11 @@ class MainWindow(QMainWindow):
                         LEFT JOIN suppliers sup ON b.supplier_id=sup.id
                         LEFT JOIN employees e ON s.seller_employee_id=e.id
                         LEFT JOIN employees buyer ON b.buyer_employee_id=buyer.id
+                        LEFT JOIN settlement_bundles sb ON sb.ref_type='sale' AND sb.invoice_number=s.invoice_number
                         ORDER BY s.updated_at DESC, s.id DESC
-                    """).fetchall()
+                    """).fetchall() if allow_sales else []
 
+                    seen_custom_sb: set = set()
                     for r in joined_query:
                         dt = (r["sale_datetime"] or "")[:10]
                         if not datetime_format.is_date_in_range(dt, d_from, d_to, active_cal):
@@ -14398,7 +16484,15 @@ class MainWindow(QMainWindow):
                             continue
 
                         pinv_disp = r["purchase_invoice_code"] or r["batch_code"]
+                        s_tot_val = int(r['total_amount'] or 0) + int(r['extra_cost_share'] or 0)
+                        s_rem_val = receivable_balance(s_tot_val, r['paid_amount'], r['settlement_status'])
+                        sb_ck = ("sale", str(r["invoice_number"] or ""))
+                        ov_custom = max(int(r['sb_overpaid'] or 0), max(0, int(r['paid_amount'] or 0) - s_tot_val)) if sb_ck not in seen_custom_sb else max(0, int(r['paid_amount'] or 0) - s_tot_val)
+                        seen_custom_sb.add(sb_ck)
                         val_map = {
+                            "زمان ثبت": r["created_at"] or "-",
+                            "آخرین ویرایش": r["updated_at"] or "-",
+                            "وضعیت زمان‌بندی": r["sb_timing"] or "-",
                             "کد کالا": r["p_code"],
                             "شماره سریال": r["prod_serial"] or r["serial_number"] or "-",
                             "دسته‌بندی": r["category"],
@@ -14453,17 +16547,23 @@ class MainWindow(QMainWindow):
                             "فروشنده": r["emp_name"] or "-",
                             "نام مشتری": r["customer_name"] or "-",
                             "شماره تماس مشتری": r["customer_phone"] or "-",
-                            "تعداد فروش": r["qty"],
                             "قیمت پیشنهادی واحد فروش": f"{r['suggested_unit_price']:,}",
                             "قیمت فروش واحد": f"{r['actual_unit_price']:,}",
-                            "تخفیف (-) / تشدید (+)": format_Signed_diff(r["actual_unit_price"], r["suggested_unit_price"], r["qty"]),
+                            "تخفیف (تومان)": f"{int(r['total_discount'] or 0):,}",
+                            "تشدید (تومان)": f"{int(r['price_Markup_unit'] or 0) * max(1, int(r['qty'] or 1)):,}",
                             "بهای تمام‌شده واحد فروش": f"{r['unit_cost_price']:,}",
                             "سود هر واحد": f"{r['unit_profit']:,}",
                             "سود کل فروش": f"{r['total_profit']:,}",
-                            "مبلغ کل فاکتور": f"{(int(r['total_amount'] or 0) + int(r['extra_cost_share'] or 0)):,}",
+                            "مبلغ کل فاکتور": f"{s_tot_val:,}",
+                            "مبلغ کل (تومان)": f"{s_tot_val:,}",
+                            "پرداخت شده (تومان)": f"{int(r['paid_amount'] or 0):,}",
                             "دریافتی فروش": f"{r['paid_amount']:,}",
-                            "مانده حساب فروش": f"{receivable_balance(r['total_amount'], r['paid_amount'], r['settlement_status']):,}",
+                            "مانده (تومان)": f"{s_rem_val:,}",
+                            "مانده حساب فروش": f"{s_rem_val:,}",
+                            "بدهی (تومان)": f"{s_rem_val:,}",
+                            "طلب (تومان)": f"{ov_custom:,}",
                             "وضعیت تسویه فروش": r["settlement_status"],
+                            "وضعیت تسویه": r["settlement_status"],
                             "نحوه تسویه فروش": resolve_detailed_settlement_subtype(
                                 r["payment_type"] if "payment_type" in r.keys() else "",
                                 r["settlement_status"] or "",
@@ -14488,6 +16588,12 @@ class MainWindow(QMainWindow):
                 reverse=sort_mode.endswith("_desc") or sort_mode == "activity_desc",
             )
             rows_data = [row[1:] for row in rows_data]
+        restricted_cols = self._restricted_report_columns()
+        if restricted_cols and headers:
+            keep_indices = [i for i, h in enumerate(headers) if h not in restricted_cols]
+            if len(keep_indices) < len(headers):
+                headers = [headers[i] for i in keep_indices]
+                rows_data = [[r[i] for i in keep_indices if i < len(r)] for r in rows_data]
         self.tbl_report.setSortingEnabled(False)
         self.tbl_report.clear()
         self.tbl_report.setColumnCount(len(headers))
@@ -14502,8 +16608,16 @@ class MainWindow(QMainWindow):
     def _export_current_report(self):
         if not self._require_license_feature("excel_report_export"):
             return
-        # بند ۹: نام‌گذاری خودکار فایل بر اساس تاریخ روز (مثلاً R14050809_115300.xlsx)
-        default_path = get_next_excel_filename(os.path.expanduser("~"), "R")
+        if getattr(self, "active_employee", None) and "reports.export" not in self._permission_grants():
+            QMessageBox.warning(self, "عدم دسترسی", "حساب کاربری فعلی مجاز به دریافت خروجی اکسل گزارش‌ها نیست.")
+            return
+        # بند ۹: نام‌گذاری خودکار فایل بر اساس تاریخ و ساعت فعال سیستم
+        default_path = get_next_excel_filename(
+            os.path.expanduser("~"),
+            "R",
+            cal_type=self.get_active_calendar(),
+            tz_name=self.get_active_timezone(),
+        )
         path, _ = QFileDialog.getSaveFileName(
             self,
             "ذخیره گزارش جامع در فایل اکسل",
@@ -14526,24 +16640,32 @@ class MainWindow(QMainWindow):
                     for c in range(self.tbl_report.columnCount())
                 ]
             )
-        rep_type = self.cb_rep_type.currentText()
+        rep_type = i18n.translate_ui_text(self.cb_rep_type.currentText(), "fa")
         try:
-            export_configs = json.loads(self.db.get_setting("report_excel_export_configs", "{}") or "{}")
-        except (TypeError, ValueError, json.JSONDecodeError):
+            export_configs = dict(self._get_report_excel_export_configs() or {})
+        except Exception:
             export_configs = {}
 
+        restricted_cols = self._restricted_report_columns()
         if rep_type in export_configs and export_configs[rep_type]:
             custom_columns = export_configs[rep_type]
-            header_to_idx = {h: idx for idx, h in enumerate(headers)}
+            header_to_idx = {i18n.translate_ui_text(h, "fa"): idx for idx, h in enumerate(headers)}
             valid_col_indices = [
-                (col_name, header_to_idx[col_name])
+                (headers[header_to_idx[col_name]], header_to_idx[col_name])
                 for col_name in custom_columns
-                if col_name in header_to_idx
+                if col_name in header_to_idx and col_name not in restricted_cols
             ]
             if valid_col_indices:
                 headers = [item[0] for item in valid_col_indices]
                 selected_indices = [item[1] for item in valid_col_indices]
                 rows = [[row[idx] for idx in selected_indices] for row in rows]
+        elif restricted_cols and headers:
+            keep = [
+                idx for idx, h in enumerate(headers)
+                if h not in restricted_cols and i18n.translate_ui_text(h, "fa") not in restricted_cols
+            ]
+            headers = [headers[idx] for idx in keep]
+            rows = [[row[idx] for idx in keep if idx < len(row)] for row in rows]
 
         export_table_to_excel(
             rep_type,
@@ -14552,6 +16674,11 @@ class MainWindow(QMainWindow):
             path,
             summary_text=self.lbl_rep_totals.text(),
             shop_name=(self.db.get_setting("shop_name", "فروشگاه من") or "فروشگاه من").strip(),
+            lang=self.get_active_language(),
+            db=self.db,
+            employee=getattr(self, "active_employee", None),
+            restricted_columns=restricted_cols,
+            required_permission="reports.export",
         )
         QMessageBox.information(
             self, "خروجی اکسل", f"فایل گزارش با موفقیت ذخیره شد:\n{path}"
@@ -14704,6 +16831,7 @@ class MainWindow(QMainWindow):
         self._add_scrollable_tab(tab, "👤 مدیریت کاربران")
 
     def _on_emp_perf_preset_changed(self, preset: str):
+        preset = i18n.translate_ui_text(preset, "fa")
         cal = self.get_active_calendar()
         today = self.get_today_date_str()
         def _off(days: int) -> str:
@@ -14731,13 +16859,21 @@ class MainWindow(QMainWindow):
         if not self._is_license_feature_enabled("user_performance"):
             self._populate_table_safely(self.tbl_emp_performance, [])
             return
+        if getattr(self, "active_employee", None) and "reports.view" not in self._permission_grants():
+            self._populate_table_safely(self.tbl_emp_performance, [])
+            return
         d_from = self.dt_emp_perf_from.get_date() if hasattr(self, "dt_emp_perf_from") else ""
         d_to = self.dt_emp_perf_to.get_date() if hasattr(self, "dt_emp_perf_to") else ""
-        rows = self.db.get_employee_performance_report(
-            date_from=d_from,
-            date_to=d_to,
-            visible_employee_ids=self._visible_employee_ids(),
-        )
+        try:
+            rows = self.db.get_employee_performance_report(
+                date_from=d_from,
+                date_to=d_to,
+                visible_employee_ids=self._visible_employee_ids(),
+            )
+        except PermissionError:
+            self._populate_table_safely(self.tbl_emp_performance, [])
+            return
+        allow_profit = "dashboard.metric.profit_today" in self._permission_grants() or self._is_full_admin()
         data = [
             [
                 r["employee_id"],
@@ -14747,18 +16883,20 @@ class MainWindow(QMainWindow):
                 r["sale_qty"],
                 f"{r['sale_revenue']:,}",
                 f"{r['sale_discount']:,}",
-                f"{r['sale_profit']:,}",
+                f"{r['sale_profit']:,}" if allow_profit else "—",
                 r["service_count"],
                 f"{r['service_revenue']:,}",
-                f"{r['service_profit']:,}",
+                f"{r['service_profit']:,}" if allow_profit else "—",
                 r["upgrade_count"],
                 f"{r['upgrade_labor']:,}",
                 f"{r['installments_collected']:,}",
-                f"{r['total_profit']:,}",
+                f"{r['total_profit']:,}" if allow_profit else "—",
             ]
             for r in rows
         ]
         self._populate_table_safely(self.tbl_emp_performance, data)
+        for pcol in (7, 10, 14):
+            self.tbl_emp_performance.setColumnHidden(pcol, not allow_profit)
 
     def _export_employee_performance_excel(self):
         if not self._require_license_feature("user_performance"):
@@ -14767,25 +16905,36 @@ class MainWindow(QMainWindow):
             return
         if not hasattr(self, "tbl_emp_performance"):
             return
-        default_path = get_next_excel_filename(os.path.expanduser("~"), "EMP_")
+        default_path = get_next_excel_filename(
+            os.path.expanduser("~"),
+            "EMP_",
+            cal_type=self.get_active_calendar(),
+            tz_name=self.get_active_timezone(),
+        )
         path, _ = QFileDialog.getSaveFileName(
             self, "خروجی اکسل عملکرد کاربران", default_path, "Excel Files (*.xlsx)"
         )
         if not path:
             return
+        allow_profit = "dashboard.metric.profit_today" in self._permission_grants() or self._is_full_admin()
+        visible_cols = [
+            i for i in range(self.tbl_emp_performance.columnCount())
+            if allow_profit or i not in (7, 10, 14)
+        ]
         headers = [
             self.tbl_emp_performance.horizontalHeaderItem(i).text()
-            for i in range(self.tbl_emp_performance.columnCount())
+            for i in visible_cols
         ]
         rows = [
             [
                 self.tbl_emp_performance.item(r, c).text() if self.tbl_emp_performance.item(r, c) else ""
-                for c in range(self.tbl_emp_performance.columnCount())
+                for c in visible_cols
             ]
             for r in range(self.tbl_emp_performance.rowCount())
         ]
         d_from = self.dt_emp_perf_from.get_date() if hasattr(self, "dt_emp_perf_from") else ""
         d_to = self.dt_emp_perf_to.get_date() if hasattr(self, "dt_emp_perf_to") else ""
+        perf_restricted = set() if allow_profit else {"سود فروش (تومان)", "سود خدمات (تومان)", "مجموع سودآوری (تومان)"}
         export_table_to_excel(
             "گزارش بازه‌ای عملکرد کاربران",
             headers,
@@ -14793,6 +16942,10 @@ class MainWindow(QMainWindow):
             path,
             summary_text=f"بازه گزارش: {d_from} تا {d_to}",
             shop_name=(self.db.get_setting("shop_name", "فروشگاه من") or "فروشگاه من").strip(),
+            lang=self.get_active_language(),
+            db=self.db,
+            employee=getattr(self, "active_employee", None),
+            restricted_columns=perf_restricted,
         )
         QMessageBox.information(self, "خروجی اکسل", f"فایل گزارش عملکرد کاربران ذخیره شد:\n{path}")
 
@@ -14916,26 +17069,21 @@ class MainWindow(QMainWindow):
                 )
                 return
 
-        def _tx(conn):
-            if new_raw and not saved_hash:
-                conn.execute(
-                    """
-                    UPDATE employees SET name=?, role=?, phone=?, password=?, permissions=?, is_active=?
-                    WHERE id=?
-                    """,
-                    (emp_name, emp_role, emp_phone, hash_password(new_raw), emp_perm, is_act, edited_emp_id),
-                )
-            else:
-                conn.execute(
-                    """
-                    UPDATE employees SET name=?, role=?, phone=?, permissions=?, is_active=?
-                    WHERE id=?
-                    """,
-                    (emp_name, emp_role, emp_phone, emp_perm, is_act, edited_emp_id),
-                )
-
         try:
-            self.db.run_write_transaction(_tx)
+            self.db.update_employee(
+                edited_emp_id,
+                emp_name,
+                emp_role,
+                emp_phone,
+                emp_perm,
+                is_act,
+                new_password_hash=(hash_password(new_raw) if (new_raw and not saved_hash) else None),
+            )
+            if self.active_employee and int(self.active_employee.get("id") or 0) == edited_emp_id:
+                self.active_employee["permissions"] = emp_perm
+                if hasattr(self.db, "set_acting_employee"):
+                    self.db.set_acting_employee(self.active_employee)
+                self._apply_employee_permissions()
         except Exception as e:
             QMessageBox.critical(self, "خطا در ویرایش کاربر", str(e))
             return
@@ -15006,7 +17154,8 @@ class MainWindow(QMainWindow):
             if not cur:
                 QMessageBox.warning(dlg, "رمز فعلی لازم است", "وارد کردن رمز عبور فعلی الزامی است.")
                 return False
-            if hash_password(cur) != stored and cur != stored:
+            ok_pw, _needs_rehash = verify_password(cur, stored)
+            if not ok_pw:
                 QMessageBox.warning(dlg, "رمز نادرست", "رمز عبور فعلی واردشده صحیح نیست.")
                 return False
             return True
@@ -15024,14 +17173,26 @@ class MainWindow(QMainWindow):
             if n1 != n2:
                 QMessageBox.warning(dlg, "عدم تطابق", "رمز عبور جدید و تکرار آن یکسان نیستند.")
                 return
+            now_utc = datetime_format.now_utc_iso()
+            op_name = str(self.active_employee.get("name") or "") if self.active_employee else "مدیر سیستم"
             self.db.run_write_transaction(
                 lambda conn: conn.execute(
-                    "UPDATE employees SET password=? WHERE id=?",
-                    (hash_password(n1), self.selected_emp_id),
+                    "UPDATE employees SET password=?, updated_at=?, last_modified_by=?, last_modified_at=?, "
+                    "row_version=COALESCE(row_version, 1) + 1 WHERE id=?",
+                    (hash_password(n1), now_utc, op_name, now_utc, self.selected_emp_id),
                 )
             )
+            target_eid = self.selected_emp_id
             dlg.accept()
             self.refresh_all_data()
+            if target_eid is not None:
+                for row_i in range(self.tbl_employees.rowCount()):
+                    it_id = self.tbl_employees.item(row_i, 0)
+                    if it_id and it_id.text().strip() == str(target_eid):
+                        self.tbl_employees.selectRow(row_i)
+                        break
+                self.selected_emp_id = target_eid
+                self._on_emp_selected()
             QMessageBox.information(self, "تغییر رمز", "رمز عبور کاربر با موفقیت تغییر یافت.")
 
         def _do_remove():
@@ -15039,15 +17200,38 @@ class MainWindow(QMainWindow):
                 return
             if not _verify_current():
                 return
+            if self.db.cfg.get("require_login_password", False):
+                with self.db.get_connection() as conn:
+                    row_act = conn.execute(
+                        "SELECT is_active FROM employees WHERE id=?",
+                        (self.selected_emp_id,),
+                    ).fetchone()
+                if row_act and int(row_act["is_active"] or 0) == 1:
+                    QMessageBox.warning(
+                        self, "رمز عبور لازم است",
+                        "تا زمانی که اجبار رمز عبور فعال است، کاربر فعال نمی‌تواند بدون رمز عبور باشد."
+                    )
+                    return
+            target_eid = self.selected_emp_id
+            now_utc = datetime_format.now_utc_iso()
+            op_name = str(self.active_employee.get("name") or "") if self.active_employee else "مدیر سیستم"
             self.db.run_write_transaction(
                 lambda conn: conn.execute(
-                    "UPDATE employees SET password='' WHERE id=?",
-                    (self.selected_emp_id,),
+                    "UPDATE employees SET password='', updated_at=?, last_modified_by=?, last_modified_at=?, "
+                    "row_version=COALESCE(row_version, 1) + 1 WHERE id=?",
+                    (now_utc, op_name, now_utc, target_eid),
                 )
             )
             dlg.accept()
             self.refresh_all_data()
-            self._on_emp_selected()
+            if target_eid is not None:
+                for row_i in range(self.tbl_employees.rowCount()):
+                    it_id = self.tbl_employees.item(row_i, 0)
+                    if it_id and it_id.text().strip() == str(target_eid):
+                        self.tbl_employees.selectRow(row_i)
+                        break
+                self.selected_emp_id = target_eid
+                self._on_emp_selected()
             QMessageBox.information(self, "رمز حذف شد", "رمز عبور کاربر پس از تأیید رمز فعلی حذف شد.")
 
         btn_change.clicked.connect(_do_change)
@@ -15143,7 +17327,7 @@ class MainWindow(QMainWindow):
         btn_add_custom_rep = QPushButton("➕ ایجاد گزارش جدید")
         btn_add_custom_rep.clicked.connect(self._add_custom_report)
         btn_rename_custom_rep = QPushButton("✏️ تغییر نام گزارش")
-        btn_rename_custom_rep.setObjectName("btnSecondary")
+        btn_rename_custom_rep.setObjectName("btnEdit")
         btn_rename_custom_rep.clicked.connect(self._rename_custom_report)
         btn_delete_custom_rep = QPushButton("🗑️ حذف گزارش")
         btn_delete_custom_rep.setObjectName("btnDanger")
@@ -15210,7 +17394,7 @@ class MainWindow(QMainWindow):
         btn_reset_default.clicked.connect(self._reset_report_export_cols_default)
 
         btn_save_report_cfg = QPushButton("✏️ ویرایش لیست گزارش")
-        btn_save_report_cfg.setObjectName("btnSuccess")
+        btn_save_report_cfg.setObjectName("btnEdit")
         btn_save_report_cfg.setMinimumHeight(36)
         btn_save_report_cfg.clicked.connect(self._save_report_export_config_ui)
 
@@ -15364,9 +17548,12 @@ class MainWindow(QMainWindow):
         if not report_type:
             return
 
+        restricted_cols = self._restricted_report_columns()
         if report_type == "تعریف گزارش جدید":
             self.lst_report_export_columns.clear()
             for col in ALL_SYSTEM_COLUMNS:
+                if col in restricted_cols:
+                    continue
                 item = QListWidgetItem(col)
                 item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
                 item.setCheckState(Qt.Checked)
@@ -15375,12 +17562,12 @@ class MainWindow(QMainWindow):
 
         custom_defs = self._get_custom_report_definitions()
         if report_type in REPORT_AVAILABLE_COLUMNS:
-            all_columns = list(REPORT_AVAILABLE_COLUMNS.get(report_type, []))
+            all_columns = [c for c in REPORT_AVAILABLE_COLUMNS.get(report_type, []) if c not in restricted_cols]
         else:
-            all_columns = list(custom_defs.get(report_type, ALL_SYSTEM_COLUMNS))
+            all_columns = [c for c in custom_defs.get(report_type, ALL_SYSTEM_COLUMNS) if c not in restricted_cols]
             added_set = set(all_columns)
             for c in ALL_SYSTEM_COLUMNS:
-                if c not in added_set:
+                if c not in added_set and c not in restricted_cols:
                     all_columns.append(c)
 
         export_configs = self._get_report_excel_export_configs()
@@ -15468,22 +17655,23 @@ class MainWindow(QMainWindow):
             return
         self.lst_inventory_export_columns.clear()
 
+        lang = self.get_active_language() if hasattr(self, "get_active_language") else "fa"
         all_cols = INVENTORY_EXPORT_AVAILABLE_COLUMNS
-        col_map = dict(all_cols)
+        col_map = {k: get_partner_export_column_label(k, lang) for k, _ in all_cols}
 
         if items_or_keys is not None and isinstance(items_or_keys, list) and items_or_keys and isinstance(items_or_keys[0], tuple):
             added_keys = set()
             for key, text, is_checked in items_or_keys:
                 if key in col_map:
-                    it = QListWidgetItem(text or col_map[key])
+                    it = QListWidgetItem(col_map[key])
                     it.setData(Qt.UserRole, key)
                     it.setFlags(it.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsDragEnabled)
                     it.setCheckState(Qt.Checked if is_checked else Qt.Unchecked)
                     self.lst_inventory_export_columns.addItem(it)
                     added_keys.add(key)
-            for key, text in all_cols:
+            for key, _fa_lbl in all_cols:
                 if key not in added_keys:
-                    it = QListWidgetItem(text)
+                    it = QListWidgetItem(col_map[key])
                     it.setData(Qt.UserRole, key)
                     it.setFlags(it.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsDragEnabled)
                     it.setCheckState(Qt.Unchecked)
@@ -15493,15 +17681,17 @@ class MainWindow(QMainWindow):
         if items_or_keys is None:
             raw = self.db.get_setting("colleague_inventory_export_columns", "[]")
             try:
-                saved_keys = json.loads(raw or "[]")
+                saved_keys = filter_safe_partner_columns(json.loads(raw or "[]"))
             except Exception:
                 saved_keys = []
             if not saved_keys:
                 saved_keys = ["code", "batch_code", "category", "subcategory", "brand_model", "specs"]
         else:
-            saved_keys = list(items_or_keys)
+            saved_keys = filter_safe_partner_columns(list(items_or_keys))
+            if not saved_keys:
+                saved_keys = ["code", "batch_code", "category", "subcategory", "brand_model", "specs"]
 
-        active_checked = set(selected_keys) if selected_keys is not None else set(saved_keys)
+        active_checked = set(filter_safe_partner_columns(selected_keys)) if selected_keys is not None else set(saved_keys)
 
         added_keys = set()
         for key in saved_keys:
@@ -15513,9 +17703,9 @@ class MainWindow(QMainWindow):
                 self.lst_inventory_export_columns.addItem(it)
                 added_keys.add(key)
 
-        for key, text in all_cols:
+        for key, _fa_lbl in all_cols:
             if key not in added_keys:
-                it = QListWidgetItem(text)
+                it = QListWidgetItem(col_map[key])
                 it.setData(Qt.UserRole, key)
                 it.setFlags(it.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsDragEnabled)
                 it.setCheckState(Qt.Checked if key in active_checked else Qt.Unchecked)
@@ -15569,15 +17759,33 @@ class MainWindow(QMainWindow):
             item = self.lst_report_export_columns.item(i)
             if item.checkState() == Qt.Checked:
                 ordered_enabled.append(item.text())
+        restricted = self._restricted_report_columns()
         export_configs = dict(self._get_report_excel_export_configs())
+        custom_defs = dict(self._get_custom_report_definitions())
+        if restricted:
+            if isinstance(export_configs.get(report_type), list):
+                hidden_pool = export_configs[report_type]
+            elif report_type in REPORT_AVAILABLE_COLUMNS:
+                hidden_pool = REPORT_AVAILABLE_COLUMNS[report_type]
+            elif isinstance(custom_defs.get(report_type), list):
+                hidden_pool = custom_defs[report_type]
+            else:
+                hidden_pool = ALL_SYSTEM_COLUMNS
+            for col in hidden_pool:
+                if col in restricted and col not in ordered_enabled:
+                    ordered_enabled.append(col)
         if ordered_enabled:
             export_configs[report_type] = ordered_enabled
         else:
             export_configs.pop(report_type, None)
         self._report_export_draft_configs = export_configs
-        custom_defs = dict(self._get_custom_report_definitions())
         if report_type in custom_defs:
-            custom_defs[report_type] = ordered_enabled
+            preserved_custom = list(ordered_enabled)
+            if restricted and isinstance(custom_defs.get(report_type), list):
+                for col in custom_defs[report_type]:
+                    if col in restricted and col not in preserved_custom:
+                        preserved_custom.append(col)
+            custom_defs[report_type] = preserved_custom
             self._save_custom_report_definitions(custom_defs)
 
     def _commit_report_export_settings(self):
@@ -15690,6 +17898,7 @@ class MainWindow(QMainWindow):
 
         # مدیریت رمز عبور پایگاه داده با استاندارد بین‌المللی SQLCipher AES-256
         gb_db_pwd = QGroupBox("مدیریت رمز عبور و رمزنگاری پایگاه داده (SQLCipher AES-256)")
+        self.gb_db_pwd = gb_db_pwd
         db_pwd_layout = QVBoxLayout(gb_db_pwd)
         db_pwd_layout.setContentsMargins(15, 15, 15, 15)
         db_pwd_layout.setSpacing(12)
@@ -15819,7 +18028,7 @@ class MainWindow(QMainWindow):
         btn_add_access = QPushButton("افزودن سطح")
         btn_add_access.clicked.connect(self._add_access_level)
         btn_edit_access = QPushButton("ویرایش سطح")
-        btn_edit_access.setObjectName("btnSecondary")
+        btn_edit_access.setObjectName("btnEdit")
         btn_edit_access.clicked.connect(self._update_access_level)
         btn_delete_access = QPushButton("حذف سطح")
         btn_delete_access.setObjectName("btnDanger")
@@ -15865,6 +18074,10 @@ class MainWindow(QMainWindow):
         self.ed_shop_name.setAlignment(Qt.AlignCenter)
         self.ed_shop_name.setLayoutDirection(Qt.RightToLeft)
 
+        self.cb_app_language = QComboBox()
+        self.cb_app_language.addItem("فارسی (Persian)", "fa")
+        self.cb_app_language.addItem("English (انگلیسی)", "en")
+
         self.cb_calendar_format = QComboBox()
         self.cb_calendar_format.addItem("شمسی", "jalali")
         self.cb_calendar_format.addItem("قمری", "hijri")
@@ -15874,13 +18087,80 @@ class MainWindow(QMainWindow):
         self.cb_time_format.addItem("۲۴ ساعته", "24h")
         self.cb_time_format.addItem("۱۲ ساعته (AM / PM)", "12h")
 
+        self.cb_display_timezone = QComboBox()
+        for tz_id, tz_lbl in datetime_format.COMMON_TIMEZONES:
+            self.cb_display_timezone.addItem(bidi_isolate_text(tz_lbl), tz_id)
+
+        self.cb_business_timezone = QComboBox()
+        for tz_id, tz_lbl in datetime_format.COMMON_TIMEZONES:
+            self.cb_business_timezone.addItem(bidi_isolate_text(tz_lbl), tz_id)
+
+        self.chk_ntp_enabled = QCheckBox("همگام‌سازی خودکار ساعت شبکه (NTP — بدون مسدودسازی آفلاین)")
+        self.chk_ntp_enabled.setChecked(True)
+        self.cb_ntp_server = QComboBox()
+        self.cb_ntp_server.setEditable(True)
+        self.cb_ntp_server.addItem("خودکار (اولویت سرورهای داخلی ایران)", "")
+        for srv_host in datetime_format.DEFAULT_NTP_SERVERS:
+            self.cb_ntp_server.addItem(srv_host, srv_host)
+        self.btn_ntp_sync_now = QPushButton("بررسی اکنون")
+        self.btn_ntp_sync_now.setObjectName("btnSecondary")
+        self.btn_ntp_sync_now.setToolTip("بررسی آنلاین وضعیت ساعت شبکه (NTP)؛ نرم‌افزار در حالت آفلاین نیز کاملاً قابل استفاده است.")
+        self.btn_ntp_sync_now.clicked.connect(self._trigger_ntp_sync_from_settings)
+        self.lbl_ntp_status = QLabel("وضعیت ساعت شبکه: در انتظار بررسی (کارکرد آفلاین فعال است)")
+        self.lbl_ntp_status.setWordWrap(True)
+        ntp_row_w = QWidget()
+        ntp_row_l = QHBoxLayout(ntp_row_w)
+        ntp_row_l.setContentsMargins(0, 0, 0, 0)
+        ntp_row_l.setSpacing(6)
+        ntp_row_l.addWidget(self.cb_ntp_server, 1)
+        ntp_row_l.addWidget(self.btn_ntp_sync_now)
+
+        # Configurable NTP server list (enable/disable, add/edit/remove, reset)
+        ntp_list_box = QWidget()
+        ntp_list_v = QVBoxLayout(ntp_list_box)
+        ntp_list_v.setContentsMargins(0, 0, 0, 0)
+        ntp_list_v.setSpacing(6)
+        self.lst_ntp_servers = SmoothScrollListWidget()
+        self.lst_ntp_servers.setMaximumHeight(130)
+        self.lst_ntp_servers.currentItemChanged.connect(self._on_ntp_server_row_selected)
+        ntp_edit_row = QHBoxLayout()
+        ntp_edit_row.setSpacing(6)
+        self.ed_ntp_host = SmartLineEdit()
+        self.ed_ntp_host.setLayoutDirection(Qt.LeftToRight)
+        self.ed_ntp_host.setPlaceholderText("نشانی سرور NTP (مثلاً ntp.iranet.ir)")
+        btn_ntp_add = QPushButton("افزودن")
+        btn_ntp_add.clicked.connect(self._add_ntp_server)
+        btn_ntp_edit = QPushButton("ویرایش")
+        btn_ntp_edit.setObjectName("btnEdit")
+        btn_ntp_edit.clicked.connect(self._edit_ntp_server)
+        btn_ntp_del = QPushButton("حذف")
+        btn_ntp_del.setObjectName("btnDanger")
+        btn_ntp_del.clicked.connect(self._remove_ntp_server)
+        btn_ntp_reset = QPushButton("بازنشانی پیش‌فرض")
+        btn_ntp_reset.setObjectName("btnSecondary")
+        btn_ntp_reset.clicked.connect(self._reset_ntp_servers_default)
+        ntp_edit_row.addWidget(self.ed_ntp_host, 1)
+        ntp_edit_row.addWidget(btn_ntp_add)
+        ntp_edit_row.addWidget(btn_ntp_edit)
+        ntp_edit_row.addWidget(btn_ntp_del)
+        ntp_edit_row.addWidget(btn_ntp_reset)
+        ntp_list_v.addWidget(self.lst_ntp_servers)
+        ntp_list_v.addLayout(ntp_edit_row)
+
+        f_gen.addRow("زبان برنامه (Language):", self.cb_app_language)
         f_gen.addRow("درصد سود پیش‌فرض فروشگاه (%):", self.sp_set_profit)
         f_gen.addRow("حداقل موجودی پیش‌فرض کالاها:", self.sp_default_min_inventory)
         f_gen.addRow("تعداد صفرهای اضافی قیمت:", self.cb_zero_count)
         f_gen.addRow("حالت باز شدن پنجره:", self.cb_win_mode)
         f_gen.addRow("نام فروشگاه:", self.ed_shop_name)
-        f_gen.addRow("قالب تقویم:", self.cb_calendar_format)
-        f_gen.addRow("قالب ساعت:", self.cb_time_format)
+        f_gen.addRow("قالب تقویم (نمایشی):", self.cb_calendar_format)
+        f_gen.addRow("قالب ساعت (نمایشی):", self.cb_time_format)
+        f_gen.addRow("منطقه زمانی نمایش (ساعت و گزارش‌ها):", self.cb_display_timezone)
+        f_gen.addRow("منطقه زمانی پیش‌فرض تراکنش‌ها (فقط رکوردهای جدید):", self.cb_business_timezone)
+        f_gen.addRow("ساعت شبکه (NTP):", self.chk_ntp_enabled)
+        f_gen.addRow("سرور ارجح / بررسی اکنون:", ntp_row_w)
+        f_gen.addRow("فهرست سرورهای NTP:", ntp_list_box)
+        f_gen.addRow("وضعیت NTP:", self.lbl_ntp_status)
 
         # Per-database product taxonomy and catalog customization.
         self.catalog_tabs = QTabWidget()
@@ -16107,6 +18387,8 @@ class MainWindow(QMainWindow):
         self.ed_color_field_caption.setPlaceholderText("عنوان فیلد رنگ در فرم‌ها؛ پیش‌فرض: رنگ‌ها:")
         self.ed_color_btn_caption = SmartLineEdit()
         self.ed_color_btn_caption.setPlaceholderText("متن دکمه انتخاب رنگ؛ پیش‌فرض: انتخاب رنگ")
+        self.ed_color_field_caption.textChanged.connect(self._on_color_captions_edited)
+        self.ed_color_btn_caption.textChanged.connect(self._on_color_captions_edited)
         color_cap_widget = QWidget()
         color_cap_row = QHBoxLayout(color_cap_widget)
         color_cap_row.setContentsMargins(0, 0, 0, 0)
@@ -16411,6 +18693,7 @@ class MainWindow(QMainWindow):
         self.ed_auto_bk_dir = QLineEdit()
         self.ed_auto_bk_dir.setPlaceholderText("مسیر پوشه پشتیبان‌گیری...")
         btn_browse_bk_dir = QPushButton("انتخاب پوشه...")
+        self.btn_browse_bk_dir = btn_browse_bk_dir
         btn_browse_bk_dir.setObjectName("btnSecondary")
         btn_browse_bk_dir.clicked.connect(self._browse_auto_backup_dir)
         auto_bk_dir_row = QHBoxLayout()
@@ -16453,6 +18736,7 @@ class MainWindow(QMainWindow):
         f_db.addRow(db_btn_row)
 
         gb_auto_bk = QGroupBox("پشتیبان‌گیری خودکار و بازیابی")
+        self.gb_auto_bk = gb_auto_bk
         f_bk = QFormLayout(gb_auto_bk)
         f_bk.setContentsMargins(12, 12, 12, 10)
         f_bk.setHorizontalSpacing(14)
@@ -16565,6 +18849,10 @@ class MainWindow(QMainWindow):
         self.ed_shop_name.setText(
             self.db.get_setting("shop_name", "فروشگاه من") or "فروشگاه من"
         )
+        if hasattr(self, "cb_app_language"):
+            active_lang = str(self.db.get_setting("app_language", "") or cfg.get("language") or "fa").strip().lower()
+            lang_idx = self.cb_app_language.findData("en" if active_lang == "en" else "fa")
+            self.cb_app_language.setCurrentIndex(lang_idx if lang_idx >= 0 else 0)
         if hasattr(self, "cb_calendar_format"):
             active_cal = self.db.get_setting("calendar_format", "jalali") or "jalali"
             cal_idx = self.cb_calendar_format.findData(active_cal)
@@ -16573,6 +18861,34 @@ class MainWindow(QMainWindow):
             active_time = self.db.get_setting("time_format", "24h") or "24h"
             time_idx = self.cb_time_format.findData(active_time)
             self.cb_time_format.setCurrentIndex(time_idx if time_idx >= 0 else 0)
+        if hasattr(self, "cb_display_timezone"):
+            active_dtz = self.get_display_timezone()
+            dtz_idx = self.cb_display_timezone.findData(active_dtz)
+            if dtz_idx < 0:
+                self.cb_display_timezone.addItem(active_dtz, active_dtz)
+                dtz_idx = self.cb_display_timezone.count() - 1
+            self.cb_display_timezone.setCurrentIndex(dtz_idx)
+        if hasattr(self, "cb_business_timezone"):
+            active_tz = self.get_business_timezone()
+            tz_idx = self.cb_business_timezone.findData(active_tz)
+            if tz_idx < 0:
+                self.cb_business_timezone.addItem(active_tz, active_tz)
+                tz_idx = self.cb_business_timezone.count() - 1
+            self.cb_business_timezone.setCurrentIndex(tz_idx)
+        if hasattr(self, "chk_ntp_enabled"):
+            ntp_en = str(self.db.get_setting("ntp_enabled", "1")).strip() in ("1", "true", "True")
+            self.chk_ntp_enabled.setChecked(ntp_en)
+        if hasattr(self, "lst_ntp_servers") and hasattr(self, "_populate_ntp_server_list"):
+            self._populate_ntp_server_list(cfg.get("ntp_servers"))
+        if hasattr(self, "cb_ntp_server"):
+            ntp_srv = str(self.db.get_setting("ntp_server", "") or "").strip()
+            s_idx = self.cb_ntp_server.findData(ntp_srv)
+            if s_idx >= 0:
+                self.cb_ntp_server.setCurrentIndex(s_idx)
+            else:
+                self.cb_ntp_server.setCurrentText(ntp_srv)
+        if hasattr(self, "lbl_ntp_status"):
+            self._refresh_ntp_status_label(datetime_format.ntp_service.get_status())
         try:
             selected_export_columns = json.loads(
                 self.db.get_setting("colleague_inventory_export_columns", "[]") or "[]"
@@ -17834,7 +20150,9 @@ class MainWindow(QMainWindow):
         old_name = str(current.get("name") or "").strip()
         old_scope = str(current.get("subcategory") or "").strip()
         new_name = self.ed_cfg_attribute_name.text().strip() or old_name
-        new_scope = self.cb_cfg_attribute_subcategory.currentData() or old_scope
+        scope_data = self.cb_cfg_attribute_subcategory.currentData()
+        scope_str = "" if scope_data is None else str(scope_data).strip()
+        new_scope = scope_str if scope_str else old_scope
         if not new_name:
             QMessageBox.warning(self, "نام ویژگی لازم است", "نام ویژگی را وارد کنید.")
             return
@@ -17982,6 +20300,19 @@ class MainWindow(QMainWindow):
         self._taxonomy_draft["subcategories"] = {}
         self._taxonomy_draft["attributes"] = {}
         self._taxonomy_draft["colors"] = []
+        self._pending_category_renames = []
+        self._pending_subcategory_renames = []
+        self._pending_attribute_renames = []
+        self._pending_color_renames = []
+        self._color_captions_draft = ("رنگ‌ها:", "انتخاب رنگ")
+        if hasattr(self, "ed_color_field_caption"):
+            self.ed_color_field_caption.blockSignals(True)
+            self.ed_color_field_caption.setText("رنگ‌ها:")
+            self.ed_color_field_caption.blockSignals(False)
+        if hasattr(self, "ed_color_btn_caption"):
+            self.ed_color_btn_caption.blockSignals(True)
+            self.ed_color_btn_caption.setText("انتخاب رنگ")
+            self.ed_color_btn_caption.blockSignals(False)
         self._refresh_catalog_draft_ui()
 
     def _import_product_taxonomy(self, import_path=None):
@@ -18010,7 +20341,7 @@ class MainWindow(QMainWindow):
             categories = data.get("categories", [])
             subcategories = data.get("subcategories", {})
             attributes = data.get("attributes", {})
-            colors = data.get("colors", [])
+            colors = data.get("colors")
 
             if not isinstance(categories, list) or not isinstance(subcategories, dict) or not isinstance(attributes, dict):
                 raise ValueError("قالب فایل ساختار کالا معتبر نیست (باید شامل categories، subcategories و attributes باشد).")
@@ -18018,8 +20349,28 @@ class MainWindow(QMainWindow):
             self._taxonomy_draft["categories"] = list(categories)
             self._taxonomy_draft["subcategories"] = {k: list(v) for k, v in subcategories.items() if isinstance(v, list)}
             self._taxonomy_draft["attributes"] = copy.deepcopy(attributes)
-            if isinstance(colors, list):
+            self._pending_category_renames = []
+            self._pending_subcategory_renames = []
+            self._pending_attribute_renames = []
+            if "colors" in data and isinstance(colors, list):
                 self._taxonomy_draft["colors"] = list(colors)
+                self._pending_color_renames = []
+            c_ft = str(data.get("color_field_title") or "").strip()
+            c_bt = str(data.get("color_button_text") or "").strip()
+            if c_ft or c_bt:
+                cur_ft = self.ed_color_field_caption.text().strip() if hasattr(self, "ed_color_field_caption") else "رنگ‌ها:"
+                cur_bt = self.ed_color_btn_caption.text().strip() if hasattr(self, "ed_color_btn_caption") else "انتخاب رنگ"
+                new_ft = c_ft or cur_ft or "رنگ‌ها:"
+                new_bt = c_bt or cur_bt or "انتخاب رنگ"
+                self._color_captions_draft = (new_ft, new_bt)
+                if hasattr(self, "ed_color_field_caption"):
+                    self.ed_color_field_caption.blockSignals(True)
+                    self.ed_color_field_caption.setText(new_ft)
+                    self.ed_color_field_caption.blockSignals(False)
+                if hasattr(self, "ed_color_btn_caption"):
+                    self.ed_color_btn_caption.blockSignals(True)
+                    self.ed_color_btn_caption.setText(new_bt)
+                    self.ed_color_btn_caption.blockSignals(False)
 
             self._taxonomy_draft = self._merge_default_catalog_subcategories(self._taxonomy_draft)
             self._taxonomy_draft = self._enforce_other_subcategory_attribute_contract(self._taxonomy_draft)
@@ -18047,6 +20398,7 @@ class MainWindow(QMainWindow):
         ):
             return
         self._taxonomy_draft["service_types"] = []
+        self._pending_service_type_renames = []
         self._refresh_catalog_draft_ui()
 
     def _import_service_taxonomy(self, import_path=None):
@@ -18079,6 +20431,7 @@ class MainWindow(QMainWindow):
                 raise ValueError("قالب بخش خدمات معتبر نیست (باید آرایه‌ای از نام انواع خدمت باشد).")
 
             self._taxonomy_draft["service_types"] = [str(st).strip() for st in service_types if str(st).strip()]
+            self._pending_service_type_renames = []
             self._refresh_catalog_draft_ui()
             if not import_path:
                 QMessageBox.information(
@@ -18108,11 +20461,16 @@ class MainWindow(QMainWindow):
         if not path:
             return None
         try:
+            draft_cc = getattr(self, "_color_captions_draft", None)
+            c_ft = (draft_cc[0] if isinstance(draft_cc, tuple) and len(draft_cc) == 2 else (self.ed_color_field_caption.text().strip() if hasattr(self, "ed_color_field_caption") else "")) or self.db.get_setting("color_field_title", "رنگ‌ها:")
+            c_bt = (draft_cc[1] if isinstance(draft_cc, tuple) and len(draft_cc) == 2 else (self.ed_color_btn_caption.text().strip() if hasattr(self, "ed_color_btn_caption") else "")) or self.db.get_setting("color_button_text", "انتخاب رنگ")
             payload = {
                 "categories": list(self._taxonomy_draft.get("categories") or []),
                 "subcategories": copy.deepcopy(self._taxonomy_draft.get("subcategories") or {}),
                 "attributes": copy.deepcopy(self._taxonomy_draft.get("attributes") or {}),
                 "colors": list(self._taxonomy_draft.get("colors") or []),
+                "color_field_title": str(c_ft or "رنگ‌ها:").strip(),
+                "color_button_text": str(c_bt or "انتخاب رنگ").strip(),
             }
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -18181,12 +20539,17 @@ class MainWindow(QMainWindow):
         if not path:
             return None
         try:
+            draft_cc = getattr(self, "_color_captions_draft", None)
+            c_ft = (draft_cc[0] if isinstance(draft_cc, tuple) and len(draft_cc) == 2 else (self.ed_color_field_caption.text().strip() if hasattr(self, "ed_color_field_caption") else "")) or self.db.get_setting("color_field_title", "رنگ‌ها:")
+            c_bt = (draft_cc[1] if isinstance(draft_cc, tuple) and len(draft_cc) == 2 else (self.ed_color_btn_caption.text().strip() if hasattr(self, "ed_color_btn_caption") else "")) or self.db.get_setting("color_button_text", "انتخاب رنگ")
             payload = {
                 "categories": list(self._taxonomy_draft.get("categories") or []),
                 "subcategories": copy.deepcopy(self._taxonomy_draft.get("subcategories") or {}),
                 "attributes": copy.deepcopy(self._taxonomy_draft.get("attributes") or {}),
                 "colors": list(self._taxonomy_draft.get("colors") or []),
                 "service_types": list(self._taxonomy_draft.get("service_types") or []),
+                "color_field_title": str(c_ft or "رنگ‌ها:").strip(),
+                "color_button_text": str(c_bt or "انتخاب رنگ").strip(),
             }
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -18268,6 +20631,15 @@ class MainWindow(QMainWindow):
         """Return the configured catalogue plus active subcategories."""
         stored = self.db.get_product_catalog_config()
         return self._merge_default_catalog_subcategories(stored)
+
+    def _on_color_captions_edited(self, *_):
+        if getattr(self, "_loading_settings", False):
+            return
+        field_title = self.ed_color_field_caption.text().strip() if hasattr(self, "ed_color_field_caption") else ""
+        btn_text = self.ed_color_btn_caption.text().strip() if hasattr(self, "ed_color_btn_caption") else ""
+        self._color_captions_draft = (field_title or "رنگ‌ها:", btn_text or "انتخاب رنگ")
+        if getattr(self, "_catalog_settings_state", None) is not None:
+            self._catalog_settings_state.capture_from_window(self)
 
     def _save_color_captions_draft(self):
         field_title = self.ed_color_field_caption.text().strip() if hasattr(self, "ed_color_field_caption") else ""
@@ -18607,6 +20979,8 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
                 self.active_employee = previous_employee
+                if hasattr(self.db, "set_acting_employee"):
+                    self.db.set_acting_employee(self.active_employee)
                 self._refresh_multi_db_combo()
                 self._restart_backup_timer()
                 return
@@ -18630,6 +21004,14 @@ class MainWindow(QMainWindow):
             self.db = new_db
             self._staged_db_password_action = None
             self._staged_db_startup_prompt = None
+        except IncompatibleDatabaseError as inc_exc:
+            QMessageBox.critical(
+                self,
+                "ناسازگاری نسخه پایگاه داده",
+                f"{inc_exc}\n\nفایل پایگاه داده قدیمی بدون هیچ تغییری حفظ شد. برای استفاده از نسخه {APP_VERSION} یک پایگاه داده جدید بسازید.",
+            )
+            self._refresh_multi_db_combo()
+            return
         except Exception as exc:
             QMessageBox.critical(self, "خطا در اتصال", f"اتصال به پایگاه داده انجام نشد.\n{exc}")
             self._refresh_multi_db_combo()
@@ -18650,14 +21032,19 @@ class MainWindow(QMainWindow):
             "selected_sale_id",
             "selected_proforma_id",
             "selected_srv_rec_id",
+            "selected_srv_cat_id",
             "selected_upgrade_id",
             "selected_supplier_id",
             "selected_customer_id",
+            "selected_emp_id",
         ):
             if hasattr(self, sel_attr):
                 setattr(self, sel_attr, None)
+        self._clear_settings_draft_buffers()
 
         self.active_employee = selected_employee
+        if hasattr(self.db, "set_acting_employee"):
+            self.db.set_acting_employee(self.active_employee)
         shop_name = (self.db.get_setting("shop_name", "فروشگاه من") or "فروشگاه من").strip()
         if shop_name and shop_name != "فروشگاه من":
             try:
@@ -18684,8 +21071,40 @@ class MainWindow(QMainWindow):
             self._refresh_db_password_status()
         self._refresh_multi_db_combo()
         self._restart_backup_timer()
-        self.refresh_all_data()
+        for rst_fn in (
+            "_clear_product_form", "_clear_batch_form", "_clear_sale_form", "_clear_proforma_form",
+            "_clear_service_cat_form", "_clear_service_rec_form", "_clear_upgrade_form",
+            "_clear_supplier_form", "_clear_customer_form", "_clear_employee_form",
+        ):
+            if hasattr(self, rst_fn):
+                try:
+                    getattr(self, rst_fn)()
+                except Exception:
+                    pass
+        try:
+            ntp_en_cfg = str(self.db.get_setting("ntp_enabled", "1")).strip() in ("1", "true", "True")
+            ntp_srv_cfg = str(self.db.get_setting("ntp_server", "") or "").strip()
+            ntp_list_raw = self.db.get_setting("ntp_servers", "")
+            ntp_list_cfg = json.loads(ntp_list_raw) if ntp_list_raw else (self.db.cfg.get("ntp_servers") or None)
+            datetime_format.ntp_service.configure(
+                enabled=ntp_en_cfg,
+                preferred_server=ntp_srv_cfg,
+                server_configs=ntp_list_cfg,
+            )
+        except Exception:
+            pass
         self._load_general_settings_form()
+        if hasattr(self, "_refresh_access_level_settings_combo"):
+            self._refresh_access_level_settings_combo()
+        if hasattr(self, "_refresh_employee_permission_combo"):
+            self._refresh_employee_permission_combo()
+        if hasattr(self, "_load_report_export_columns_ui"):
+            self._load_report_export_columns_ui()
+        self._apply_active_language()
+        self.refresh_all_data()
+        self._settings_snapshot = SettingsSnapshot(self)
+        if hasattr(self, "_catalog_settings_state") and self._catalog_settings_state is not None:
+            self._catalog_settings_state.capture_from_window(self)
         if create_if_missing:
             QMessageBox.information(
                 self, "ایجاد پایگاه داده",
@@ -18773,41 +21192,219 @@ class MainWindow(QMainWindow):
             self.chk_req_pass.setChecked(False)
             self.chk_req_pass.blockSignals(False)
 
+    def _selected_ntp_server_text(self) -> str:
+        if not hasattr(self, "cb_ntp_server"):
+            return ""
+        idx = self.cb_ntp_server.currentIndex()
+        if idx >= 0 and self.cb_ntp_server.itemText(idx) == self.cb_ntp_server.currentText():
+            return str(self.cb_ntp_server.itemData(idx) or "").strip()
+        return str(self.cb_ntp_server.currentText() or "").strip()
+
+    def _populate_ntp_server_list(self, server_configs=None):
+        if not hasattr(self, "lst_ntp_servers"):
+            return
+        norm_list = datetime_format.normalize_ntp_server_list(
+            server_configs if server_configs is not None else datetime_format.ntp_service.get_server_configs()
+        )
+        self.lst_ntp_servers.blockSignals(True)
+        self.lst_ntp_servers.clear()
+        for entry in norm_list:
+            it = QListWidgetItem(entry["host"])
+            it.setData(Qt.UserRole, entry["host"])
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            it.setCheckState(Qt.Checked if entry.get("enabled", True) else Qt.Unchecked)
+            self.lst_ntp_servers.addItem(it)
+        self.lst_ntp_servers.blockSignals(False)
+        if hasattr(self, "cb_ntp_server"):
+            cur_pref = self._selected_ntp_server_text()
+            self.cb_ntp_server.blockSignals(True)
+            self.cb_ntp_server.clear()
+            self.cb_ntp_server.addItem("خودکار (اولویت سرورهای داخلی ایران)", "")
+            for entry in norm_list:
+                if entry.get("enabled", True):
+                    self.cb_ntp_server.addItem(entry["host"], entry["host"])
+            p_idx = self.cb_ntp_server.findData(cur_pref)
+            if p_idx >= 0:
+                self.cb_ntp_server.setCurrentIndex(p_idx)
+            elif cur_pref:
+                self.cb_ntp_server.setCurrentText(cur_pref)
+            self.cb_ntp_server.blockSignals(False)
+
+    def _collect_ntp_server_configs(self) -> list:
+        if not hasattr(self, "lst_ntp_servers") or self.lst_ntp_servers.count() == 0:
+            return datetime_format.ntp_service.get_server_configs()
+        items = []
+        for i in range(self.lst_ntp_servers.count()):
+            it = self.lst_ntp_servers.item(i)
+            host = str(it.data(Qt.UserRole) or it.text() or "").strip()
+            if host:
+                items.append({"host": host, "enabled": it.checkState() == Qt.Checked})
+        return datetime_format.normalize_ntp_server_list(items)
+
+    def _on_ntp_server_row_selected(self, current, _prev=None):
+        if current is not None and hasattr(self, "ed_ntp_host"):
+            self.ed_ntp_host.setText(str(current.data(Qt.UserRole) or current.text() or "").strip())
+
+    def _add_ntp_server(self):
+        host = str(self.ed_ntp_host.text() if hasattr(self, "ed_ntp_host") else "").strip()
+        if not datetime_format.is_valid_ntp_host(host):
+            QMessageBox.warning(self, "نشانی نامعتبر", "لطفاً نام دامنه یا IPv4 معتبر سرور NTP را وارد کنید.")
+            return
+        cur = self._collect_ntp_server_configs()
+        if any(x["host"].lower() == host.lower() for x in cur):
+            QMessageBox.information(self, "سرور تکراری", f"سرور «{host}» از قبل در فهرست وجود دارد.")
+            return
+        cur.append({"host": host, "enabled": True})
+        self._populate_ntp_server_list(cur)
+        if hasattr(self, "ed_ntp_host"):
+            self.ed_ntp_host.clear()
+
+    def _edit_ntp_server(self):
+        item = self.lst_ntp_servers.currentItem() if hasattr(self, "lst_ntp_servers") else None
+        new_host = str(self.ed_ntp_host.text() if hasattr(self, "ed_ntp_host") else "").strip()
+        if not item or not datetime_format.is_valid_ntp_host(new_host):
+            QMessageBox.warning(self, "ویرایش سرور NTP", "ابتدا یک سرور را انتخاب و نشانی معتبر وارد کنید.")
+            return
+        old_host = str(item.data(Qt.UserRole) or item.text() or "").strip()
+        cur = self._collect_ntp_server_configs()
+        if any(x["host"].lower() == new_host.lower() and x["host"].lower() != old_host.lower() for x in cur):
+            QMessageBox.warning(self, "نام تکراری", f"سرور «{new_host}» از قبل وجود دارد.")
+            return
+        for entry in cur:
+            if entry["host"] == old_host:
+                entry["host"] = new_host
+                break
+        self._populate_ntp_server_list(cur)
+        if hasattr(self, "ed_ntp_host"):
+            self.ed_ntp_host.clear()
+
+    def _remove_ntp_server(self):
+        row = self.lst_ntp_servers.currentRow() if hasattr(self, "lst_ntp_servers") else -1
+        cur = self._collect_ntp_server_configs()
+        if row < 0 or row >= len(cur):
+            return
+        if len(cur) <= 1:
+            QMessageBox.warning(self, "حذف سرور NTP", "حداقل یک سرور NTP باید در فهرست باقی بماند.")
+            return
+        cur.pop(row)
+        self._populate_ntp_server_list(cur)
+
+    def _reset_ntp_servers_default(self):
+        self._populate_ntp_server_list([dict(x) for x in datetime_format.DEFAULT_NTP_SERVER_CONFIGS])
+
+    def _refresh_ntp_status_label(self, st: dict):
+        if not hasattr(self, "lbl_ntp_status"):
+            return
+        status = str(st.get("status") or "idle")
+        checked_at = st.get("checked_at_utc") or ""
+        checked_disp = ""
+        if checked_at:
+            checked_disp = datetime_format.format_timestamp_for_display(
+                checked_at,
+                cal_type=self.get_active_calendar(),
+                time_fmt=self.get_active_time_format(),
+                tz_name=self.get_active_timezone(),
+            )
+        if not st.get("enabled"):
+            self.lbl_ntp_status.setText("همگام‌سازی NTP غیرفعال است (ادامه ایمن و آفلاین با ساعت سیستم)")
+        elif st.get("sync_in_flight"):
+            self.lbl_ntp_status.setText("در حال بررسی سرورهای NTP...")
+        elif status == "synced":
+            off = float(st.get("offset_seconds") or 0.0)
+            rtt = st.get("rtt_ms")
+            srv = st.get("server") or ""
+            st_num = st.get("stratum")
+            cnt_num = int(st.get("sample_count") or 0)
+            qual = str(st.get("quality") or "")
+            qual_fa = "چندمنبع معتبر" if qual == "good" else ("تک‌منبع" if qual == "single_source" else "")
+            qual_part = f" | کیفیت: {qual_fa} ({cnt_num} سرور)" if qual_fa else ""
+            time_part = f" | آخرین بررسی: {checked_disp}" if checked_disp else ""
+            self.lbl_ntp_status.setText(
+                f"همگام‌شده با {srv} (Stratum {st_num}) | اختلاف: {off:+.3f} ثانیه | تأخیر RTT: {rtt} ms{qual_part}{time_part}"
+            )
+        elif status == "offline":
+            err_txt = str(st.get("last_error") or "عدم دسترسی به شبکه")
+            time_part = f" | آخرین تلاش: {checked_disp}" if checked_disp else ""
+            self.lbl_ntp_status.setText(
+                f"وضعیت: آفلاین / خطا ({err_txt}) — برنامه بدون وقفه در حالت آفلاین کار می‌کند{time_part}"
+            )
+        else:
+            self.lbl_ntp_status.setText("در انتظار همگام‌سازی NTP (نرم‌افزار به صورت آفلاین کاملاً فعال است)")
+
+    def _trigger_ntp_sync_from_settings(self):
+        ntp_en = self.chk_ntp_enabled.isChecked() if hasattr(self, "chk_ntp_enabled") else True
+        pref_srv = self._selected_ntp_server_text()
+        srv_cfgs = self._collect_ntp_server_configs()
+        datetime_format.ntp_service.configure(
+            enabled=ntp_en,
+            preferred_server=pref_srv,
+            server_configs=srv_cfgs,
+        )
+        if not ntp_en:
+            self._refresh_ntp_status_label(datetime_format.ntp_service.get_status())
+            return
+        datetime_format.ntp_service.sync_async(timeout=1.2, force=True)
+        self._refresh_ntp_status_label(datetime_format.ntp_service.get_status())
+        QTimer.singleShot(1400, self._update_clock)
+
     def _save_general_settings(self):
         if not self._require_license_write_allowed():
             return
+        grants = self._permission_grants() if getattr(self, "active_employee", None) else set(ALL_PERMISSION_KEYS)
+        if not ({"settings.edit", "settings.manage_access", "settings.manage_database"}.intersection(grants)):
+            QMessageBox.warning(self, "عدم دسترسی", "دسترسی ویرایش تنظیمات برای کاربر فعلی مجاز نیست.")
+            return
         effective_password_policy = self.chk_req_pass.isChecked()
 
-        # Check calendar/time format change
+        current_stored_lang = self.get_active_language()
         current_stored_cal = self.db.get_setting("calendar_format", "jalali") or "jalali"
         current_stored_time = self.db.get_setting("time_format", "24h") or "24h"
+        current_stored_dtz = self.get_display_timezone()
+        current_stored_btz = self.get_business_timezone()
+        target_lang = str(self.cb_app_language.currentData() if hasattr(self, "cb_app_language") else self.db.cfg.get("language", "fa") or "fa")
         target_cal = self.cb_calendar_format.currentData() if hasattr(self, "cb_calendar_format") else current_stored_cal
         target_time = self.cb_time_format.currentData() if hasattr(self, "cb_time_format") else current_stored_time
+        target_dtz = datetime_format.normalize_timezone_name(
+            self.cb_display_timezone.currentData() if hasattr(self, "cb_display_timezone") else current_stored_dtz
+        )
+        target_btz = datetime_format.normalize_timezone_name(
+            self.cb_business_timezone.currentData() if hasattr(self, "cb_business_timezone") else self.get_business_timezone()
+        )
+        target_ntp_en = self.chk_ntp_enabled.isChecked() if hasattr(self, "chk_ntp_enabled") else True
+        target_ntp_srv = self._selected_ntp_server_text()
+        target_ntp_servers = self._collect_ntp_server_configs()
+        target_render_scope = str(self.db.cfg.get("historical_render_scope") or "all")
+        pref_cutoff_update = None
 
-        cal_time_changed = (target_cal != current_stored_cal or target_time != current_stored_time)
-        perform_historical_migration = False
-
-        if cal_time_changed:
+        # Prompt 6.2: 3-way choice on calendar / time format / display timezone change without altering DB canonical values or existing due_timezone.
+        if (target_cal != current_stored_cal or target_time != current_stored_time or target_dtz != current_stored_dtz):
             if not self._require_license_feature("custom_calendar_formats"):
                 return
-            dlg = DatetimeMigrationChoiceDialog(
-                from_cal=current_stored_cal,
-                to_cal=target_cal,
-                from_time=current_stored_time,
-                to_time=target_time,
-                parent=self,
+            scope_box = QMessageBox(self)
+            scope_box.setWindowTitle("نحوه اعمال تغییر تقویم / زمان / منطقه زمانی نمایش")
+            scope_box.setIcon(QMessageBox.Question)
+            scope_box.setText(
+                "مقادیر اصلی تاریخ و زمان ثبت‌شده و منطقه زمانی سررسیدها بدون تغییر باقی می‌مانند.\n"
+                "لطفاً محدوده نمایش تنظیم جدید را انتخاب کنید:"
             )
-            dlg.exec()
-            if dlg.choice == DatetimeMigrationChoiceDialog.CANCEL:
+            btn_all = scope_box.addButton("اعمال روی همه گزارش‌ها و نمایش‌های قبلی نیز", QMessageBox.YesRole)
+            btn_new = scope_box.addButton("فقط برای رکوردها و گزارش‌های جدید", QMessageBox.NoRole)
+            btn_cancel_scope = scope_box.addButton("انصراف", QMessageBox.RejectRole)
+            _center_message_buttons(scope_box)
+            scope_box.exec()
+            clicked = scope_box.clickedButton()
+            if clicked is btn_cancel_scope or clicked is None:
                 return
-            elif dlg.choice == DatetimeMigrationChoiceDialog.MIGRATE_ALL:
-                perform_historical_migration = True
-
-        if perform_historical_migration:
-            migrate_res = migrate_database_datetime(self.db, target_cal, target_time, create_backup=True)
-            if migrate_res.get("status") == "error":
-                QMessageBox.critical(self, "خطا در تبدیل اطلاعات", "خطایی در تبدیل تاریخ اطلاعات قبلی رخ داد.")
-                return
+            target_render_scope = "all" if clicked is btn_all else "new_only"
+            if target_render_scope == "new_only":
+                pref_cutoff_update = (
+                    datetime_format.now_utc_iso(),
+                    current_stored_cal,
+                    current_stored_time,
+                    current_stored_dtz,
+                )
+            else:
+                pref_cutoff_update = ("", target_cal, target_time, target_dtz)
 
         try:
             # Apply taxonomy edits and persist the new configuration atomically.
@@ -18937,6 +21534,24 @@ class MainWindow(QMainWindow):
                 )
                 self.db.set_setting("calendar_format", target_cal, conn=conn)
                 self.db.set_setting("time_format", target_time, conn=conn)
+                self.db.set_setting("display_timezone", target_dtz, conn=conn)
+                self.db.set_setting("business_timezone", target_btz, conn=conn)
+                self.db.set_setting("app_language", target_lang, conn=conn)
+                self.db.set_setting("historical_render_scope", target_render_scope, conn=conn)
+                if pref_cutoff_update is not None:
+                    cut_iso, h_cal, h_tf, h_tz = pref_cutoff_update
+                    self.db.set_setting("display_pref_cutoff_utc", cut_iso, conn=conn)
+                    self.db.set_setting("historical_calendar_format", h_cal, conn=conn)
+                    self.db.set_setting("historical_time_format", h_tf, conn=conn)
+                    self.db.set_setting("historical_display_timezone", h_tz, conn=conn)
+                    self.db.set_setting("historical_business_timezone", current_stored_btz, conn=conn)
+                self.db.set_setting("ntp_enabled", "1" if target_ntp_en else "0", conn=conn)
+                self.db.set_setting("ntp_server", target_ntp_srv, conn=conn)
+                self.db.set_setting(
+                    "ntp_servers",
+                    json.dumps(target_ntp_servers, ensure_ascii=False),
+                    conn=conn,
+                )
                 if isinstance(getattr(self, "_subcategory_labels_draft", None), dict):
                     self.db.set_setting(
                         "subcategory_field_labels",
@@ -18967,10 +21582,21 @@ class MainWindow(QMainWindow):
             self.db.cfg["default_window_maximized"] = self.cb_win_mode.currentData() == "1"
             self.db.cfg["require_login_password"] = effective_password_policy
             self.db.cfg["last_store_name"] = shop_name
+            self.db.cfg["language"] = target_lang
             self.db.cfg["calendar_type"] = target_cal
             self.db.cfg["time_format"] = target_time
+            self.db.cfg["display_timezone"] = target_dtz
+            self.db.cfg["business_timezone"] = target_btz
+            self.db.cfg["historical_render_scope"] = target_render_scope
+            self.db.cfg["ntp_enabled"] = target_ntp_en
+            self.db.cfg["ntp_server"] = target_ntp_srv
+            self.db.cfg["ntp_servers"] = target_ntp_servers
+            datetime_format.ntp_service.configure(
+                enabled=target_ntp_en,
+                preferred_server=target_ntp_srv,
+                server_configs=target_ntp_servers,
+            )
             self.db.cfg["app_version"] = APP_VERSION
-            self._save_report_export_config_internal()
             self.db.set_db_config("auto_backup_enabled", self.chk_auto_bk.isChecked(), persist=False)
             self.db.set_db_config("auto_backup_interval_min", self.sp_bk_interval.value(), persist=False)
             self.db.set_db_config("auto_backup_retention_count", self.sp_bk_retention.value(), persist=False)
@@ -19043,19 +21669,28 @@ class MainWindow(QMainWindow):
             self.lbl_store_name.setText(bidi_isolate_text(f"دقیق | {shop_name}"))
             self.lbl_store_name.setToolTip(f"نام فروشگاه: {shop_name}")
 
+        date_prefs_changed = (
+            target_cal != current_stored_cal
+            or target_time != current_stored_time
+            or target_dtz != current_stored_dtz
+            or target_btz != current_stored_btz
+            or target_lang != current_stored_lang
+        )
         self._apply_product_catalog_config()
-        self._sync_date_widgets_calendar()
+        if date_prefs_changed:
+            self._sync_date_widgets_calendar()
         self._update_clock()
         self.refresh_all_data()
-        if hasattr(self, "_on_rep_preset_changed"):
-            self._on_rep_preset_changed()
         self._clear_batch_form()
         self._clear_sale_form()
         self._clear_upgrade_form()
         self._refresh_multi_db_combo()
         self._restart_backup_timer()
-        self._refresh_visual_layout()
+        if date_prefs_changed:
+            self._refresh_visual_layout()
         self._load_general_settings_form()
+        if target_lang != current_stored_lang:
+            self._apply_active_language()
         self._settings_snapshot = SettingsSnapshot(self)
         if hasattr(self, "_catalog_settings_state") and self._catalog_settings_state is not None:
             self._catalog_settings_state.capture_from_window(self)
@@ -19093,6 +21728,21 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "خطا در پشتیبان‌گیری", str(exc))
 
 
+    def _clear_settings_draft_buffers(self):
+        self._access_levels_draft = None
+        self._pending_access_level_emp_renames = []
+        self._subcategory_labels_draft = None
+        self._color_captions_draft = None
+        self._report_export_draft_configs = None
+        self._custom_report_draft_definitions = None
+        self._pending_category_renames = []
+        self._pending_subcategory_renames = []
+        self._pending_attribute_renames = []
+        self._pending_color_renames = []
+        self._pending_service_type_renames = []
+        self._staged_db_password_action = None
+        self._staged_db_startup_prompt = None
+
     def _do_restore_backup(self):
         if not self._require_license_feature("manual_backup_restore"):
             return
@@ -19110,11 +21760,100 @@ class MainWindow(QMainWindow):
                 )
                 is True
             ):
-                self.db.restore_backup(path)
-                self.refresh_all_data()
-                QMessageBox.information(
-                    self, "بازیابی موفق", "اطلاعات با موفقیت بازیابی شدند."
-                )
+                try:
+                    self.db.restore_backup(path)
+                    for pop_dlg in list(getattr(self, "_cart_popups", {}).values()):
+                        try:
+                            if _qt_is_valid(pop_dlg):
+                                pop_dlg.close()
+                        except RuntimeError:
+                            pass
+                    for cart_attr in ("_batch_cart_items", "_sale_cart_items", "_pf_cart_items", "_srv_cart_items"):
+                        if hasattr(self, cart_attr):
+                            setattr(self, cart_attr, [])
+                    for sel_attr in (
+                        "selected_product_id", "selected_batch_id", "selected_sale_id",
+                        "selected_proforma_id", "selected_srv_rec_id", "selected_srv_cat_id",
+                        "selected_upgrade_id", "selected_supplier_id", "selected_customer_id",
+                        "selected_emp_id",
+                    ):
+                        if hasattr(self, sel_attr):
+                            setattr(self, sel_attr, None)
+                    self._clear_settings_draft_buffers()
+                    cur_eid = self.active_employee.get("id") if getattr(self, "active_employee", None) is not None else None
+                    refreshed_emp = None
+                    with self.db.get_connection() as conn:
+                        if cur_eid is not None:
+                            r_emp = conn.execute(
+                                "SELECT id, name, role, phone, permissions, is_active FROM employees WHERE id=? AND is_active=1",
+                                (int(cur_eid),),
+                            ).fetchone()
+                            refreshed_emp = dict(r_emp) if r_emp else None
+                    if refreshed_emp is None:
+                        refreshed_emp, auth_ok = _resolve_startup_employee(self.db, self)
+                        if not auth_ok:
+                            QMessageBox.warning(self, "احراز هویت", "ورود کاربر معتبر در پایگاه دادهٔ بازیابی‌شده تکمیل نشد؛ پنجره بسته می‌شود.")
+                            self.close()
+                            return
+                    self.active_employee = refreshed_emp
+                    if hasattr(self.db, "set_acting_employee"):
+                        self.db.set_acting_employee(self.active_employee)
+                    shop_name = (self.db.get_setting("shop_name", "فروشگاه من") or "فروشگاه من").strip()
+                    self.setWindowTitle(_window_title(shop_name))
+                    if hasattr(self, "lbl_store_name"):
+                        self.lbl_store_name.setText(bidi_isolate_text(f"دقیق | {shop_name}"))
+                        self.lbl_store_name.setToolTip(f"نام فروشگاه: {shop_name}")
+                    self.catalog_config = self._effective_product_catalog_config()
+                    self._apply_product_catalog_config()
+                    if hasattr(self, "_apply_employee_permissions"):
+                        self._apply_employee_permissions(select_first_unlocked=True)
+                    if hasattr(self, "_update_active_user_badge"):
+                        self._update_active_user_badge()
+                    if hasattr(self, "_sync_all_default_operators"):
+                        self._sync_all_default_operators()
+                    if hasattr(self, "_sync_date_widgets_calendar"):
+                        self._sync_date_widgets_calendar()
+                    if hasattr(self, "_refresh_db_password_status"):
+                        self._refresh_db_password_status()
+                    for rst_fn in (
+                        "_clear_product_form", "_clear_batch_form", "_clear_sale_form", "_clear_proforma_form",
+                        "_clear_service_cat_form", "_clear_service_rec_form", "_clear_upgrade_form",
+                        "_clear_supplier_form", "_clear_customer_form", "_clear_employee_form",
+                    ):
+                        if hasattr(self, rst_fn):
+                            try:
+                                getattr(self, rst_fn)()
+                            except Exception:
+                                pass
+                    try:
+                        ntp_en_cfg = str(self.db.get_setting("ntp_enabled", "1")).strip() in ("1", "true", "True")
+                        ntp_srv_cfg = str(self.db.get_setting("ntp_server", "") or "").strip()
+                        ntp_list_raw = self.db.get_setting("ntp_servers", "")
+                        ntp_list_cfg = json.loads(ntp_list_raw) if ntp_list_raw else (self.db.cfg.get("ntp_servers") or None)
+                        datetime_format.ntp_service.configure(
+                            enabled=ntp_en_cfg,
+                            preferred_server=ntp_srv_cfg,
+                            server_configs=ntp_list_cfg,
+                        )
+                    except Exception:
+                        pass
+                    self._load_general_settings_form()
+                    if hasattr(self, "_refresh_access_level_settings_combo"):
+                        self._refresh_access_level_settings_combo()
+                    if hasattr(self, "_refresh_employee_permission_combo"):
+                        self._refresh_employee_permission_combo()
+                    if hasattr(self, "_load_report_export_columns_ui"):
+                        self._load_report_export_columns_ui()
+                    self._apply_active_language()
+                    self.refresh_all_data()
+                    self._settings_snapshot = SettingsSnapshot(self)
+                    if hasattr(self, "_catalog_settings_state") and self._catalog_settings_state is not None:
+                        self._catalog_settings_state.capture_from_window(self)
+                    QMessageBox.information(
+                        self, "بازیابی موفق", "اطلاعات با موفقیت بازیابی شدند."
+                    )
+                except Exception as exc:
+                    QMessageBox.critical(self, "خطا در بازیابی پشتیبان", str(exc))
 
     # =========================================================================
     # متدهای بازخوانی و پر کردن امن جداول (رفع کامل باگ بند ۱۱)
@@ -19617,9 +22356,8 @@ class MainWindow(QMainWindow):
             prod_title = " | ".join(
                 value for value in (product_prefix, brand_model) if value
             )
-            signed_diff = format_Signed_diff(
-                r["actual_unit_price"], r["suggested_unit_price"], r["qty"]
-            )
+            disc_col = max(0, (int(r["suggested_unit_price"] or 0) - int(r["actual_unit_price"] or 0)) * max(1, int(r["qty"] or 1)))
+            mark_col = max(0, (int(r["actual_unit_price"] or 0) - int(r["suggested_unit_price"] or 0)) * max(1, int(r["qty"] or 1)))
             data.append(
                 [
                     r["id"],
@@ -19636,7 +22374,8 @@ class MainWindow(QMainWindow):
                     r["qty"],
                     f"{r['suggested_unit_price']:,}",
                     f"{r['actual_unit_price']:,}",
-                    signed_diff,
+                    f"{disc_col:,}",
+                    f"{mark_col:,}",
                     f"{r['unit_cost_price']:,}",
                     f"{r['unit_profit']:,}",
                     f"{r['total_profit']:,}",
@@ -19648,7 +22387,7 @@ class MainWindow(QMainWindow):
                     "، ".join(self._decode_colors(r["colors_json"])) or "-",
                 ]
             )
-        self._populate_table_safely(self.tbl_sales, data, highlight_col=20)
+        self._populate_table_safely(self.tbl_sales, data, highlight_col=21)
 
     def _refresh_upgrades_table(self):
         with self.db.get_connection() as conn:
@@ -19721,6 +22460,8 @@ class MainWindow(QMainWindow):
                 SELECT sr.id, sr.invoice_number, sr.service_id, sr.seller_employee_id,
                        sr.technician_employee_id, sr.service_type, sr.service_name,
                        sr.customer_name, sr.historical_tariff, sr.service_fee, sr.side_cost,
+                       COALESCE(sr.extra_cost_share, 0) AS extra_cost_share,
+                       COALESCE(sr.qty, 1) AS qty, COALESCE(sr.unit_service_fee, sr.service_fee) AS unit_service_fee,
                        sr.paid_amount, sr.net_profit, sr.settlement_status, sr.service_datetime,
                        sr.description, sr.created_at, sr.updated_at, e.name as emp_name
                 FROM service_records sr
@@ -19760,14 +22501,11 @@ class MainWindow(QMainWindow):
                 r["service_name"],
                 r["emp_name"],
                 r["customer_name"] or "-",
+                max(1, int(r.get("qty") or 1)),
                 f"{r['service_fee']:,}",
-                (
-                    f"{service_financial_breakdown(r['service_fee'], r['paid_amount'], r['settlement_status'])[0]:+,}"
-                    if service_financial_breakdown(
-                        r["service_fee"], r["paid_amount"], r["settlement_status"]
-                    )[0] else "0"
-                ),
-                f"{r['side_cost']:,}",
+                f"{max(0, (int(r.get('historical_tariff') or r.get('unit_service_fee') or r['service_fee'] or 0) * max(1, int(r.get('qty') or 1))) - int(r['service_fee'] or 0)):,}",
+                f"{max(0, int(r['service_fee'] or 0) - (int(r.get('historical_tariff') or r.get('unit_service_fee') or r['service_fee'] or 0) * max(1, int(r.get('qty') or 1)))):,}",
+                f"{(int(r.get('extra_cost_share') or 0) or int(r.get('side_cost') or 0)):,}",
                 f"{r['net_profit']:,}",
                 f"{r['paid_amount']:,}",
                 r["settlement_status"],
@@ -19775,7 +22513,7 @@ class MainWindow(QMainWindow):
             ]
             for r in rec_rows
         ]
-        self._populate_table_safely(self.tbl_services, rec_data, highlight_col=8)
+        self._populate_table_safely(self.tbl_services, rec_data, highlight_col=14)
 
     def _refresh_suppliers_table(self):
         today = self.get_today_date_str()[:10]
@@ -19815,7 +22553,11 @@ class MainWindow(QMainWindow):
                     int(r.get("invoice_count") or 0),
                     f"{int(r.get('total_purchases') or 0):,}",
                     f"{int(r.get('total_paid') or 0):,}",
-                    f"{debt:,}",
+                    (
+                        f"{abs(debt):,} ({settlement_domain.party_balance_label('supplier', debt, detailed=True)[1]})"
+                        if debt != 0
+                        else "0"
+                    ),
                     inst_txt,
                     int(r.get("pending_checks_count") or 0),
                 ]
@@ -19835,6 +22577,7 @@ class MainWindow(QMainWindow):
     def _refresh_employees_table(self):
         cal = self.get_active_calendar()
         tf = self.get_active_time_format()
+        tz = self.get_active_timezone()
         with self.db.get_connection() as conn:
             rows = self._execute_scoped_query(
                 conn,
@@ -19851,9 +22594,9 @@ class MainWindow(QMainWindow):
                 r["permissions"],
                 "بله" if r["password"] else "خیر",
                 "فعال" if r["is_active"] else "غیرفعال",
-                format_iso_to_jalali(r["created_at"], cal_type=cal, time_fmt=tf),
-                format_iso_to_jalali(r["updated_at"], cal_type=cal, time_fmt=tf),
-                format_iso_to_jalali(r["last_login_at"], cal_type=cal, time_fmt=tf),
+                format_iso_to_jalali(r["created_at"], cal_type=cal, time_fmt=tf, tz_name=tz),
+                format_iso_to_jalali(r["updated_at"], cal_type=cal, time_fmt=tf, tz_name=tz),
+                format_iso_to_jalali(r["last_login_at"], cal_type=cal, time_fmt=tf, tz_name=tz),
             ]
             for r in rows
         ]
@@ -19861,12 +22604,18 @@ class MainWindow(QMainWindow):
         self._refresh_employee_performance_table()
 
     def _refresh_dashboard(self):
-        today = self.get_today_date_str()
+        tz_name = self.get_active_timezone() if hasattr(self, "get_active_timezone") else datetime_format.DEFAULT_TIMEZONE
+        today = datetime_format.today_gregorian_str(tz_name=tz_name)
+        utc_start, utc_end = self.db._local_date_range_to_utc(today, today)
         visible_employee_ids = self._visible_employee_ids()
         scoped = visible_employee_ids is not None
         permissions = self._permission_policy(self.active_employee.get("permissions") or "") if scoped and self.active_employee else ""
         sales_role = "فروش و خدمات" in permissions
         warehouse_role = "ثبت خرید و انبارداری" in permissions
+        allow_profit = (
+            "dashboard.metric.profit_today" in self._permission_grants() or self._is_full_admin()
+            if getattr(self, "active_employee", None) else True
+        )
 
         with self.db.get_connection() as conn:
             if scoped:
@@ -19877,34 +22626,37 @@ class MainWindow(QMainWindow):
                         {"cnt": 0, "amt": 0, "prof": 0}
                         if warehouse_role else conn.execute(
                             f"""SELECT COUNT(*) AS cnt,
-                                COALESCE(SUM(total_amount),0) AS amt,
+                                COALESCE(SUM(total_amount + COALESCE(extra_cost_share, 0)),0) AS amt,
                                 COALESCE(SUM(total_profit),0) AS prof
                                 FROM sales
-                                WHERE substr(sale_datetime,1,10)=?
+                                WHERE sale_datetime >= ? AND sale_datetime <= ?
                                   AND seller_employee_id IN ({marks})""",
-                            (today, *ids),
+                            (utc_start, utc_end, *ids),
                         ).fetchone()
                     )
                     service_profit_today = (
                         0 if warehouse_role else conn.execute(
                             f"""SELECT COALESCE(SUM(net_profit),0)
                                 FROM service_records
-                                WHERE substr(service_datetime,1,10)=?
+                                WHERE service_datetime >= ? AND service_datetime <= ?
                                   AND (seller_employee_id IN ({marks})
                                        OR technician_employee_id IN ({marks}))""",
-                            (today, *ids, *ids),
+                            (utc_start, utc_end, *ids, *ids),
                         ).fetchone()[0]
                     )
                     purchase_today = (
                         0 if sales_role else conn.execute(
                             f"""SELECT COALESCE(SUM(unit_purchase_price*initial_qty+extra_cost_total),0)
-                                FROM batches WHERE substr(purchase_date,1,10)=? AND buyer_employee_id IN ({marks})""",
-                            (today, *ids),
+                                FROM batches
+                                WHERE ((length(purchase_date) > 10 AND purchase_date >= ? AND purchase_date <= ?)
+                                       OR (length(purchase_date) <= 10 AND substr(purchase_date,1,10)=?))
+                                  AND buyer_employee_id IN ({marks})""",
+                            (utc_start, utc_end, today, *ids),
                         ).fetchone()[0]
                     )
                     employee_performance = conn.execute(
                         f"""SELECT e.name, COUNT(s.id) AS cnt,
-                            COALESCE(SUM(s.total_amount),0) AS amt,
+                            COALESCE(SUM(s.total_amount + COALESCE(s.extra_cost_share, 0)),0) AS amt,
                             COALESCE(SUM(s.total_discount),0) AS disc,
                             COALESCE(SUM(s.total_profit),0) AS prof
                             FROM employees e LEFT JOIN sales s ON e.id=s.seller_employee_id
@@ -19912,74 +22664,99 @@ class MainWindow(QMainWindow):
                             ORDER BY e.name COLLATE NOCASE""",
                         ids,
                     ).fetchall()
-                    total_stock = conn.execute(
-                        f"SELECT COALESCE(SUM(remaining_qty),0) FROM batches WHERE buyer_employee_id IN ({marks})",
-                        ids,
-                    ).fetchone()[0]
-                    supplier_debt = conn.execute(
-                        f"""SELECT COALESCE(SUM(CASE
-                            WHEN settlement_status IN ('تسویه جزئی', 'تسویه‌نشده', 'خرید اقساطی') OR payment_type = 'installment'
-                            THEN MAX(0, unit_purchase_price*initial_qty
-                                     + COALESCE(extra_cost_total,0)-COALESCE(paid_amount,0))
-                            ELSE 0 END),0)
-                            FROM batches WHERE buyer_employee_id IN ({marks})""",
-                        ids,
-                    ).fetchone()[0]
-                    low_products = conn.execute(
-                        f"""SELECT p.code,p.category,p.sub_category,p.brand,p.model,p.specs_json,p.reorder_point,
-                            COALESCE(SUM(b.remaining_qty),0) AS rem,
-                            COALESCE((
-                                SELECT GROUP_CONCAT(batch_code, ', ')
-                                FROM (
-                                    SELECT batch_code FROM batches b2
-                                    WHERE b2.product_id=p.id AND b2.buyer_employee_id IN ({marks})
-                                    ORDER BY b2.updated_at DESC, b2.id DESC
-                                )
-                            ), '') AS batch_codes
-                            FROM products p LEFT JOIN batches b
-                              ON b.product_id=p.id AND b.buyer_employee_id IN ({marks})
-                            GROUP BY p.id HAVING rem<=p.reorder_point
-                            ORDER BY p.updated_at DESC, p.id DESC""",
-                        (*ids, *ids),
-                    ).fetchall()
+                    total_stock = (
+                        None if sales_role else conn.execute(
+                            f"SELECT COALESCE(SUM(remaining_qty),0) FROM batches WHERE buyer_employee_id IN ({marks})",
+                            ids,
+                        ).fetchone()[0]
+                    )
+                    supplier_debt = (
+                        None if sales_role else conn.execute(
+                            f"""SELECT COALESCE(SUM(inv_debt), 0) FROM (
+                                SELECT COALESCE(NULLIF(TRIM(b.purchase_invoice_code),''), b.batch_code) AS inv_key,
+                                       CASE
+                                           WHEN COALESCE(MAX(sb.progress_state), '') = 'تسویه شده' THEN 0
+                                           WHEN MAX(sb.unpaid_balance) IS NOT NULL THEN MAX(sb.unpaid_balance)
+                                           ELSE SUM(CASE
+                                               WHEN b.settlement_status <> 'تسویه شده'
+                                               THEN MAX(0, b.unit_purchase_price*b.initial_qty
+                                                        + COALESCE(b.extra_cost_total,0)-COALESCE(b.paid_amount,0))
+                                               ELSE 0 END)
+                                       END AS inv_debt
+                                FROM batches b
+                                LEFT JOIN settlement_bundles sb
+                                  ON sb.ref_type='batch' AND sb.invoice_number=COALESCE(NULLIF(TRIM(b.purchase_invoice_code),''), b.batch_code)
+                                WHERE b.buyer_employee_id IN ({marks})
+                                GROUP BY inv_key
+                            )""",
+                            ids,
+                        ).fetchone()[0]
+                    )
+                    low_products = (
+                        None if sales_role else conn.execute(
+                            f"""SELECT p.code,p.category,p.sub_category,p.brand,p.model,p.specs_json,p.reorder_point,
+                                COALESCE(SUM(b.remaining_qty),0) AS rem,
+                                COALESCE((
+                                    SELECT GROUP_CONCAT(batch_code, ', ')
+                                    FROM (
+                                        SELECT batch_code FROM batches b2
+                                        WHERE b2.product_id=p.id AND b2.buyer_employee_id IN ({marks})
+                                        ORDER BY b2.updated_at DESC, b2.id DESC
+                                    )
+                                ), '') AS batch_codes
+                                FROM products p LEFT JOIN batches b
+                                  ON b.product_id=p.id AND b.buyer_employee_id IN ({marks})
+                                GROUP BY p.id HAVING rem<=p.reorder_point
+                                ORDER BY p.updated_at DESC, p.id DESC""",
+                            (*ids, *ids),
+                        ).fetchall()
+                    )
                 else:
                     sales_today = {"cnt": 0, "amt": 0, "prof": 0}
-                    service_profit_today = purchase_today = total_stock = supplier_debt = 0
+                    service_profit_today = purchase_today = 0
+                    total_stock = None if sales_role else 0
+                    supplier_debt = None if sales_role else 0
                     employee_performance = []
-                    low_products = []
+                    low_products = None if sales_role else []
             else:
                 sales_today = conn.execute(
-                    """SELECT COUNT(*) AS cnt, COALESCE(SUM(total_amount),0) AS amt,
+                    """SELECT COUNT(*) AS cnt,
+                       COALESCE(SUM(total_amount + COALESCE(extra_cost_share, 0)),0) AS amt,
                        COALESCE(SUM(total_profit),0) AS prof
-                       FROM sales WHERE substr(sale_datetime,1,10)=?""",
-                    (today,),
+                       FROM sales WHERE sale_datetime >= ? AND sale_datetime <= ?""",
+                    (utc_start, utc_end),
                 ).fetchone()
                 purchase_today = conn.execute(
                     """SELECT COALESCE(SUM(unit_purchase_price*initial_qty+extra_cost_total),0)
-                       FROM batches WHERE substr(purchase_date,1,10)=?""",
-                    (today,),
+                       FROM batches
+                       WHERE ((length(purchase_date) > 10 AND purchase_date >= ? AND purchase_date <= ?)
+                              OR (length(purchase_date) <= 10 AND substr(purchase_date,1,10)=?))""",
+                    (utc_start, utc_end, today),
                 ).fetchone()[0]
                 service_profit_today = conn.execute(
                     """SELECT COALESCE(SUM(net_profit),0) FROM service_records
-                       WHERE substr(service_datetime,1,10)=?""",
-                    (today,),
+                       WHERE service_datetime >= ? AND service_datetime <= ?""",
+                    (utc_start, utc_end),
                 ).fetchone()[0]
                 total_stock = conn.execute(
                     "SELECT COALESCE(SUM(remaining_qty),0) FROM batches"
                 ).fetchone()[0]
                 supplier_debt = conn.execute(
-                    """SELECT COALESCE(SUM(
-                           CASE
-                               WHEN settlement_status IN ('تسویه جزئی', 'تسویه‌نشده', 'خرید اقساطی') OR payment_type = 'installment'
-                               THEN MAX(
-                                   0,
-                                   unit_purchase_price*initial_qty
-                                   + COALESCE(extra_cost_total, 0)
-                                   - COALESCE(paid_amount, 0)
-                               )
-                               ELSE 0
-                           END
-                       ), 0) FROM batches"""
+                    """SELECT COALESCE(SUM(inv_debt), 0) FROM (
+                        SELECT COALESCE(NULLIF(TRIM(b.purchase_invoice_code),''), b.batch_code) AS inv_key,
+                               CASE
+                                   WHEN COALESCE(MAX(sb.progress_state), '') = 'تسویه شده' THEN 0
+                                   WHEN MAX(sb.unpaid_balance) IS NOT NULL THEN MAX(sb.unpaid_balance)
+                                   ELSE SUM(CASE
+                                       WHEN b.settlement_status <> 'تسویه شده'
+                                       THEN MAX(0, b.unit_purchase_price*b.initial_qty + COALESCE(b.extra_cost_total,0) - COALESCE(b.paid_amount,0))
+                                       ELSE 0 END)
+                               END AS inv_debt
+                        FROM batches b
+                        LEFT JOIN settlement_bundles sb
+                          ON sb.ref_type='batch' AND sb.invoice_number=COALESCE(NULLIF(TRIM(b.purchase_invoice_code),''), b.batch_code)
+                        GROUP BY inv_key
+                    )"""
                 ).fetchone()[0]
                 low_products = conn.execute(
                     """SELECT p.code,p.category,p.sub_category,p.brand,p.model,p.specs_json,p.reorder_point,
@@ -19998,7 +22775,7 @@ class MainWindow(QMainWindow):
                 ).fetchall()
                 employee_performance = conn.execute(
                     """SELECT e.name, COUNT(s.id) AS cnt,
-                       COALESCE(SUM(s.total_amount),0) AS amt,
+                       COALESCE(SUM(s.total_amount + COALESCE(s.extra_cost_share, 0)),0) AS amt,
                        COALESCE(SUM(s.total_discount),0) AS disc,
                        COALESCE(SUM(s.total_profit),0) AS prof
                        FROM employees e LEFT JOIN sales s ON e.id=s.seller_employee_id
@@ -20011,9 +22788,9 @@ class MainWindow(QMainWindow):
 
         dashboard_values = (
             (self.lbl_dash_sales_today, int(sales_today["amt"]), "#1d4ed8"),
-            (self.lbl_dash_profit_today, int(sales_today["prof"]), "#059669"),
+            (self.lbl_dash_profit_today, int(sales_today["prof"]) if allow_profit else 0, "#059669"),
             (self.lbl_dash_buy_today, int(purchase_today), "#b45309"),
-            (self.lbl_dash_srv_profit, int(service_profit_today), "#059669"),
+            (self.lbl_dash_srv_profit, int(service_profit_today) if allow_profit else 0, "#059669"),
         )
         for label, amount, default_color in dashboard_values:
             label.setText(f"{amount:,}")
@@ -20038,7 +22815,7 @@ class MainWindow(QMainWindow):
             if s_debt_val > 0 else "background: transparent; font-size: 18px; font-weight: bold;"
         )
         try:
-            inst_ov = self.db.get_installments_overview(today)
+            inst_ov = self.db.get_installments_overview(today, visible_employee_ids=visible_employee_ids)
             c_debt_val = int(inst_ov.get("total_receivables", inst_ov.get("total_customer_debt", 0)))
             self.lbl_dash_cust_debt.setText(f"{c_debt_val:,}")
             self.lbl_dash_cust_debt.setStyleSheet(
@@ -20059,7 +22836,7 @@ class MainWindow(QMainWindow):
             if hasattr(self, "lbl_dash_overdue_inst"):
                 self.lbl_dash_overdue_inst.setText("0")
         try:
-            chk_ov = self.db.get_checks_overview(today)
+            chk_ov = self.db.get_checks_overview(today, visible_employee_ids=visible_employee_ids)
             if hasattr(self, "lbl_dash_recv_checks"):
                 rc = int(chk_ov.get("receivable_pending_count", 0))
                 ra = int(chk_ov.get("receivable_pending_amount", 0))
@@ -20085,7 +22862,7 @@ class MainWindow(QMainWindow):
                 self.lbl_dash_pay_checks.setText("0 چک")
 
         low_data = []
-        for row in low_products:
+        for row in (low_products or ()):
             status = "ناموجود" if int(row["rem"]) == 0 else "کم‌موجود"
             brand_model = f"{row['brand']} {row['model']}".strip()
             product_details = " / ".join(
@@ -20111,9 +22888,11 @@ class MainWindow(QMainWindow):
 
         employee_data = [[
             row["name"], row["cnt"], f"{int(row['amt']):,}",
-            f"{int(row['disc']):,}", f"{int(row['prof']):,}",
+            f"{int(row['disc']):,}",
+            (f"{int(row['prof']):,}" if allow_profit else "—"),
         ] for row in employee_performance]
         self._populate_table_safely(self.tbl_dash_emp, employee_data)
+        self.tbl_dash_emp.setColumnHidden(4, not allow_profit)
 
 
 
@@ -20157,7 +22936,7 @@ def _run_smoke_launch_db(app: QApplication, db_path: str, mode: str = "create") 
         if db.is_password_protected():
             print("DAQIQ_SMOKE_LAUNCH_ERROR: Password-protected DB rejected in non-interactive smoke mode.", file=sys.stderr, flush=True)
             return 1
-        active_emp, accepted = _resolve_startup_employee(db)
+        active_emp, accepted = _resolve_startup_employee(db, allow_dialog=False)
         if not accepted:
             print("DAQIQ_SMOKE_LAUNCH_ERROR: Employee login required in smoke DB.", file=sys.stderr, flush=True)
             return 1
@@ -20241,6 +23020,137 @@ def _run_smoke_launch_db(app: QApplication, db_path: str, mode: str = "create") 
                 pass
 
 
+def _run_headless_ui_crawl(app: QApplication, db_path: str = "") -> int:
+    """Exercise all tabs, themes (light/dark), languages (fa/en), and core read views with zero uncaught errors."""
+    import tempfile
+    from types import SimpleNamespace
+
+    temp_dir = None
+    db = None
+    win = None
+    try:
+        if db_path:
+            chosen = os.path.abspath(os.path.expanduser(db_path))
+        else:
+            temp_dir = tempfile.TemporaryDirectory(prefix="daqiq_ui_crawl_")
+            chosen = os.path.join(temp_dir.name, "crawl.db")
+        if not os.path.isfile(chosen):
+            created = create_and_initialize_database(chosen)
+            try:
+                created.close()
+            except Exception:
+                pass
+        db = DatabaseManager(chosen)
+        if db.is_password_protected():
+            print("DAQIQ_UI_CRAWL_ERROR: Password-protected DB rejected in headless ui-crawl mode.", file=sys.stderr, flush=True)
+            return 1
+        active_emp, accepted = _resolve_startup_employee(db, allow_dialog=False)
+        if not accepted:
+            print("DAQIQ_UI_CRAWL_ERROR: Employee login required in headless ui-crawl mode.", file=sys.stderr, flush=True)
+            return 1
+        crawl_res = ValidationResult(
+            status=ValidationStatus.VALID,
+            is_valid=True,
+            license=None,
+            message_fa="ui-crawl",
+        )
+        crawl_svc = SimpleNamespace(
+            check_license=lambda force_reload=False: crawl_res,
+            is_feature_enabled=lambda _feat: True,
+            is_write_allowed=lambda: True,
+            get_hardware_fingerprint=lambda: "fp_v1:uicrawl",
+            get_active_key_fingerprints=lambda: [],
+            store_name_provider=None,
+        )
+        win = MainWindow(db, active_emp, license_service=crawl_svc)
+        win.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        global _ACTIVE_MAIN_WINDOW
+        _ACTIVE_MAIN_WINDOW = win
+        win.show()
+        app.processEvents()
+
+        tab_count = win.tabs.count()
+        if tab_count < 10:
+            raise RuntimeError(f"Expected >=10 main tabs during UI crawl, got {tab_count}")
+
+        nested_tabs_visited = 0
+        for idx in range(tab_count):
+            win.tabs.setCurrentIndex(idx)
+            app.processEvents()
+            page = win.tabs.widget(idx)
+            if page is not None:
+                for sub_tw in page.findChildren(QTabWidget):
+                    if sub_tw is win.tabs:
+                        continue
+                    for s_idx in range(sub_tw.count()):
+                        sub_tw.setCurrentIndex(s_idx)
+                        nested_tabs_visited += 1
+                        app.processEvents()
+
+        # Cycle Report presets/types & Charts
+        if hasattr(win, "cb_rep_type"):
+            for r_i in range(win.cb_rep_type.count()):
+                if win.cb_rep_type.itemText(r_i).strip():
+                    win.cb_rep_type.setCurrentIndex(r_i)
+                    win._update_report_live()
+                    app.processEvents()
+        if hasattr(win, "_refresh_charts_view"):
+            win._refresh_charts_view()
+            app.processEvents()
+
+        # Cycle Language fa -> en -> fa and Theme light -> dark -> light (without mutating global app_config.json)
+        orig_theme = str(db.cfg.get("theme") or "light")
+        orig_lang = str(db.get_setting("app_language", "") or db.cfg.get("language") or "fa")
+        try:
+            db.set_setting("app_language", "en")
+            db.cfg["language"] = "en"
+            win._apply_active_language()
+            app.processEvents()
+            db.set_setting("app_language", "fa")
+            db.cfg["language"] = "fa"
+            win._apply_active_language()
+            app.processEvents()
+            if hasattr(win, "_toggle_theme"):
+                db.cfg["theme"] = "light"
+                win._apply_styles()
+                app.processEvents()
+                db.cfg["theme"] = "dark"
+                win._apply_styles()
+                app.processEvents()
+        finally:
+            db.cfg["theme"] = orig_theme
+            if hasattr(win, "_apply_styles"):
+                win._apply_styles()
+            db.set_setting("app_language", orig_lang)
+            db.cfg["language"] = orig_lang
+            win._apply_active_language()
+            app.processEvents()
+
+        print(f"DAQIQ_UI_CRAWL_OK: tabs={tab_count} reports={win.cb_rep_type.count() if hasattr(win, 'cb_rep_type') else 0}", flush=True)
+        return 0
+    except Exception as exc:
+        write_crash_log(type(exc), exc, exc.__traceback__, context="ui_crawl")
+        print(f"DAQIQ_UI_CRAWL_ERROR: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        return 1
+    finally:
+        _ACTIVE_MAIN_WINDOW = None
+        if win is not None:
+            try:
+                win.close()
+            except Exception:
+                pass
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+        if temp_dir is not None:
+            try:
+                temp_dir.cleanup()
+            except Exception:
+                pass
+
+
 def main():
     if "--print-paths" in sys.argv[1:]:
         try:
@@ -20300,7 +23210,15 @@ def main():
         app.installEventFilter(polisher)
         app._daqiq_msg_polisher = polisher
 
-    # Automated compiled-binary E2E launch smoke verification (--smoke-launch-db)
+    # Automated compiled-binary E2E launch smoke verification (--smoke-launch-db / --ui-crawl)
+    if "--ui-crawl" in sys.argv[1:]:
+        args = sys.argv[1:]
+        u_idx = args.index("--ui-crawl")
+        crawl_db = args[u_idx + 1] if (u_idx + 1 < len(args) and not args[u_idx + 1].startswith("-")) else ""
+        rc = _run_headless_ui_crawl(app, crawl_db)
+        app.setQuitOnLastWindowClosed(True)
+        sys.exit(rc)
+
     if "--smoke-launch-db" in sys.argv[1:]:
         args = sys.argv[1:]
         idx = args.index("--smoke-launch-db")
@@ -20354,6 +23272,7 @@ def main():
         sys.exit(0)
 
     exit_code = 0
+    db = None
     try:
         if not val_res.is_valid:
             startup_cfg = load_app_config()
@@ -20366,6 +23285,7 @@ def main():
                 icon_path=dlg_icon if os.path.exists(dlg_icon) else None,
                 is_dark_theme=startup_dark,
                 is_startup_gate=True,
+                lang=startup_cfg.get("language", "fa"),
             )
             if dlg.exec() != QDialog.Accepted:
                 app.setQuitOnLastWindowClosed(True)
@@ -20379,7 +23299,16 @@ def main():
         if not selected_db_path:
             app.setQuitOnLastWindowClosed(True)
             sys.exit(0)
-        db = DatabaseManager(selected_db_path)
+        try:
+            db = DatabaseManager(selected_db_path)
+        except IncompatibleDatabaseError as inc_exc:
+            QMessageBox.critical(
+                None,
+                "ناسازگاری نسخه پایگاه داده",
+                f"{inc_exc}\n\nفایل پایگاه داده قدیمی بدون هیچ تغییری حفظ شد. برای استفاده از نسخه {APP_VERSION} یک پایگاه داده جدید بسازید.",
+            )
+            app.setQuitOnLastWindowClosed(True)
+            sys.exit(1)
 
         # Database Password Startup Check (Item 13, REQ-5)
         if db.is_password_protected() and not db.can_auto_unlock_locally():
@@ -20425,6 +23354,11 @@ def main():
         sys.exit(1)
     finally:
         _ACTIVE_MAIN_WINDOW = None
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
 
     sys.exit(exit_code)
 

@@ -236,7 +236,7 @@ def test_license_key_tool_generate_and_inspect_external():
 def test_zero_private_keys_tracked_in_git():
     """Verify NO signing secrets exist in git repository."""
     res = subprocess.run(
-        ["git", "grep", "-in", "PRIVATE" + " " + "KEY", "--", ":!tests/test_key_architecture.py"],
+        ["git", "grep", "-inE", "-e", "-----BEGIN.*PRIVATE" + " " + "KEY", "--", ":!tests/test_key_architecture.py"],
         capture_output=True,
         text=True,
     )

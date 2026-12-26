@@ -301,14 +301,14 @@ def test_license_dialog_uses_styled_persian_notices_in_light_and_dark(qapp, tmp_
             assert item["dark"] is is_dark
             assert item["bg_hex"] == ("#0b1220" if is_dark else "#f4f7fb")
             assert "#DaqiqNoticeDialogRoot" in item["qss"]
-            assert "background-color: #0284c7" in item["qss"]
+            assert ("#0284c7" in item["qss"] and "rgba(2,132,199," in item["qss"])
             assert "border: 1px solid" in item["qss"]
             for bt in item["buttons"]:
                 assert bt in ("تأیید", "بله", "خیر")
                 assert bt not in ("OK", "Cancel", "Yes", "No")
 
         assert captured[3]["buttons"] == ["بله", "خیر"]
-        assert "background-color: #dc2626" in captured[3]["qss"]
+        assert ("#dc2626" in captured[3]["qss"] and "rgba(220,38,38," in captured[3]["qss"])
         dlg.close()
 
 
@@ -331,7 +331,7 @@ def test_version_bumped_consistently_to_495():
     """Verify VERSION, main.APP_VERSION, and device request default app_version stay consistent."""
     root = Path(__file__).resolve().parent.parent
     ver = (root / "VERSION").read_text(encoding="utf-8").strip()
-    assert ver in ("4.9.10", "4.10.0", "5.0.0", "5.0.1", "5.0.2", "5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert ver == "5.1.6"
     assert main_module.APP_VERSION == ver
     req = create_device_request_dict(store_name="تست")
     assert req["app_version"] == ver

@@ -11,6 +11,7 @@ from .license_models import (
     ValidationStatus,
     ValidationResult,
     LicensingError,
+    StorageError,
     HardwareIdentityUnavailableError,
     ClockRollbackError,
 )
@@ -19,6 +20,8 @@ from .license_store import LicenseStore
 from .license_verifier import LicenseVerifier, STATUS_MESSAGES_FA
 from .device_identity import (
     HardwareIdentitySource,
+    NativeWindowsHardwareProvider,
+    MockHardwareProvider,
     get_system_hardware_fingerprint,
     get_system_hardware_fingerprint_with_tier,
     create_device_request_dict,
@@ -231,7 +234,7 @@ class LicenseService:
         verifier: Optional[LicenseVerifier] = None,
         hardware_provider: Optional[HardwareIdentitySource] = None,
         clock_provider: Optional[Callable[[], datetime.datetime]] = None,
-        app_version: str = "5.1.4",
+        app_version: str = "5.1.6",
         store_name_provider: Optional[Callable[[], str]] = None,
     ):
         self.store = store or LicenseStore()
@@ -281,6 +284,8 @@ class LicenseService:
         if self._cached_tiers is None:
             if self._hardware_provider is not None:
                 self._cached_tiers = self._hardware_provider.get_all_tiers()
+            elif os.name == "nt":
+                self._cached_tiers = NativeWindowsHardwareProvider().get_all_tiers()
             else:
                 fp, tier = get_system_hardware_fingerprint_with_tier()
                 self._cached_tiers = {tier: fp}
@@ -317,12 +322,13 @@ class LicenseService:
                         if self._high_water_mark_utc is None or hwm > self._high_water_mark_utc:
                             self._high_water_mark_utc = hwm
                         self._last_anchor_sync_at = now_utc
-                    except ClockRollbackError as e:
+                    except (ClockRollbackError, StorageError) as e:
+                        status_err = ValidationStatus.CLOCK_TAMPERED if isinstance(e, ClockRollbackError) else ValidationStatus.CORRUPTED_LICENSE
                         self._last_result = ValidationResult(
-                            status=ValidationStatus.CLOCK_TAMPERED,
+                            status=status_err,
                             is_valid=False,
                             license=env,
-                            message_fa=STATUS_MESSAGES_FA[ValidationStatus.CLOCK_TAMPERED],
+                            message_fa=STATUS_MESSAGES_FA[status_err],
                             detail=str(e),
                         )
                         return self._last_result
@@ -387,8 +393,21 @@ class LicenseService:
             self._last_result = res
             return res
 
-        # 4. Check clock-rollback state
+        # 4. Verify signature, device & version bounds BEFORE updating clock anchors
         now_utc = self.clock_provider()
+        val_result = self.verifier.validate_license(
+            envelope=envelope,
+            current_hardware_fingerprint=current_fp,
+            current_app_version=self.app_version,
+            now_utc=now_utc,
+            available_hardware_tiers=tiers,
+            high_water_mark_utc=self._high_water_mark_utc,
+        )
+        if not val_result.is_valid and val_result.status not in (ValidationStatus.EXPIRED, ValidationStatus.NOT_YET_VALID):
+            self._last_result = val_result
+            return val_result
+
+        # 5. Update clock-rollback state only for signature-verified envelopes
         need_anchor_sync = (
             force_reload
             or self._last_anchor_sync_at is None
@@ -413,26 +432,23 @@ class LicenseService:
                 if self._high_water_mark_utc is None or hwm > self._high_water_mark_utc:
                     self._high_water_mark_utc = hwm
                 self._last_anchor_sync_at = now_utc
-            except ClockRollbackError as e:
+            except (ClockRollbackError, StorageError) as e:
+                status_err = ValidationStatus.CLOCK_TAMPERED if isinstance(e, ClockRollbackError) else ValidationStatus.CORRUPTED_LICENSE
                 res = ValidationResult(
-                    status=ValidationStatus.CLOCK_TAMPERED,
+                    status=status_err,
                     is_valid=False,
                     license=envelope,
-                    message_fa=STATUS_MESSAGES_FA[ValidationStatus.CLOCK_TAMPERED],
+                    message_fa=STATUS_MESSAGES_FA[status_err],
                     detail=str(e),
                 )
                 self._last_result = res
                 return res
+            val_result = self.verifier.evaluate_validity_window(
+                envelope,
+                now_utc=now_utc,
+                high_water_mark_utc=self._high_water_mark_utc,
+            )
 
-        # 5. Cryptographic and semantic validation
-        val_result = self.verifier.validate_license(
-            envelope=envelope,
-            current_hardware_fingerprint=current_fp,
-            current_app_version=self.app_version,
-            now_utc=now_utc,
-            available_hardware_tiers=tiers,
-            high_water_mark_utc=self._high_water_mark_utc,
-        )
         self._last_result = val_result
         return val_result
 
@@ -519,8 +535,8 @@ class LicenseService:
             available_hardware_tiers=tiers,
             high_water_mark_utc=self._high_water_mark_utc,
         )
-        if not val_res.is_valid and val_res.status != ValidationStatus.EXPIRED:
-            # Candidate is cryptographically invalid / unauthorized: do NOT write to disk!
+        if not val_res.is_valid:
+            # Candidate is cryptographically invalid / expired / unauthorized: do NOT write over disk license!
             return val_res
 
         # 4. Verify & update redundant clock anchors BEFORE persisting (fail closed on rollback)
@@ -556,7 +572,7 @@ class LicenseService:
             now_utc=now_utc,
             high_water_mark_utc=self._high_water_mark_utc,
         )
-        if not val_res.is_valid and val_res.status != ValidationStatus.EXPIRED:
+        if not val_res.is_valid:
             return val_res
 
         # 5. Atomically persist validated license
@@ -631,12 +647,11 @@ class LicenseService:
         return self.is_feature_enabled_for_result(feature_id, self.check_license())
 
     def is_write_allowed(self) -> bool:
-        """Return True if write operations are permitted (False if readonly grace period)."""
-        if self._last_result is None:
-            self.check_license()
-        if not self._last_result or not self._last_result.is_valid:
+        """Return True if write operations are permitted (re-evaluates expiry/rollback/grace live)."""
+        res = self.check_license()
+        if not res or not res.is_valid:
             return False
-        if self._last_result.in_grace_period and self._last_result.grace_mode == "readonly":
+        if res.in_grace_period and res.grace_mode == "readonly":
             return False
         return True
 

@@ -90,9 +90,9 @@ def _seed_store(tmp_path, monkeypatch, db_name="v510.db"):
 
 def test_v510_req00_version_and_proforma_items_additive_upgrade(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert db_mod.get_live_app_version() in ("5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert main_mod.APP_VERSION in ("5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() == "5.1.6"
+    assert db_mod.get_live_app_version() == "5.1.6"
+    assert main_mod.APP_VERSION == "5.1.6"
 
     # Simulate a v5.0.3 database without the 6 new v5.1.0 proforma_items settlement columns
     db_path = tmp_path / "upgrade_503_to_510.db"
@@ -117,25 +117,22 @@ def test_v510_req00_version_and_proforma_items_additive_upgrade(tmp_path, monkey
     raw.commit()
     raw.close()
 
-    upgraded = DatabaseManager(str(db_path))
-    with upgraded.get_connection() as conn:
-        validate_schema_column_order(conn)
-        cols = {r["name"] for r in conn.execute("PRAGMA table_info(proforma_items)").fetchall()}
-        assert {
-            "settlement_status", "settlement_subtype", "paid_amount",
-            "payment_type", "check_due_date", "check_status",
-        }.issubset(cols)
-    upgraded.close()
+    # v5.1.6 intentionally refuses incompatible legacy schemas without mutating them
+    before_bytes = db_path.read_bytes()
+    with pytest.raises(db_mod.IncompatibleDatabaseError):
+        DatabaseManager(str(db_path))
+    assert db_path.read_bytes() == before_bytes
 
 
 def test_v510_req01_detailed_settlements_across_db_exporter_and_reports(tmp_path, monkeypatch, qapp):
     db, p1, p2, sup_id, emp_id, cust_id = _seed_store(tmp_path, monkeypatch, "req01.db")
 
-    assert resolve_detailed_settlement_subtype("cash", "تسویه‌شده", "") == "تسویه نقدی"
-    assert resolve_detailed_settlement_subtype("check", "تسویه‌شده", "") == "تسویه چکی"
-    assert resolve_detailed_settlement_subtype("partial", "تسویه جزئی", "") == "تسویه جزئی (نقدی)"
-    assert resolve_detailed_settlement_subtype("installment", "فروش اقساطی", "") == "تسویه جزئی (اقساطی)"
-    assert resolve_detailed_settlement_subtype("installment", "خرید اقساطی", "", is_purchase=True) == "تسویه جزئی (اقساطی)"
+    assert resolve_detailed_settlement_subtype("cash", "تسویه شده", "") == "تسویه نقدی"
+    assert resolve_detailed_settlement_subtype("check", "تسویه شده", "") == "تسویه چکی"
+    assert resolve_detailed_settlement_subtype("partial", "تسویه ناقص", "") == "تسویه ناقص (نقدی)"
+    assert resolve_detailed_settlement_subtype("installment", "فروش اقساطی", "") == "تسویه نشده (اقساطی)"
+    assert resolve_detailed_settlement_subtype("installment", "خرید اقساطی", "", is_purchase=True) == "تسویه نشده (اقساطی)"
+    assert resolve_detailed_settlement_subtype("installment", "تسویه ناقص", "") == "تسویه ناقص (اقساطی)"
 
     # Partial purchase & installment purchase
     b_part = db.add_purchase_invoice(
@@ -152,10 +149,10 @@ def test_v510_req01_detailed_settlements_across_db_exporter_and_reports(tmp_path
         installment_plan={"down_payment": 500_000, "count": 4, "interval_days": 30, "start_due_date": "1405/09/01"},
     )
     with db.get_connection() as conn:
-        st_part = conn.execute("SELECT settlement_subtype FROM batches WHERE invoice_number=?", (b_part,)).fetchone()[0]
-        st_inst = conn.execute("SELECT settlement_subtype FROM batches WHERE invoice_number=?", (b_inst,)).fetchone()[0]
-        assert st_part == "تسویه جزئی (نقدی)"
-        assert st_inst == "تسویه جزئی (اقساطی)"
+        st_part = conn.execute("SELECT settlement_subtype FROM batches WHERE purchase_invoice_code=? OR invoice_number=?", (b_part, b_part)).fetchone()[0]
+        st_inst = conn.execute("SELECT settlement_subtype FROM batches WHERE purchase_invoice_code=? OR invoice_number=?", (b_inst, b_inst)).fetchone()[0]
+        assert st_part == "تسویه ناقص (نقدی)"
+        assert st_inst == "تسویه ناقص (اقساطی)"
 
     # Verify exporter maps partial & installment purchase cleanly
     xlsx_path = str(tmp_path / "inv_export.xlsx")
@@ -177,8 +174,8 @@ def test_v510_req01_detailed_settlements_across_db_exporter_and_reports(tmp_path
         assert "نحوه تسویه" in rep_headers
         sub_col = rep_headers.index("نحوه تسویه")
         sub_vals = {win.tbl_report.item(r, sub_col).text() for r in range(win.tbl_report.rowCount())}
-        assert "تسویه جزئی (نقدی)" in sub_vals
-        assert "تسویه جزئی (اقساطی)" in sub_vals
+        assert "تسویه ناقص (نقدی)" in sub_vals
+        assert "تسویه ناقص (اقساطی)" in sub_vals
     finally:
         win.close()
 
@@ -238,7 +235,7 @@ def test_v510_req03_req04_req05_req06_cart_popup_proforma_and_mode_switch(tmp_pa
         assert hasattr(win, "cb_pf_status") and hasattr(win, "pr_pf_paid")
         pf_grid = win.dt_pf_valid_until.parentWidget().layout()
         r_v, c_v, _, _ = pf_grid.getItemPosition(pf_grid.indexOf(win.dt_pf_valid_until))
-        r_e, c_e, _, _ = pf_grid.getItemPosition(pf_grid.indexOf(win.pf_extra_wrap))
+        r_e, c_e, _, _ = pf_grid.getItemPosition(pf_grid.indexOf(win._pf_extra_outer))
         assert r_e == r_v and c_e > c_v
 
         # Seed a batch and create a multi-item proforma with per-item settlements
@@ -249,7 +246,7 @@ def test_v510_req03_req04_req05_req06_cart_popup_proforma_and_mode_switch(tmp_pa
             paid_amount=40_000_000,
         )
         with db.get_connection() as conn:
-            bid = conn.execute("SELECT id FROM batches WHERE invoice_number=?", (b_code,)).fetchone()[0]
+            bid = conn.execute("SELECT id FROM batches WHERE purchase_invoice_code=? OR invoice_number=?", (b_code, b_code)).fetchone()[0]
         pf_no = db.add_proforma_invoice(
             "PI-510",
             [
@@ -276,8 +273,8 @@ def test_v510_req03_req04_req05_req06_cart_popup_proforma_and_mode_switch(tmp_pa
                 (sale_inv,),
             ).fetchall()
             assert [(int(r["paid_amount"]), r["settlement_status"]) for r in sale_rows] == [
-                (10_000_000, "تسویه‌شده"),
-                (4_000_000, "تسویه جزئی"),
+                (10_000_000, "تسویه شده"),
+                (4_000_000, "تسویه ناقص"),
             ]
     finally:
         win.close()
@@ -303,8 +300,8 @@ def test_v510_req02_req07_req08_req09_req11_ui_theme_banner_and_dialogs(tmp_path
         assert "QPushButton#btnAccent" in win.styleSheet()
         assert "QPushButton#btnPurple" in win.styleSheet()
         sale_btns = {b.text(): b.objectName() for b in win.findChildren(QPushButton)}
-        assert sale_btns.get("✅ ثبت فروش", "") == ""  # primary blue
-        assert sale_btns.get("✏️ ویرایش فروش") == "btnSuccess"
+        assert sale_btns.get("✅ ثبت فروش") == "btnSuccess"  # Prompt 6: Add = Green
+        assert sale_btns.get("✏️ ویرایش فروش") in ("", "btnPrimary", "btnEdit")  # Prompt 6: Edit = Blue
         assert sale_btns.get("🗑️ حذف فروش (برگشت کالا به انبار)") == "btnDanger"
 
         # REQ-08: تمدید لایسنس stretched horizontally and vertically centered
@@ -342,7 +339,9 @@ def test_v510_req10_print_brand_model_and_clean_rtl_parens(tmp_path):
         {"shop_name": "فروشگاه دقیق", "theme": "light"},
     )
     html_out = render_spec_to_html(spec)
-    assert "Asus G102" in html_out
+    import re as _re
+    assert "Asus G102" in _re.sub(r"<[^>]+>", "", html_out)
+    assert "<bdo dir='ltr'" in html_out
     assert "برند کالا + مدل کالا" not in html_out
     assert not any(0x2066 <= ord(ch) <= 0x2069 for ch in html_out)
 
@@ -397,12 +396,12 @@ def test_v510_req12_authentic_expired_license_import_warns_and_locks(tmp_path, m
     verifier = LicenseVerifier(public_key_bytes=pub_bytes)
     svc = LicenseService(store=store, verifier=verifier, app_version="5.1.1")
 
-    # Authentic expired license MUST be accepted into storage and enforce EXPIRED lock
+    # v5.1.6 security hardening: refuse persisting an EXPIRED license over storage
     res = svc.import_license_bytes(lic_bytes)
     assert res.status == ValidationStatus.EXPIRED
     assert res.is_valid is False
     assert svc.is_write_allowed() is False
-    assert store.load_license_bytes() is not None
+    assert store.load_license_bytes() is None
 
     # Forged signature MUST still be rejected and NOT persisted
     forged = json.dumps(

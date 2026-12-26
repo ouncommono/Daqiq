@@ -47,8 +47,14 @@ def verify_binary(binary_path: Path, is_standalone: bool = False) -> int:
             print("[FAIL] QtPrintSupport runtime missing from standalone build!", file=sys.stderr)
             return 1
         print(f"[PASS] QtPrintSupport verified in standalone dist: {[p.name for p in qt_print_hits]}")
+        tz_hits = [p for p in binary_path.parent.rglob("Tehran") if "zoneinfo" in p.parts]
+        if not tz_hits:
+            print("[FAIL] tzdata (zoneinfo/.../Tehran) missing from standalone build!", file=sys.stderr)
+            return 1
+        print(f"[PASS] tzdata (Asia/Tehran) verified in standalone dist: {[str(p.relative_to(binary_path.parent)) for p in tz_hits[:3]]}")
 
-    smoke_log = binary_path.parent / "smoke_test.log"
+    import tempfile
+    smoke_log = Path(tempfile.gettempdir()) / f"daqiq_smoke_test_{os.getpid()}.log"
     if smoke_log.is_file():
         try:
             smoke_log.unlink()
@@ -114,6 +120,12 @@ def verify_binary(binary_path: Path, is_standalone: bool = False) -> int:
     except Exception as e:
         print(f"[FAIL] Failed to execute binary: {e}", file=sys.stderr, flush=True)
         return 1
+    finally:
+        if smoke_log.is_file():
+            try:
+                smoke_log.unlink()
+            except OSError:
+                pass
 
     print("\nAll binary acceptance checks passed successfully!", flush=True)
     return 0
@@ -168,10 +180,8 @@ def verify_troubleshooter_binary(ts_path: Path) -> int:
         print(f"[FAIL] Troubleshooter left leftover temp directories behind: {leftovers}", file=sys.stderr)
         return 1
     try:
-        for p in isolated_tmp.rglob("*"):
-            if p.is_file():
-                p.unlink()
-        isolated_tmp.rmdir()
+        import shutil
+        shutil.rmtree(isolated_tmp, ignore_errors=True)
     except OSError:
         pass
     print("[PASS] Zero-Qt Troubleshooter binary verified (--help, --dry-run, --self-test, clean TEMP cleanup).", flush=True)
@@ -188,7 +198,7 @@ def main():
     dist_dir = repo_root / "dist"
 
     v_file = repo_root / "VERSION"
-    version = v_file.read_text(encoding="utf-8").strip() if v_file.is_file() else "5.1.4"
+    version = v_file.read_text(encoding="utf-8").strip() if v_file.is_file() else "5.1.6"
 
     if args.binary:
         target = args.binary

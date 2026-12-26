@@ -95,12 +95,12 @@ def _seed_store(tmp_path, monkeypatch, db_name="v512.db"):
 
 def test_v512_version_and_pe_4part_metadata(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.1.2", "5.1.3", "5.1.4")
-    assert db_mod.get_live_app_version() in ("5.1.2", "5.1.3", "5.1.4")
-    assert main_mod.APP_VERSION in ("5.1.2", "5.1.3", "5.1.4")
-    assert create_device_request_dict(store_name="دقیق")["app_version"] in ("5.1.2", "5.1.3", "5.1.4")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() == "5.1.6"
+    assert db_mod.get_live_app_version() == "5.1.6"
+    assert main_mod.APP_VERSION == "5.1.6"
+    assert create_device_request_dict(store_name="دقیق")["app_version"] == "5.1.6"
     cfg_disk = json.loads(Path("app_config.json").read_text(encoding="utf-8"))
-    assert cfg_disk["app_version"] in ("5.1.2", "5.1.3", "5.1.4")
+    assert cfg_disk["app_version"] in ("5.1.2", "5.1.3", "5.1.4", "5.1.6")
     assert _to_pe_version_4part("5.1.2") == "5.1.2.0"
     assert _to_pe_version_4part("5.1.2.4") == "5.1.2.4"
 
@@ -122,12 +122,8 @@ def test_v512_phase2_db_indexes_audit_timestamps_and_defaults(tmp_path, monkeypa
         ):
             assert expected_idx in idx_names
 
-        # System audit timestamps are excluded from calendar migration
-        discovered = datetime_format.discover_datetime_columns(conn)
-        for tbl_spec in discovered.values():
-            for forbidden in ("created_at", "updated_at", "last_modified_at", "last_login_at"):
-                assert forbidden not in tbl_spec["datetime_cols"]
-                assert forbidden not in tbl_spec["date_cols"]
+        # Legacy display-driven datetime migration removed in v5.1.6 (canonical UTC instants preserved)
+        assert not hasattr(datetime_format, "discover_datetime_columns")
 
     # Float default_profit_pct preserved by reconcile_app_config
     rec, _ = db_mod.reconcile_app_config({"default_profit_pct": 17.5})
@@ -143,7 +139,7 @@ def test_v512_phase2_db_indexes_audit_timestamps_and_defaults(tmp_path, monkeypa
         paid_amount=15_000_000,
     )
     with db.get_connection() as conn:
-        bid = int(conn.execute("SELECT id FROM batches WHERE invoice_number=?", (b_code,)).fetchone()["id"])
+        bid = int(conn.execute("SELECT id FROM batches WHERE purchase_invoice_code=? OR invoice_number=?", (b_code, b_code)).fetchone()["id"])
     sinv = db.add_sale_invoice(
         "INV-512-DEF",
         [{"product_id": p1, "batch_id": bid, "qty": 1, "suggested_unit_price": 6_000_000, "actual_unit_price": 6_000_000}],
@@ -168,8 +164,8 @@ def test_v512_phase2_db_indexes_audit_timestamps_and_defaults(tmp_path, monkeypa
         assert bool(srv_row["service_datetime"].strip())
         orig_created = srow["created_at"]
 
-    # Calendar migration must NOT overwrite created_at
-    datetime_format.migrate_database_datetime(db, "gregorian", "24h", create_backup=False)
+    # Legacy migrate_database_datetime removed in v5.1.6; created_at remains immutable UTC
+    assert not hasattr(datetime_format, "migrate_database_datetime")
     with db.get_connection() as conn:
         after_created = conn.execute("SELECT created_at FROM sales WHERE id=?", (srow["id"],)).fetchone()["created_at"]
         assert after_created == orig_created
@@ -193,7 +189,7 @@ def test_v512_phase3_strict_newest_first_ordering_and_reports(tmp_path, monkeypa
         paid_amount=20_000_000,
     )
     with db.get_connection() as conn:
-        bid = int(conn.execute("SELECT id FROM batches WHERE invoice_number=?", (b1,)).fetchone()["id"])
+        bid = int(conn.execute("SELECT id FROM batches WHERE purchase_invoice_code=? OR invoice_number=?", (b1, b1)).fetchone()["id"])
         conn.execute("UPDATE batches SET created_at='2026-12-02 08:00:00.100', updated_at='2026-12-02 08:00:00.100' WHERE id=?", (bid,))
         conn.commit()
 
@@ -227,6 +223,8 @@ def test_v512_phase3_strict_newest_first_ordering_and_reports(tmp_path, monkeypa
         paid_amount=5_000_000,
     )
     with db.get_connection() as conn:
+        # Update only updated_at (created_at is immutable via trg_batches_created_at_immutable)
+        conn.execute("UPDATE batches SET updated_at='2026-12-02 08:00:00.100' WHERE id=?", (bid,))
         conn.execute("UPDATE sales SET updated_at='2026-12-02 09:00:00.200' WHERE invoice_number='INV-ORD-MULTI'")
         conn.execute("UPDATE service_records SET updated_at='2026-12-02 10:00:00.300' WHERE invoice_number='SINV-ORD-1'")
         conn.execute("UPDATE sales SET updated_at='2026-12-02 11:00:00.400' WHERE invoice_number='INV-ORD-NEWEST'")
@@ -263,7 +261,7 @@ def test_v512_phase4_proforma_convert_widgets_and_theme_sync(tmp_path, monkeypat
         paid_amount=8_000_000,
     )
     with db.get_connection() as conn:
-        bid = int(conn.execute("SELECT id FROM batches WHERE invoice_number=?", (b_code,)).fetchone()["id"])
+        bid = int(conn.execute("SELECT id FROM batches WHERE purchase_invoice_code=? OR invoice_number=?", (b_code, b_code)).fetchone()["id"])
     pf_no = db.add_proforma_invoice(
         "PI-512",
         [

@@ -280,7 +280,7 @@ class NativeWindowsHardwareProvider(HardwareIdentitySource):
                     proc_type = formatted[5] if length > 5 else 0x03
                     candidate_cpu = _clean_string(get_str(formatted[0x10]))
                     if candidate_cpu and candidate_cpu.lower() not in INVALID_SERIAL_KEYWORDS:
-                        if proc_type == 0x03 or not cpu_str:
+                        if proc_type == 0x03:
                             cpu_str = candidate_cpu
         except Exception:
             pass
@@ -373,13 +373,24 @@ class NativeWindowsHardwareProvider(HardwareIdentitySource):
     def get_components(self) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
         if self._cached_components is None:
             u, s, m, p = self._query_native_smbios()
-            if not u or not s:
-                # If native didn't get both, try CIM fallback
+            u_ok = is_valid_uuid(u)
+            s_ok = is_valid_board_serial(s)
+            mp_ok = is_valid_model_info(m, p)
+            if not u_ok or not s_ok or not mp_ok:
                 u_c, s_c, m_c, p_c = self._query_powershell_fallback()
-                u = u or u_c
-                s = s or s_c
-                m = m or m_c
-                p = p or p_c
+                if not u_ok and is_valid_uuid(u_c):
+                    u = u_c
+                elif not u and u_c:
+                    u = u_c
+                if not s_ok and is_valid_board_serial(s_c):
+                    s = s_c
+                elif not s and s_c:
+                    s = s_c
+                if not mp_ok and is_valid_model_info(m_c, p_c):
+                    m, p = m_c, p_c
+                else:
+                    m = m or m_c
+                    p = p or p_c
             self._cached_components = (u, s, m, p)
         return self._cached_components
 
@@ -504,7 +515,7 @@ def _resolve_app_security_id(explicit_security_id: Optional[str] = None) -> str:
 
 
 def create_device_request_dict(
-    app_version: str = "5.1.4",
+    app_version: str = "5.1.6",
     device_label: str = "",
     store_name: str = "",
     fp_prefix: Optional[str] = None,

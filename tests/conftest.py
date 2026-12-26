@@ -10,11 +10,24 @@ import pytest
 
 @pytest.fixture(scope="session")
 def qapp():
+    import gc
     from PySide6.QtWidgets import QApplication
     app = QApplication.instance()
     if app is None:
         app = QApplication([])
-    return app
+    yield app
+    try:
+        for w in list(app.topLevelWidgets()):
+            try:
+                w.close()
+                w.deleteLater()
+            except RuntimeError:
+                pass
+        app.processEvents()
+        gc.collect()
+        app.processEvents()
+    except Exception:
+        pass
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("PYTHONFAULTHANDLER", "1")

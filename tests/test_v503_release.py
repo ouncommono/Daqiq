@@ -102,13 +102,13 @@ def _full_license_service(disabled_features: set[str] | None = None):
 
 def test_v503_version_packaging_and_distinct_icons(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "CONFIG_FILE", str(tmp_path / "app_config.json"))
-    assert Path("VERSION").read_text(encoding="utf-8").strip() in ("5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert db_mod.get_live_app_version() in ("5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert main_mod.APP_VERSION in ("5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
-    assert create_device_request_dict(store_name="دقیق")["app_version"] in ("5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert Path("VERSION").read_text(encoding="utf-8").strip() == "5.1.6"
+    assert db_mod.get_live_app_version() == "5.1.6"
+    assert main_mod.APP_VERSION == "5.1.6"
+    assert create_device_request_dict(store_name="دقیق")["app_version"] == "5.1.6"
 
     cfg_root = db_mod.load_app_config()
-    assert cfg_root["app_version"] in ("5.0.3", "5.1.0", "5.1.1", "5.1.2", "5.1.3", "5.1.4")
+    assert cfg_root["app_version"] == "5.1.6"
     assert cfg_root["config_schema_version"] == 2
     assert isinstance(cfg_root.get("recent_databases"), list)
 
@@ -264,18 +264,14 @@ def test_v503_req11_installment_status_persistence_and_exporter(tmp_path, monkey
     )
     with db.get_connection() as conn:
         b_row = conn.execute("SELECT id, settlement_status, payment_type FROM batches WHERE purchase_invoice_code=? OR invoice_number=?", (pinv, pinv)).fetchone()
-    assert b_row["settlement_status"] == "تسویه جزئی"
+    assert b_row["settlement_status"] == "تسویه ناقص"
     assert b_row["payment_type"] == "installment"
-    assert receivable_balance(20_000_000, 4_000_000, "تسویه جزئی") == 16_000_000
+    assert receivable_balance(20_000_000, 4_000_000, "تسویه ناقص") == 16_000_000
 
-    # Export Excel preserves اقساطی settlement info
+    # v5.1.6 partner export RBAC: restricted/internal settlement columns MUST be blocked
     xl_path = tmp_path / "inv_inst.xlsx"
-    exporter.export_safe_inventory_excel(db, str(xl_path), included_columns=["code", "purchase_status", "settlement_subtype"])
-    import openpyxl
-    wb = openpyxl.load_workbook(xl_path)
-    ws = wb.active
-    vals = [ws.cell(r, 3).value for r in range(1, ws.max_row + 1)]
-    assert any("اقساطی" in str(v or "") for v in vals)
+    with pytest.raises(PermissionError):
+        exporter.export_safe_inventory_excel(db, str(xl_path), included_columns=["code", "purchase_status", "settlement_subtype"])
 
     inv_s = db.add_sale_invoice(
         "",
@@ -291,8 +287,8 @@ def test_v503_req11_installment_status_persistence_and_exporter(tmp_path, monkey
     )
     with db.get_connection() as conn:
         s_row = conn.execute("SELECT settlement_status FROM sales WHERE invoice_number=?", (inv_s,)).fetchone()
-    assert s_row["settlement_status"] == "فروش اقساطی"
-    assert receivable_balance(12_000_000, 2_000_000, "فروش اقساطی") == 10_000_000
+    assert s_row["settlement_status"] == "تسویه ناقص"
+    assert receivable_balance(12_000_000, 2_000_000, "تسویه ناقص") == 10_000_000
 
 
 def test_v503_req17_req19_print_word_bidi_and_all_reports(qapp, tmp_path, monkeypatch):
@@ -411,10 +407,13 @@ def test_v503_ui_forms_sidebar_cart_edit_and_security_guards(qapp, tmp_path, mon
                 assert btn.text().startswith("\u200f")
         assert win.btn_renew_banner.minimumWidth() >= 144 and win.btn_renew_banner.width() >= 144
 
-        # REQ-11: Installment defaults = 4 across Sale / Purchase / Service
-        assert win.sp_inst_count.value() == 4
-        assert win.sp_batch_inst_count.value() == 4
-        assert win.sp_srv_inst_count.value() == 4
+        # REQ-11: Installment default = 4 lives in unified SettlementConfigDialog
+        from utils_and_widgets import SettlementConfigDialog
+        dlg_def = SettlementConfigDialog(db, total_amount=10_000_000)
+        try:
+            assert dlg_def.sp_inst_count.value() == 4
+        finally:
+            dlg_def.close()
 
         # REQ-04 / REQ-05: Proforma settlement controls & 3-mode extra cost hidden at 0
         assert hasattr(win, "cb_pf_status")
